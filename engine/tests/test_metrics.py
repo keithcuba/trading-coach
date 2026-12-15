@@ -1,6 +1,8 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 
+import pytest
+
 from coach_engine.metrics import core_metrics
 from coach_engine.models import Decision
 from coach_engine.timeutil import ET
@@ -48,13 +50,33 @@ def test_five_decisions():
 
 
 def test_scratch_does_not_break_streak():
-    ds = [dec(-10, i=0), dec(0, gross="0.5", costs="1", outcome="scratch", i=1), dec(-10, i=2), dec(5, i=3), dec(-1, i=4)]
+    ds = [dec(-10, i=0), dec("-0.5", gross="0.5", costs="1", outcome="scratch", i=1), dec(-10, i=2), dec(5, i=3), dec(-1, i=4)]
     assert core_metrics(ds).longest_losing_streak == 2
 
 
 def test_streak_uses_exit_order():
-    ds = [dec(-1, i=2), dec(5, i=1), dec(-1, i=0)]
+    # list order gives a streak of 2, exit order (i=0,1,2) gives 1
+    ds = [dec(-1, i=0), dec(-1, i=2), dec(5, i=1)]
     assert core_metrics(ds).longest_losing_streak == 1
+
+
+def test_drawdown_uses_exit_order():
+    # exit order: +20, -10, -10 -> running 20, 10, 0, drawdown 20 (list order would give 10)
+    ds = [dec(-10, i=2), dec(20, i=0), dec(-10, i=1)]
+    assert core_metrics(ds).max_drawdown == D(20)
+
+
+def test_missing_outcome_raises():
+    d = dec(5).model_copy(update={"outcome": None})
+    with pytest.raises(ValueError):
+        core_metrics([d])
+
+
+def test_median_differs_from_mean():
+    ds = [dec(-1, i=0), dec(-2, i=1), dec(-9, i=2), dec(2, i=3), dec(4, i=4), dec(12, i=5)]
+    m = core_metrics(ds)
+    assert m.median_loss == D(-2) and m.avg_loss == D(-4) and m.avg_loss_pts == D(-4)
+    assert m.median_win == D(4) and m.avg_win == D(6) and m.avg_win_pts == D(6)
 
 
 def test_no_losses_ratios_none():  # Review Focus 2
@@ -67,6 +89,7 @@ def test_no_wins():
     m = core_metrics([dec(-10), dec(-5, i=1)])
     assert m.rr_achieved is None and m.breakeven_wr is None and m.profit_factor is None
     assert m.win_rate == D(0) and m.avg_win is None and m.avg_win_pts is None
+    assert m.max_drawdown == D(15)
 
 
 def test_empty():

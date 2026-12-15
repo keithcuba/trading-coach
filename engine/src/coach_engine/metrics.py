@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from statistics import median
 
@@ -50,12 +51,18 @@ def _med(xs: list[Decimal]) -> Decimal | None:
     return Decimal(median(xs)) if xs else None
 
 
+def _secs(td: timedelta) -> Decimal:
+    return Decimal(td.days * 86400 + td.seconds) + Decimal(td.microseconds) / Decimal(10**6)
+
+
 def _div(a: Decimal, b: Decimal) -> Decimal | None:
     return a / b if b != 0 else None
 
 
 def core_metrics(ds: list[Decision], r_usd: Decimal | None = None) -> CoreMetrics:
     """r_usd is accepted for interface stability; no metric uses it yet."""
+    if any(d.outcome is None for d in ds):
+        raise ValueError("core_metrics requires every decision to have an outcome")
     n = len(ds)
     wins = [d for d in ds if d.outcome == "win"]
     losses = [d for d in ds if d.outcome == "loss"]
@@ -101,5 +108,5 @@ def core_metrics(ds: list[Decision], r_usd: Decimal | None = None) -> CoreMetric
         cost_share_of_gross=_div(costs, sum((abs(d.gross_usd) for d in ds), ZERO)),
         max_drawdown=max_dd, longest_losing_streak=longest,
         trades_per_day=_div(Decimal(n), Decimal(days)),
-        median_hold_s=_med([Decimal(str((d.exit_ts - d.entry_ts).total_seconds())) for d in ds]),
+        median_hold_s=_med([_secs(d.exit_ts - d.entry_ts) for d in ds]),
     )
