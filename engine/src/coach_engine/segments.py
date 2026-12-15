@@ -66,7 +66,7 @@ def _previous(d: Decision, same_day: list[Decision]) -> Decision | None:
 
 _EDGES = [time(9, 30), time(9, 40), time(9, 50), time(10, 0), time(10, 10), time(10, 20), time(10, 30)]
 _EDGES += [time(h, m) for h in range(11, 16) for m in (0, 30)] + [time(16, 0)]
-_BUCKETS = list(zip(_EDGES[:-1], _EDGES[1:]))
+_BUCKETS = list(zip(_EDGES[:-1], _EDGES[1:], strict=True))
 
 
 def _fmt_key(t: time) -> str:
@@ -197,7 +197,7 @@ HOLDS = ["<1m", "1-5m", "5-15m", ">15m"]
 
 def _hold_key(d: Decision) -> str:
     held = d.exit_ts - d.entry_ts
-    for edge, key in zip(_HOLD_EDGES, HOLDS):
+    for edge, key in zip(_HOLD_EDGES, HOLDS[:-1], strict=True):
         if held < edge:
             return key
     return HOLDS[-1]
@@ -257,7 +257,7 @@ _LABELS: dict[str, dict[str, str]] = {
     },
     "direction": {"long": "Long", "short": "Short"},
     "weekday": dict(zip(WEEKDAYS, ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
-                                   "Saturday", "Sunday"])),
+                                   "Saturday", "Sunday"], strict=True)),
     "hold": {"<1m": "Under 1 min", "1-5m": "1–5 min", "5-15m": "5–15 min", ">15m": "Over 15 min"},
     "reentry": {"reentry_5m": "Re-entry within 5 min of a loss", "not_reentry": "Not a quick re-entry"},
     "added_to_loser": {"yes": "Added to a loser", "no": "Did not add to a loser"},

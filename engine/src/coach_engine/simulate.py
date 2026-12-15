@@ -382,7 +382,7 @@ def simulate_rules(ds: Sequence[Decision], r_usd: Decimal,
     for rule, oos in zip(grid, oos_all, strict=True):
         replayed = _replay(ds, rule, r_usd)
         kept = [d for d in replayed if d is not None]
-        affected = [d for d, new in zip(ds, replayed) if new is None or new.size != d.size]
+        affected = [d for d, new in zip(ds, replayed, strict=True) if new is None or new.size != d.size]
         net_after = _net(kept)
         delta = net_after - net_before
         results.append(SimResult(

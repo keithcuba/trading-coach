@@ -30,7 +30,7 @@ def test_ct_file_shift(cmap):
     et = parse_mapped(FIX / "mapped_basic.csv", cmap, "America/New_York")
     ct = parse_mapped(FIX / "mapped_basic.csv", cmap, "America/Chicago")
     assert len(et.fills) == len(ct.fills) == 5
-    for a, b in zip(et.fills, ct.fills):
+    for a, b in zip(et.fills, ct.fills, strict=True):
         assert b.ts - a.ts == timedelta(hours=1)
 
 

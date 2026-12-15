@@ -14,6 +14,15 @@ ZERO = Decimal(0)
 
 
 class CoreMetrics(BaseModel):
+    """Core metrics over a set of decisions (spec 9.1, 9.2).
+
+    cost_share_of_gross: total costs / sum over decisions of |gross P&L|. The
+    denominator is the gross size of every decision's move, winners and losers
+    alike, not gross profit and not net gross P&L (which can be near zero or
+    negative). Read it as "costs took this share of the gross dollars traded",
+    never as "this share of your gross profit".
+    """
+
     n: int
     n_wins: int
     n_losses: int
@@ -36,6 +45,7 @@ class CoreMetrics(BaseModel):
     gross: Decimal
     costs: Decimal
     cost_share_of_gross: Decimal | None
+    """costs / sum(|gross|) over the decisions; see the class docstring."""
     # drawdown and pace
     max_drawdown: Decimal
     longest_losing_streak: int

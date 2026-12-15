@@ -5,13 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal
 
+from .classify import outcome
 from .models import AccountInfo, Decision, Trade
-
-
-def _outcome(gross: Decimal, costs: Decimal, net: Decimal):
-    if abs(gross) <= costs:
-        return "scratch"
-    return "win" if net > 0 else "loss"
 
 
 def _avg(values: list[Decimal]) -> Decimal:
@@ -64,7 +59,7 @@ def group_decisions(
                 costs_usd=costs,
                 net_usd=net,
                 points_per_contract=_avg([t.points_per_contract for t in g]),
-                outcome=_outcome(gross, costs, net),
+                outcome=outcome(gross, costs, net),
                 n_in_day=0,
                 added_to_loser=any(t.added_to_loser for t in g),
             )

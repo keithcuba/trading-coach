@@ -15,7 +15,6 @@ from coach_engine.simulate import (
     DailyStop,
     MaxSize,
     NoSizeUpAfterLoss,
-    OOSResult,
     RuleSpec,
     SimResult,
     SkipWindow,

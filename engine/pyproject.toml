@@ -4,9 +4,9 @@ version = "0.1.0"
 description = "Deterministic stats engine for the futures trading coach"
 requires-python = ">=3.12"
 dependencies = [
-    "pandas>=2.2",
     "numpy>=2.0",
     "pydantic>=2.7",
+    "tzdata>=2024.1",
 ]
 
 [project.scripts]

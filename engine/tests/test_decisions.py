@@ -82,3 +82,18 @@ def test_scratch_and_added_to_loser():
     b.added_to_loser = True
     d, = group_decisions([a, b], ACC)
     assert d.outcome == "scratch" and d.added_to_loser
+
+
+def test_decisions_use_the_shared_outcome_rule():
+    from coach_engine import classify, decisions
+
+    assert decisions.outcome is classify.outcome
+    assert classify.outcome(D("1.24"), D("1.24"), D("0")) == "scratch"  # |gross| == costs
+    assert classify.outcome(D("-1.24"), D("1.24"), D("-2.48")) == "scratch"
+    assert classify.outcome(D("1.25"), D("1.24"), D("0.01")) == "win"
+    assert classify.outcome(D("-1.25"), D("1.24"), D("-2.49")) == "loss"
+    # averaged copies: (+3 gross, 2 costs) and (+1 gross, 2 costs) average to a scratch
+    a = mk("A", gross="3", costs="2", net="1")
+    b = mk("B", entry=T0 + timedelta(seconds=1), gross="1", costs="2", net="-1")
+    d, = group_decisions([a, b], ACC)
+    assert (d.gross_usd, d.costs_usd, d.outcome) == (D(2), D(2), "scratch")
