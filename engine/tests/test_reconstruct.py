@@ -160,6 +160,14 @@ def test_trading_day_from_entry_after_1800():
 
 
 def test_same_entry_ts_gets_distinct_ids():
-    f = mk([("B", 1, "5000"), ("S", 1, "5001")]) + mk([("B", 1, "5000"), ("S", 1, "5001")])
+    # Identical timestamps: close-and-reopen yields two trades with the same entry_ts.
+    f = [
+        Fill(account="A", symbol="MESH6", root="MES", expiry="2026-03", side=side,
+             qty=1, price=D(price), ts=T0)
+        for side, price in [("B", "5000"), ("S", "5001"), ("B", "5000"), ("S", "5001")]
+    ]
     trades, _ = build_trades(f, COMM)
-    assert len({t.id for t in trades}) == len(trades)
+    assert len(trades) == 2
+    assert trades[0].entry_ts == trades[1].entry_ts
+    assert sorted(t.id.rsplit("|", 1)[1] for t in trades) == ["0", "1"]
+    assert len({t.id for t in trades}) == 2
