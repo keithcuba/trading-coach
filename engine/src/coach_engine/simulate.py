@@ -121,10 +121,16 @@ class OOSResult(BaseModel):
 
 
 class SimResult(BaseModel):
+    """One rule replayed over the history.
+
+    `delta` (net_after - net_before) is the number to display and cite for the
+    rule. For scaling rules `confidence.delta` is something else: the removal
+    delta of the affected decisions, which only labels the pattern.
+    """
     rule: RuleSpec
     net_before: Decimal
     net_after: Decimal
-    delta: Decimal
+    delta: Decimal  # simulated net change: the number to display
     metrics_after: CoreMetrics
     approximate: bool
     n_affected: int
@@ -337,7 +343,8 @@ def _oos_results(ds: Sequence[Decision], grid: list[Rule], segments: Sequence[Se
 def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision], r_usd: Decimal,
                      n_cuts: int, delta: Decimal, oos: OOSResult | None) -> Confidence:
     """stats.confidence on the affected decisions; strong also needs an out-of-sample
-    hold and a net improvement, else it drops to worth_testing."""
+    hold and a net improvement, else it drops to worth_testing. Then any rule whose
+    simulated delta is <= 0 is labelled none: a losing rule is never proposed."""
     seg = Segment(cut="sim", key=rule.id, label=rule.id,
                   decision_ids=[d.id for d in affected], metrics=core_metrics(affected, r_usd))
     conf = confidence(seg, ds, n_cuts)
@@ -349,10 +356,18 @@ def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision
     helps = delta > 0
     reasons = [*conf.reasons, f"out of sample: {oos_txt}",
                f"rule improves net: {'pass' if helps else 'fail'} (delta {delta:.2f})"]
-    label = conf.label
+    if rule.kind in SCALING_KINDS:
+        reasons.append(f"confidence delta {conf.delta:.2f} is the affected-set removal delta; "
+                       f"simulated delta is SimResult.delta ({delta:.2f})")
+    label, trades_needed = conf.label, conf.trades_needed
     if label == "strong" and not (oos is not None and oos.holds and helps):
         label = "worth_testing"
-    return conf.model_copy(update={"label": label, "reasons": reasons})
+    if not helps and label != "none":
+        reasons.append(f"label none: the rule does not improve net (delta {delta:.2f} <= 0), "
+                       f"so it is never proposed (was {label})")
+        label, trades_needed = "none", None
+    return conf.model_copy(update={"label": label, "trades_needed": trades_needed,
+                                   "reasons": reasons})
 
 
 def simulate_rules(ds: Sequence[Decision], r_usd: Decimal,

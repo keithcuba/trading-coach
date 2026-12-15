@@ -199,7 +199,7 @@ def test_cap_never_mutates_and_returns_copies():
     assert ds == before
 
 
-def test_daily_stop_2r_and_scale():
+def test_daily_stop_2r_drops_later_entries_each_day():
     ds = numbered(day_of([-6, -6, -9, 20], day=0) + day_of([-25, 4], day=1, first_id=10))
     kept = apply_rule(ds, DailyStop(r_multiple=D(2)), R)
     # day 0: cum -12 > -20 at D2 -> kept; cum -21 at D3 -> dropped. day 1: -25 -> D11 dropped.
@@ -383,7 +383,7 @@ def test_oos_skip_window_pick_ignores_second_half():
     assert oos.holds is False
 
 
-def test_oos_flags_rule_that_only_helps_first_half():
+def test_oos_flags_rule_that_only_helps_first_half(monkeypatch):
     # First half: the 2nd and 3rd trades of each day lose. Second half: they win.
     ds = []
     for day in range(40):
@@ -397,6 +397,13 @@ def test_oos_flags_rule_that_only_helps_first_half():
     assert cap1.oos.holds is False
     assert cap1.confidence.label != "strong"
     assert all(r.confidence.label != "strong" for r in res.values())
+    # stats.confidence already rejects this history (halves disagree), so force a
+    # strong base label: only the out-of-sample gate can demote cap_per_day.1 now.
+    assert cap1.delta > 0  # net-improving overall, so the delta gates don't apply
+    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("strong"))
+    cap1 = {r.rule.id: r for r in simulate_rules(ds, R, [])}["cap_per_day.1"]
+    assert cap1.confidence.label == "worth_testing"
+    assert any(x.startswith("out of sample: fail") for x in cap1.confidence.reasons)
 
 
 def test_strong_rule_that_holds_out_of_sample():
@@ -428,7 +435,8 @@ def test_strong_demoted_without_oos_hold(monkeypatch):
     assert res["cap_per_day.1"].confidence.label == "worth_testing"
     assert any("out of sample" in x and "fail" in x for x in res["cap_per_day.1"].confidence.reasons)
     one_day = numbered(day_of([5, -10], day=0))
-    assert all(r.confidence.label == "worth_testing" for r in simulate_rules(one_day, R, []))
+    for r in simulate_rules(one_day, R, []):
+        assert r.confidence.label == ("worth_testing" if r.delta > 0 else "none"), r.rule.id
 
 
 def test_strong_kept_when_oos_holds_and_rule_helps(monkeypatch):
@@ -436,7 +444,70 @@ def test_strong_kept_when_oos_holds_and_rule_helps(monkeypatch):
     ds = numbered(day_of([5, -10], day=0) + day_of([5, -10], day=1, first_id=10))
     res = {r.rule.id: r for r in simulate_rules(ds, R, [])}
     assert res["cap_per_day.1"].confidence.label == "strong"
-    assert res["cap_per_day.2"].confidence.label == "worth_testing"  # not the pick
+    assert res["cap_per_day.2"].delta == 0
+    assert res["cap_per_day.2"].confidence.label == "none"  # not the pick, and no gain
+
+
+@pytest.mark.parametrize("base", ["strong", "worth_testing", "too_early"])
+def test_rule_that_does_not_improve_net_is_labelled_none(monkeypatch, base):
+    def fake(seg, ds, n):
+        c = _fake_conf(base)
+        return c.model_copy(update={"trades_needed": 5}) if base == "too_early" else c
+
+    monkeypatch.setattr(sim, "confidence", fake)
+    # The 2nd trade of each day wins: cap 1 loses money, cap 2 changes nothing.
+    ds = numbered(day_of([5, 10], day=0) + day_of([5, 10], day=1, first_id=10))
+    res = {r.rule.id: r for r in simulate_rules(ds, R, [])}
+    for rid, want_delta in [("cap_per_day.1", D(-20)), ("cap_per_day.2", D(0))]:
+        r = res[rid]
+        assert r.delta == want_delta
+        assert r.confidence.label == "none"
+        assert r.confidence.trades_needed is None
+        assert any(x.startswith("label none: the rule does not improve net") for x in r.confidence.reasons)
+    assert all(r.confidence.label == "none" for r in res.values() if r.delta <= 0)
+
+
+def test_already_none_gets_no_demotion_line(monkeypatch):
+    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("none"))
+    ds = numbered(day_of([5, 10], day=0) + day_of([5, 10], day=1, first_id=10))
+    cap1 = {r.rule.id: r for r in simulate_rules(ds, R, [])}["cap_per_day.1"]
+    assert cap1.confidence.label == "none"
+    assert not any(x.startswith("label none:") for x in cap1.confidence.reasons)
+
+
+def test_strong_needs_total_delta_positive_even_when_oos_holds(monkeypatch):
+    # Every cap hurts in the first half (the 2nd-4th trades win), so the family pick is
+    # the least bad, cap 3 (-10 a day). In the second half the 4th trade loses 5, so
+    # cap 3 gains there and holds out of sample, but its total delta is still negative.
+    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("strong"))
+    ds = []
+    for day in range(4):
+        last = 10 if day < 2 else -5
+        ds += day_of([0, 10, 10, last], day=day, first_id=day * 10)
+    ds = numbered(ds)
+    first, second = split_halves(ds)
+    assert {d.trading_day for d in first} == {DAY0, DAY0 + timedelta(days=1)}
+    cap3 = {r.rule.id: r for r in simulate_rules(ds, R, [])}["cap_per_day.3"]
+    assert cap3.oos.chosen_on_first_half == CapPerDay(n=3)
+    assert cap3.delta - cap3.oos.delta_second_half == D(-20)  # first-half delta < 0
+    assert cap3.oos.delta_second_half == D(10)
+    assert cap3.oos.holds is True
+    assert cap3.delta == D(-10)
+    assert cap3.confidence.label == "none"
+    assert any(x.startswith("rule improves net: fail") for x in cap3.confidence.reasons)
+
+
+def test_scaling_rules_say_confidence_delta_is_not_the_sim_delta():
+    # A 1-lot loss then a 2-lot loss: both scaling rules halve the 2nd trade.
+    ds = numbered([dec(0, -10, hm=(10, 0)), dec(1, -24, hm=(10, 5), size="2")])
+    res = {r.rule.id: r for r in simulate_rules(ds, R, [])}
+    note = "affected-set removal delta; simulated delta is SimResult.delta"
+    for rid in ["no_size_up_after_loss", "max_size.1"]:
+        r = res[rid]
+        assert r.delta == D(12)
+        assert r.confidence.delta != r.delta  # removal delta of D1 is +24
+        assert any(note in x and "(12.00)" in x for x in r.confidence.reasons), rid
+    assert not any(note in x for x in res["cap_per_day.1"].confidence.reasons)
 
 
 def test_confidence_uses_affected_decisions_and_grid_size(monkeypatch):
