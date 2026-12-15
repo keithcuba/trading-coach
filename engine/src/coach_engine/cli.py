@@ -1,0 +1,192 @@
+"""coach-engine command line.
+
+    coach-engine analyze <csv...> [--platform mapped|<name>] --map map.json --tz <IANA>
+        [--commission <usd/side> | --commission ACC=<usd/side> ...]
+        [--account-kind ACC=eval ...] [--stated-stop-pts 5 | --stated-stop-pts MES=5 ...]
+        [--level-hint new|experienced] [-o result.json]
+
+Files are parsed in order and deduped into one history. The full EngineResult
+JSON goes to -o, or to stdout. Bad input exits with status 1 and a one-line
+message on stderr (argparse usage errors exit with 2).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import ValidationError
+
+from coach_engine.contracts import CONTRACT_SPECS
+from coach_engine.ingest import dedupe
+from coach_engine.models import AccountInfo, Fill
+from coach_engine.parsers.base import PARSERS, ColumnMap, ParseResult
+from coach_engine.parsers.mapped import parse_mapped
+from coach_engine.result import WarningItem, analyze
+
+ACCOUNT_KINDS: tuple[str, ...] = get_args(AccountInfo.model_fields["kind"].annotation)
+
+
+class InputError(Exception):
+    """Bad user input: reported as one line, exit status 1."""
+
+
+def _decimal(text: str, what: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise InputError(f"bad {what}: {text!r} is not a number") from None
+    if not value.is_finite() or value < 0:
+        raise InputError(f"bad {what}: {text!r} must be a finite number >= 0")
+    return value
+
+
+def _pairs(items: list[str], what: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items:
+        name, sep, value = item.rpartition("=")
+        if not sep or not name.strip() or not value.strip():
+            raise InputError(f"bad {what}: {item!r}, expected NAME=VALUE")
+        out[name.strip()] = value.strip()
+    return out
+
+
+def _per_name_or_all(items: list[str], what: str) -> tuple[Decimal | None, dict[str, Decimal]]:
+    """`--x 5` sets a default for every name; `--x NAME=5` sets one name."""
+    default: Decimal | None = None
+    named: list[str] = []
+    for item in items:
+        if "=" in item:
+            named.append(item)
+        else:
+            default = _decimal(item, what)
+    return default, {k: _decimal(v, what) for k, v in _pairs(named, what).items()}
+
+
+def _parse_files(paths: list[Path], platform: str, map_path: Path | None,
+                 tz: str) -> tuple[list[Fill], list[WarningItem]]:
+    if platform == "mapped":
+        if map_path is None:
+            raise InputError("--map is required with --platform mapped")
+        try:
+            cmap = ColumnMap.model_validate_json(map_path.read_text(encoding="utf-8"))
+        except OSError as e:
+            raise InputError(f"cannot read map file {map_path}: {e.strerror}") from None
+        except ValidationError as e:
+            raise InputError(f"bad map file {map_path}: {e.errors()[0]['msg']}") from None
+
+        def parse(p: Path) -> ParseResult:
+            return parse_mapped(p, cmap, tz)
+    else:
+        parser = next((p for p in PARSERS if p.name == platform), None)
+        if parser is None:
+            known = ", ".join(["mapped", *(p.name for p in PARSERS)])
+            raise InputError(f"unknown platform {platform!r} (known: {known})")
+        parse = lambda p: parser.parse(p, tz)  # noqa: E731
+
+    fills: list[Fill] = []
+    warnings: list[WarningItem] = []
+    for path in paths:
+        if not path.is_file():
+            raise InputError(f"file not found: {path}")
+        try:
+            res = parse(path)
+        except (OSError, UnicodeDecodeError) as e:
+            raise InputError(f"cannot read {path}: {e}") from None
+        except ValueError as e:
+            raise InputError(f"{path}: {e}") from None
+        warnings += [WarningItem(message=w, file=path.name) for w in res.warnings]
+        fills, dropped = dedupe(fills, res.fills)
+        if dropped:
+            warnings.append(WarningItem(
+                message=f"{dropped} duplicate fill(s) already loaded from an earlier file were skipped.",
+                file=path.name))
+    if not fills:
+        raise InputError("no readable fills in the input")
+    return fills, warnings
+
+
+def _analyze(args: argparse.Namespace) -> str:
+    try:
+        ZoneInfo(args.tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise InputError(f"unknown time zone {args.tz!r} (use an IANA name such as America/New_York)") from None
+
+    kinds = _pairs(args.account_kind, "account kind")
+    for name, kind in kinds.items():
+        if kind not in ACCOUNT_KINDS:
+            raise InputError(f"bad account kind for {name}: {kind!r} (use one of {', '.join(ACCOUNT_KINDS)})")
+    commission_default, commission_named = _per_name_or_all(args.commission, "commission")
+    stop_default, stop_named = _per_name_or_all(args.stated_stop_pts, "stated stop")
+    for root, pts in stop_named.items():
+        if root not in CONTRACT_SPECS:
+            raise InputError(f"bad stated stop: unknown root {root!r}")
+        if pts <= 0:
+            raise InputError(f"bad stated stop for {root}: must be above 0")
+    if stop_default is not None and stop_default <= 0:
+        raise InputError("bad stated stop: must be above 0")
+
+    fills, warnings = _parse_files([Path(p) for p in args.csv], args.platform,
+                                   Path(args.map) if args.map else None, args.tz)
+    names = sorted({f.account for f in fills})
+    unknown = sorted(set(kinds) - set(names))
+    if unknown:
+        raise InputError(f"--account-kind names account(s) not in the files: {', '.join(unknown)}")
+    accounts = {a: AccountInfo(account=a, kind=kinds.get(a, "live")) for a in names}
+    commission = {a: commission_named.get(a, commission_default) for a in names}
+    commission = {a: v for a, v in commission.items() if v is not None}
+    roots = {f.root for f in fills}
+    stops = {r: stop_named.get(r, stop_default) for r in roots}
+    stops = {r: v for r, v in stops.items() if v is not None}
+
+    try:
+        result = analyze(fills, accounts, stated_stop_pts=stops or None, level_hint=args.level_hint,
+                         commission_per_side=commission or None, input_warnings=warnings)
+    except ValueError as e:
+        raise InputError(str(e)) from None
+    return result.to_json()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="coach-engine", description="Trading coach stats engine")
+    sub = ap.add_subparsers(dest="command", required=True)
+    a = sub.add_parser("analyze", help="fills CSV(s) -> EngineResult JSON")
+    a.add_argument("csv", nargs="+", help="fills export(s), parsed then deduped in order")
+    a.add_argument("--platform", default="mapped",
+                   help="'mapped' (column map, the default) or a registered platform parser name")
+    a.add_argument("--map", help="column map JSON (required for --platform mapped)")
+    a.add_argument("--tz", required=True, help="IANA time zone of the file's timestamps")
+    a.add_argument("--commission", action="append", default=[], metavar="USD|ACC=USD",
+                   help="commission per side per contract, for fills without one; repeatable")
+    a.add_argument("--account-kind", action="append", default=[], metavar="ACC=KIND",
+                   help=f"account kind ({', '.join(ACCOUNT_KINDS)}); default live; repeatable")
+    a.add_argument("--stated-stop-pts", action="append", default=[], metavar="PTS|ROOT=PTS",
+                   help="intended stop in points, defines 1R; repeatable")
+    a.add_argument("--level-hint", choices=["new", "experienced"])
+    a.add_argument("-o", "--output", help="write the JSON here instead of stdout")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        text = _analyze(args)
+        if args.output:
+            Path(args.output).write_text(text + "\n", encoding="utf-8")
+        else:
+            sys.stdout.write(text + "\n")
+    except InputError as e:
+        print(f"coach-engine: error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"coach-engine: error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

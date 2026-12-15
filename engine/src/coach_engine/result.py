@@ -1,0 +1,522 @@
+"""EngineResult: the one structured result the coach may take numbers from (spec 9.2, 9.3).
+
+analyze() runs the whole pipeline over fills: trades, decisions, core metrics,
+segment cuts with confidence, rule simulations, target candidates and
+per-account drawdown. Every value the report may cite is also registered in a
+flat FieldRegistry under a stable, dot-joined id (e.g. "core.win_rate",
+"seg.time.0930-0940.net", "sim.cap_per_day.2.delta"). The registry is built by
+walking the result's own sections, so it is complete by construction:
+
+- an item's `ref` is its id prefix ("seg.nth.3+", "find.1", "sim.cap_per_day.2",
+  "target.win_rate", "acct.ACC1", "open.1"); `meta` and `core` use their names;
+- `metrics` folds into the prefix ("seg.nth.3+.win_rate"), `metrics_after`
+  becomes "after" ("sim.cap_per_day.2.after.net");
+- nested objects add their key ("sim.cap_per_day.2.rule.n");
+- None is never registered; decision ids, reasons and target inputs are not values.
+
+Accounts are aliased ACC1, ACC2, ... (sorted by name) in the registry and in
+llm_view(), which is the only thing meant for the Anthropic API.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from datetime import date, datetime, time
+from decimal import Decimal
+from statistics import median
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field as PydField, model_validator
+
+from coach_engine.contracts import CONTRACT_SPECS
+from coach_engine.decisions import group_decisions
+from coach_engine.drawdown import account_drawdown
+from coach_engine.metrics import CoreMetrics, core_metrics
+from coach_engine.models import AccountInfo, Decision, Fill
+from coach_engine.reconstruct import build_trades
+from coach_engine.segments import Segment, build_segments
+from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
+from coach_engine.stats import Baseline, Label, confidence
+from coach_engine.targets import target_candidates
+
+NEW_TRADER_N = 30  # spec 9.6: "new" under about 30 decisions
+WEIGHTS = {"strong": Decimal(1), "worth_testing": Decimal("0.5")}
+
+Kind = Literal["pct", "usd", "pts", "count", "ratio", "time", "date", "text"]
+NUMERIC_KINDS = frozenset({"pct", "usd", "pts", "count", "ratio", "time"})
+Level = Literal["new", "experienced"]
+
+
+# --- field registry ---------------------------------------------------------
+
+_ID = re.compile(r"[^\s{}.]+(\.[^\s{}.]+)+")
+_UNSAFE = re.compile(r"[\s{}.]")
+
+
+def safe_key(key: str) -> str:
+    """One id component: dots, whitespace and braces become "_" ("1.5" -> "1_5")."""
+    return _UNSAFE.sub("_", key)
+
+
+class Field(BaseModel):
+    """One citable value. Numbers are Decimal (int for whole counts); JSON keeps Decimals as strings."""
+
+    value: Decimal | int | str | date
+    kind: Kind
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_json(cls, data: Any) -> Any:
+        # JSON gives Decimals and dates back as strings: restore them from the kind.
+        if isinstance(data, dict) and isinstance(data.get("value"), str):
+            kind = data.get("kind")
+            if kind in NUMERIC_KINDS:
+                data = {**data, "value": Decimal(data["value"])}
+            elif kind == "date":
+                data = {**data, "value": date.fromisoformat(data["value"])}
+        return data
+
+
+class FieldRegistry(BaseModel):
+    fields: dict[str, Field] = PydField(default_factory=dict)
+
+    def add(self, fid: str, value: Decimal | int | str | date | None, kind: Kind) -> None:
+        """Register a value; None is skipped. Ids are unique, dot-joined, without whitespace or braces."""
+        if not _ID.fullmatch(fid):
+            raise ValueError(f"bad field id {fid!r}")
+        if fid in self.fields:
+            raise ValueError(f"duplicate field id {fid!r}")
+        if value is None:
+            return
+        self.fields[fid] = Field(value=value, kind=kind)
+
+
+# Kind by leaf key name. Every registered leaf must be listed: a new field forces a choice here.
+_KINDS: dict[str, Kind] = {
+    **dict.fromkeys(("win_rate", "breakeven_wr", "cost_share_of_gross"), "pct"),
+    **dict.fromkeys((
+        "avg_win", "avg_loss", "median_win", "median_loss", "expectancy", "expectancy_per_contract",
+        "net", "gross", "costs", "max_drawdown", "impact", "delta", "net_before", "net_after",
+        "delta_second_half", "affected_removal_delta", "p05", "p10", "p50", "p90", "p95", "r_usd",
+        "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
+    ), "usd"),
+    **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "stated_stop_pts"), "pts"),
+    # counts; some are averages of counts (trades_per_day) and may be fractional
+    **dict.fromkeys((
+        "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak", "trades_per_day",
+        "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
+        "minutes", "qty",
+    ), "count"),
+    **dict.fromkeys(("rr_achieved", "profit_factor", "r_multiple"), "ratio"),
+    "median_hold_s": "time",
+    **dict.fromkeys(("date_from", "date_to"), "date"),
+    **dict.fromkeys((
+        "label", "kind", "id", "r_source", "level", "primary_root", "roots", "cut", "key",
+        "direction", "seg", "chosen_on_first_half", "holds", "approximate", "breached",
+        "is_estimate", "arithmetic", "metric_id", "start", "end", "root", "expiry", "since",
+        "drawdown_type",
+    ), "text"),
+}
+_NOT_VALUES = frozenset({"ref", "decision_ids", "reasons", "inputs", "account", "alias"})
+
+
+def _scalar(v: Any) -> Decimal | int | str | date:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, time):
+        return v.strftime("%H:%M")
+    if isinstance(v, list):
+        if not all(isinstance(x, str) for x in v):
+            raise TypeError(f"cannot register a list of {v!r}")
+        return ", ".join(v)
+    return v
+
+
+def _register(reg: FieldRegistry, prefix: str, data: dict[str, Any],
+              kinds: dict[str, Kind] | None = None) -> None:
+    for k, v in data.items():
+        if k in _NOT_VALUES or v is None:
+            continue
+        if k == "metrics":
+            _register(reg, prefix, v, kinds)
+        elif k == "metrics_after":
+            _register(reg, f"{prefix}.after", v, kinds)
+        elif isinstance(v, dict):
+            _register(reg, f"{prefix}.{k}", v, kinds)
+        else:
+            kind = (kinds or {}).get(k) or _KINDS.get(k)
+            if kind is None:
+                raise KeyError(f"no field kind for {prefix}.{k}")
+            reg.add(f"{prefix}.{k}", _scalar(v), kind)
+
+
+# --- result sections --------------------------------------------------------
+
+class Meta(BaseModel):
+    n: int  # decisions
+    n_trades: int  # closed trades behind those decisions
+    n_days: int
+    n_open_positions: int
+    date_from: date
+    date_to: date
+    roots: list[str]
+    primary_root: str
+    r_usd: Decimal
+    r_source: Literal["stated", "median_loss"]
+    stated_stop_pts: Decimal | None
+    level: Level
+    n_cuts_tested: int
+
+
+class SegConfidence(BaseModel):
+    label: Label
+    trades_needed: int | None
+    baseline: Baseline
+    reasons: list[str]
+
+
+class SegmentOut(BaseModel):
+    ref: str
+    cut: str
+    key: str
+    label: str
+    impact: Decimal  # removal delta: net without these decisions minus net. Positive: they hurt.
+    confidence: SegConfidence
+    metrics: CoreMetrics
+    decision_ids: list[str]
+
+
+class FindingOut(BaseModel):
+    """A segment worth reporting (findings) or one that needs more trades (not_sure_yet)."""
+    ref: str
+    seg: str  # the segment's ref, for citing more of its fields
+    cut: str
+    key: str
+    label: str
+    direction: Literal["harmful", "helpful"]
+    impact: Decimal
+    confidence: SegConfidence
+    metrics: CoreMetrics
+
+
+class OOSOut(BaseModel):
+    chosen_on_first_half: str  # rule id
+    delta_second_half: Decimal
+    holds: bool
+
+
+class SimConfidence(BaseModel):
+    label: Label
+    trades_needed: int | None
+    # Removal delta of the affected decisions: labels the pattern only. For scaling
+    # rules it is not the rule's effect; cite SimOut.delta for that.
+    affected_removal_delta: Decimal
+    baseline: Baseline
+    reasons: list[str]
+
+
+class SimOut(BaseModel):
+    ref: str
+    rule: RuleSpec
+    net_before: Decimal
+    net_after: Decimal
+    delta: Decimal  # simulated net change: the number to display and cite
+    n_affected: int
+    approximate: bool
+    oos: OOSOut | None
+    confidence: SimConfidence
+    metrics_after: CoreMetrics
+
+
+class TargetOut(BaseModel):
+    ref: str
+    metric_id: str
+    baseline: Decimal | None
+    target: Decimal
+    arithmetic: str
+    inputs: dict[str, str]  # input name -> field id
+
+
+class AccountOut(BaseModel):
+    ref: str
+    alias: str
+    account: str  # real name: never in llm_view()
+    kind: str
+    n_trades: int
+    net: Decimal  # the account's own realized net, all its trades
+    max_dd_eod: Decimal
+    max_dd_realized: Decimal
+    est_intraday_trailing: Decimal | None  # estimate, may understate (spec 9.1)
+    is_estimate: bool
+    breached: bool
+    drawdown_limit_usd: Decimal | None
+    drawdown_type: str | None
+
+
+class OpenPositionOut(BaseModel):
+    ref: str
+    alias: str
+    account: str
+    root: str
+    expiry: str
+    direction: Literal["long", "short"]
+    qty: int  # contracts, unsigned
+    since: datetime
+
+
+class WarningItem(BaseModel):
+    message: str
+    account: str | None = None  # real name; aliased in llm_view()
+    file: str | None = None  # source file name; never in llm_view()
+
+    def text(self, alias: str | None = None) -> str:
+        who = alias or self.account
+        return f"{who}: {self.message}" if who else self.message
+
+
+class EngineResult(BaseModel):
+    meta: Meta
+    core: CoreMetrics
+    segments: list[SegmentOut]
+    findings: list[FindingOut]
+    sims: list[SimOut]
+    targets: list[TargetOut]
+    not_sure_yet: list[FindingOut]
+    accounts: list[AccountOut]
+    open_positions: list[OpenPositionOut]
+    warnings: list[WarningItem]
+    registry: FieldRegistry
+
+    def to_json(self) -> str:
+        """The full result (real account names and decision ids kept) as deterministic JSON."""
+        return self.model_dump_json(indent=2)
+
+    def _aliases(self) -> dict[str, str]:
+        return {a.account: a.alias for a in self.accounts}
+
+    def llm_view(self) -> dict[str, Any]:
+        """JSON-safe summary for the coach: registry and sections, accounts aliased, no
+        decision/trade ids, reasons, file names or raw fills."""
+        aliases = self._aliases()
+        conf_drop = {"confidence": {"reasons"}}
+        return {
+            "meta": self.meta.model_dump(mode="json"),
+            "core": self.core.model_dump(mode="json"),
+            "segments": [s.model_dump(mode="json", exclude={"decision_ids": True, **conf_drop})
+                         for s in self.segments],
+            "findings": [f.model_dump(mode="json", exclude=conf_drop) for f in self.findings],
+            "sims": [s.model_dump(mode="json", exclude=conf_drop) for s in self.sims],
+            "targets": [t.model_dump(mode="json") for t in self.targets],
+            "not_sure_yet": [u.model_dump(mode="json", exclude=conf_drop) for u in self.not_sure_yet],
+            "accounts": [a.model_dump(mode="json", exclude={"account"}) for a in self.accounts],
+            "open_positions": [p.model_dump(mode="json", exclude={"account"})
+                               for p in self.open_positions],
+            "warnings": [w.text(aliases.get(w.account or "")) for w in self.warnings],
+            "fields": {fid: f.model_dump(mode="json") for fid, f in self.registry.fields.items()},
+        }
+
+
+# --- analysis ---------------------------------------------------------------
+
+def _per_side(fills: list[Fill], accounts: dict[str, AccountInfo],
+              arg: dict[str, Decimal] | None) -> dict[str, Decimal]:
+    out: dict[str, Decimal] = {}
+    for name in sorted({f.account for f in fills}):
+        value = (arg or {}).get(name)
+        if value is None and name in accounts:
+            value = accounts[name].commission_per_side
+        if value is not None:
+            out[name] = value
+    missing = sorted({f.account for f in fills if f.commission is None and f.account not in out})
+    if missing:
+        raise ValueError(
+            f"no commission for account(s) {', '.join(missing)}: some fills have no commission "
+            "and no commission per side was given (set --commission or the account's commission_per_side)"
+        )
+    return out
+
+
+def _r_usd(ds: list[Decision], primary: str,
+           stated: dict[str, Decimal] | None) -> tuple[Decimal, Literal["stated", "median_loss"], Decimal | None]:
+    if stated and primary in stated:
+        pts = stated[primary]
+        if pts <= 0:
+            raise ValueError(f"stated stop for {primary} must be positive")
+        return pts * CONTRACT_SPECS[primary].point_value, "stated", pts
+    per_contract = [d.net_usd / d.size for d in ds if d.outcome == "loss"]
+    if not per_contract:
+        raise ValueError("need a stated stop or at least one loss to set 1R")
+    return abs(Decimal(median(per_contract))), "median_loss", None
+
+
+def _level(n: int, hint: str | None) -> Level:
+    if hint not in (None, "new", "experienced"):
+        raise ValueError(f"level_hint must be 'new' or 'experienced', not {hint!r}")
+    if n < NEW_TRADER_N:
+        return "new"
+    return "new" if hint == "new" else "experienced"
+
+
+def _seg_out(seg: Segment, ds: list[Decision], n_cuts: int) -> SegmentOut:
+    c = confidence(seg, ds, n_cuts)
+    return SegmentOut(
+        ref=f"seg.{seg.cut}.{safe_key(seg.key)}", cut=seg.cut, key=seg.key, label=seg.label,
+        impact=c.delta,
+        confidence=SegConfidence(label=c.label, trades_needed=c.trades_needed,
+                                 baseline=c.baseline, reasons=c.reasons),
+        metrics=seg.metrics, decision_ids=seg.decision_ids,
+    )
+
+
+def _ranked(segs: list[SegmentOut], prefix: str) -> list[FindingOut]:
+    """Sorted by |impact| x confidence weight, descending; ties keep cut/key order."""
+    order = sorted(enumerate(segs),
+                   key=lambda p: (-abs(p[1].impact) * WEIGHTS.get(p[1].confidence.label, Decimal(1)), p[0]))
+    return [
+        FindingOut(
+            ref=f"{prefix}.{i}", seg=s.ref, cut=s.cut, key=s.key, label=s.label,
+            direction="harmful" if s.impact > s.confidence.baseline.p90 else "helpful",
+            impact=s.impact, confidence=s.confidence, metrics=s.metrics,
+        )
+        for i, (_, s) in enumerate(order, start=1)
+    ]
+
+
+def _sim_ref(sim: SimResult) -> str:
+    kind, rid = sim.rule.kind, sim.rule.id
+    param = rid[len(kind) + 1:] if rid != kind else ""
+    return f"sim.{kind}" + (f".{safe_key(param)}" if param else "")
+
+
+def _sim_out(sim: SimResult) -> SimOut:
+    c = sim.confidence
+    oos = None if sim.oos is None else OOSOut(
+        chosen_on_first_half=sim.oos.chosen_on_first_half.id,
+        delta_second_half=sim.oos.delta_second_half, holds=sim.oos.holds)
+    return SimOut(
+        ref=_sim_ref(sim), rule=sim.rule, net_before=sim.net_before, net_after=sim.net_after,
+        delta=sim.delta, n_affected=sim.n_affected, approximate=sim.approximate, oos=oos,
+        confidence=SimConfidence(label=c.label, trades_needed=c.trades_needed,
+                                 affected_removal_delta=c.delta, baseline=c.baseline,
+                                 reasons=c.reasons),
+        metrics_after=sim.metrics_after,
+    )
+
+
+_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "count", "expectancy": "usd"}
+
+
+def _build_registry(r: EngineResult) -> FieldRegistry:
+    reg = FieldRegistry()
+    _register(reg, "meta", r.meta.model_dump())
+    _register(reg, "core", r.core.model_dump())
+    for item in (*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.accounts, *r.open_positions):
+        _register(reg, item.ref, item.model_dump())
+    for t in r.targets:
+        kind = _TARGET_KINDS.get(t.metric_id)
+        if kind is None:
+            raise KeyError(f"no field kind for target {t.metric_id!r}")
+        _register(reg, t.ref, t.model_dump(), {"baseline": kind, "target": kind})
+    aliases = r._aliases()
+    for i, w in enumerate(r.warnings, start=1):
+        reg.add(f"warn.{i}", w.text(aliases.get(w.account or "")), "text")
+    return reg
+
+
+def analyze(
+    fills: list[Fill],
+    accounts: dict[str, AccountInfo],
+    stated_stop_pts: dict[str, Decimal] | None = None,
+    level_hint: str | None = None,
+    commission_per_side: dict[str, Decimal] | None = None,
+    input_warnings: list[WarningItem] | None = None,
+) -> EngineResult:
+    """Run the engine over fills and return the EngineResult.
+
+    Accounts missing from `accounts` count as live. Commission per side comes from
+    `commission_per_side`, else the AccountInfo; a fill without its own commission
+    and neither setting is an error. 1R uses the stated stop for the root with the
+    most decisions, else |median loss per contract|; with neither, analyze raises.
+    """
+    names = sorted({f.account for f in fills})
+    infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
+    alias = {a: f"ACC{i}" for i, a in enumerate(names, start=1)}
+
+    trades, open_pos = build_trades(fills, _per_side(fills, infos, commission_per_side))
+    ds = group_decisions(trades, infos)
+    if not ds:
+        raise ValueError("no closed trades to analyze (positions still open, or only sim accounts)")
+    for d in ds:
+        if d.outcome is None:
+            raise ValueError(f"decision without an outcome: {d.id}")
+
+    roots = Counter(d.root for d in ds)
+    primary = min(roots, key=lambda r: (-roots[r], r))
+    r_usd, r_source, stop_pts = _r_usd(ds, primary, stated_stop_pts)
+
+    core = core_metrics(ds, r_usd)
+    raw_segments = build_segments(ds, r_usd)
+    n_cuts = len(raw_segments)
+    segments = [_seg_out(s, ds, n_cuts) for s in raw_segments]
+    sims_raw = simulate_rules(ds, r_usd, raw_segments)
+    sims = [_sim_out(s) for s in sims_raw]
+    targets = [
+        TargetOut(ref=f"target.{safe_key(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
+                  target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
+        for t in target_candidates(core, sims_raw)
+    ]
+    findings = _ranked([s for s in segments if s.confidence.label in WEIGHTS], "find")
+    unsure = _ranked([s for s in segments if s.confidence.label == "too_early"], "unsure")
+
+    acct_out = []
+    for a in names:
+        info = infos[a].model_copy(update={"account": a})
+        dd = account_drawdown(trades, info, Decimal(0))
+        mine = [t for t in trades if t.account == a]
+        acct_out.append(AccountOut(
+            ref=f"acct.{alias[a]}", alias=alias[a], account=a, kind=info.kind, n_trades=len(mine),
+            net=sum((t.net_usd for t in mine), Decimal(0)), max_dd_eod=dd.max_dd_eod,
+            max_dd_realized=dd.max_dd_realized, est_intraday_trailing=dd.est_intraday_trailing,
+            is_estimate=dd.is_estimate, breached=dd.breached,
+            drawdown_limit_usd=info.drawdown_limit_usd, drawdown_type=info.drawdown_type,
+        ))
+
+    open_sorted = sorted(open_pos, key=lambda p: (p.since_ts, p.account, p.root, p.expiry))
+    open_out = [
+        OpenPositionOut(ref=f"open.{i}", alias=alias[p.account], account=p.account, root=p.root,
+                        expiry=p.expiry, direction="long" if p.qty > 0 else "short",
+                        qty=abs(p.qty), since=p.since_ts)
+        for i, p in enumerate(open_sorted, start=1)
+    ]
+
+    warnings = list(input_warnings or [])
+    warnings += [
+        WarningItem(account=a, message="sim account: left out of trader-level stats; "
+                                       "its own figures are still listed per account.")
+        for a in names if infos[a].kind == "sim"
+    ]
+    warnings += [
+        WarningItem(account=p.account, message=(
+            f"position still open at the end of the data: {p.direction} {p.qty} {p.root} {p.expiry} "
+            f"since {p.since:%Y-%m-%d %H:%M} ET. It is left out of the stats until an upload "
+            "brings the closing fill."))
+        for p in open_out
+    ]
+
+    meta = Meta(
+        n=len(ds), n_trades=sum(len(d.trade_ids) for d in ds),
+        n_days=len({d.trading_day for d in ds}), n_open_positions=len(open_out),
+        date_from=min(d.trading_day for d in ds), date_to=max(d.trading_day for d in ds),
+        roots=sorted(roots), primary_root=primary, r_usd=r_usd, r_source=r_source,
+        stated_stop_pts=stop_pts, level=_level(len(ds), level_hint), n_cuts_tested=n_cuts,
+    )
+    result = EngineResult(
+        meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,
+        not_sure_yet=unsure, accounts=acct_out, open_positions=open_out, warnings=warnings,
+        registry=FieldRegistry(),
+    )
+    result.registry = _build_registry(result)
+    return result
