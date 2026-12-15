@@ -1,0 +1,8 @@
+golden/
+.superpowers/
+__pycache__/
+.venv/
+*.pyc
+.pytest_cache/
+node_modules/
+.env
