@@ -78,6 +78,28 @@ def test_baseline_is_removal_delta():
                                              p90=D("0.00"), p95=D("0.00"))
 
 
+def test_baseline_samples_without_replacement():
+    # distinct nets, k = n: only drawing every decision exactly once gives -sum
+    nets = [round(0.37 * i - 9, 2) for i in range(60)]
+    ds = history(nets)
+    total = -sum(d.net_usd for d in ds)
+    assert len({d.net_usd for d in ds}) == 60
+    b = chance_baseline(ds, 60)
+    assert b == Baseline(p05=total, p10=total, p50=total, p90=total, p95=total)
+
+
+def test_baseline_percentile_levels():
+    # one baseline against a manual np.percentile over the same rng draws
+    ds = history(normal_nets(200, seed=3))
+    nets = np.array([float(d.net_usd) for d in ds])
+    u = np.random.default_rng(7).random((2000, 200))
+    idx = np.argpartition(u, 29, axis=1)[:, :30]
+    p = np.percentile(-nets[idx].sum(axis=1), [5, 10, 50, 90, 95])
+    want = [D(float(x)).quantize(CENT) for x in p]
+    b = chance_baseline(ds, 30)
+    assert [b.p05, b.p10, b.p50, b.p90, b.p95] == want
+
+
 def test_baseline_rejects_bad_k():
     ds = history([1] * 10)
     with pytest.raises(ValueError):
@@ -112,6 +134,20 @@ def test_random_segment_not_strong():
     c = confidence(seg, ds, n_cuts_tested=1)
     assert c.label != "strong"
     assert c.label in ("worth_testing", "none")
+
+
+def test_random_large_segment_rarely_strong():
+    # 60 random decisions of 200 (n >= STRONG_N), 100 seeds, one cut tested.
+    # Under the null, strong should come up at most at the family alpha (0.10);
+    # observed: 6 strong, 11 worth_testing, 83 none. Without the strong gates
+    # every segment clearing p10/p90 would be strong (17), failing the cap.
+    labels = []
+    for s in range(100):
+        ds = history(normal_nets(200, seed=s))
+        picks = np.random.default_rng(s).choice(200, 60, replace=False)
+        labels.append(confidence(segment(ds, [f"D{i}" for i in picks]), ds, 1).label)
+    assert labels.count("strong") <= 10
+    assert labels.count("worth_testing") >= 5  # cleared the baseline, stopped by the gates
 
 
 def test_thin_segment_too_early_with_needed():
@@ -245,6 +281,17 @@ def test_confidence_result_shape():
     assert c.reasons and all(isinstance(r, str) for r in c.reasons)
 
 
+def test_confidence_ci_uses_bonferroni_alpha():
+    ds, seg = _moderate_effect()
+    ids = set(seg.decision_ids)
+    inside = [d.net_usd for d in ds if d.id in ids]
+    rest = [d.net_usd for d in ds if d.id not in ids]
+    for cuts in (1, 12):
+        lo, hi = bootstrap_diff_ci(inside, rest, 0.10 / cuts)
+        c = confidence(seg, ds, n_cuts_tested=cuts)
+        assert any(f"[{lo}, {hi}] at alpha {0.10 / cuts:.4g}," in r for r in c.reasons)
+
+
 def test_confidence_rejects_bad_input():
     ds = history([1] * 50)
     seg = segment(ds, ["D1"])
@@ -266,12 +313,22 @@ def test_halves_need_both_groups_in_each_half():
 
 
 def test_halves_split_on_median_day():
-    # 4 days -> days 0,1 first half, days 2,3 second half. Segment is worse
-    # than the rest on days 0 and 2 only; that is enough when the sign holds.
-    nets = [-20, 5, 5, 5, 0, 0, -20, 5, 5, 5, 0, 0]
+    # 4 days -> median (lower middle) is day 1; days 0,1 first half, days 2,3
+    # second half. The segment's only first-half decision sits on day 1, so a
+    # split with "<" instead of "<=" would leave the first half without one.
+    nets = [5, 5, 5, -20, 5, 5, -20, 5, 5, 5, 0, 0]
     ds = [dec(i, n, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3][i]) for i, n in enumerate(nets)]
-    seg = segment(ds, ["D0", "D6"])
+    seg = segment(ds, ["D3", "D6"])
     assert halves_agree(seg, ds) is True
+
+
+def test_halves_exact_tie_is_not_agreement():
+    # each of two days: segment {0.10, 0.20} vs rest {0.15, 0.15}. Means tie
+    # exactly; float means differ by ~2.8e-17 with the same sign on both days.
+    nets = [0.10, 0.20, 0.15, 0.15] * 2
+    ds = [dec(i, n, i // 4) for i, n in enumerate(nets)]
+    seg = segment(ds, ["D0", "D1", "D4", "D5"])
+    assert halves_agree(seg, ds) is False
 
 
 def test_bootstrap_ci_deterministic_and_separates():

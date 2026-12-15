@@ -97,12 +97,22 @@ def chance_baseline(ds: Sequence[Decision], k: int, draws: int = 2000, seed: int
                     p90=_cents(p[3]), p95=_cents(p[4]))
 
 
-def _half_diffs(seg: Segment, ds: Sequence[Decision]) -> tuple[float, float] | None:
+def _mean(xs: Sequence[Decision]) -> Decimal:
+    return sum((d.net_usd for d in xs), Decimal(0)) / len(xs)
+
+
+def _sign(x: Decimal) -> int:
+    return (x > 0) - (x < 0)
+
+
+def _half_diffs(seg: Segment, ds: Sequence[Decision]) -> tuple[Decimal, Decimal] | None:
     """(segment mean - rest mean) in the earlier and later half of the history.
 
     Split at the median distinct trading day (lower middle for an even count):
     days on or before it are the first half. None if either half lacks a
-    segment or a rest decision.
+    segment or a rest decision. Means are taken in Decimal, so an exact tie
+    gives exactly 0 (equal rationals round to the same Decimal quotient),
+    never a float residue with a sign.
     """
     inside, _ = _split(seg, ds)
     ids = {d.id for d in inside}
@@ -117,7 +127,7 @@ def _half_diffs(seg: Segment, ds: Sequence[Decision]) -> tuple[float, float] | N
         r = [d for d in half if d.id not in ids]
         if not s or not r:
             return None
-        diffs.append(float(_nets(s).mean() - _nets(r).mean()))
+        diffs.append(_mean(s) - _mean(r))
     return diffs[0], diffs[1]
 
 
@@ -126,8 +136,8 @@ def halves_agree(seg: Segment, ds: Sequence[Decision]) -> bool:
     diffs = _half_diffs(seg, ds)
     if diffs is None:
         return False
-    a, b = np.sign(diffs[0]), np.sign(diffs[1])
-    return bool(a != 0 and a == b)
+    a, b = _sign(diffs[0]), _sign(diffs[1])
+    return a != 0 and a == b
 
 
 def _boot_means(x: np.ndarray, rng: np.random.Generator, draws: int) -> np.ndarray:
@@ -199,9 +209,10 @@ def confidence(seg: Segment, ds: Sequence[Decision], n_cuts_tested: int) -> Conf
     want = -1 if delta > base.p50 else 1 if delta < base.p50 else 0
 
     diffs = _half_diffs(seg, ds)
-    agree = want != 0 and diffs is not None and all(np.sign(x) == want for x in diffs)
+    agree = want != 0 and diffs is not None and all(_sign(x) == want for x in diffs)
     halves_txt = "n/a" if diffs is None else f"{diffs[0]:+.2f}, {diffs[1]:+.2f}"
-    reasons.append(f"halves agree: {'pass' if agree else 'fail'} (seg - rest by half: {halves_txt})")
+    reasons.append(f"halves agree with effect direction: {'pass' if agree else 'fail'} "
+                   f"(seg - rest by half: {halves_txt})")
 
     alpha = FAMILY_ALPHA / n_cuts_tested
     lo, hi = bootstrap_diff_ci([d.net_usd for d in inside], [d.net_usd for d in rest], alpha)
