@@ -44,3 +44,21 @@ def test_cluster_warning_silent_on_normal_open():
 def test_cluster_warning_empty_and_thin():
     assert tz_cluster_warning([]) is None
     assert tz_cluster_warning([datetime(2026, 3, d, 8, 35, tzinfo=ET) for d in range(2, 6)]) is None  # only 4
+
+
+def test_cluster_warning_ignores_overnight_fills_before_picking_first_entry():
+    # An overnight fill each day must not hide the 08:35 first entry (nor count as the first entry).
+    ts = []
+    for d in range(2, 20):
+        ts.append(datetime(2026, 3, d, 2, 0, tzinfo=ET))
+        ts.append(datetime(2026, 3, d, 8, 35, tzinfo=ET))
+    assert "hour" in tz_cluster_warning(ts)
+
+
+def test_cluster_warning_ignores_afternoon_only_days():
+    assert tz_cluster_warning([datetime(2026, 3, d, 13, 0, tzinfo=ET) for d in range(2, 20)]) is None
+
+
+def test_cluster_warning_rejects_naive():
+    with pytest.raises(ValueError):
+        tz_cluster_warning([datetime(2026, 3, 2, 8, 35)])

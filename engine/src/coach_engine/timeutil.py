@@ -8,6 +8,8 @@ ET = ZoneInfo("America/New_York")
 SESSION_START = time(18, 0)
 _MIN_COUNT = 5
 _RATIO = 2
+_FIRST_ENTRY_FROM = time(8, 0)
+_FIRST_ENTRY_BEFORE = time(12, 0)
 
 
 def to_eastern(naive_or_aware: datetime, source_tz: str) -> datetime:
@@ -35,10 +37,16 @@ def tz_cluster_warning(first_entries_et: list[datetime]) -> str | None:
 
     Counts each day's first entry in [08:30, 09:30), [09:30, 10:30) and [10:30, 11:30) ET.
     Fires when an off-hour window has at least 2x the 09:30 window's count and at least 5 entries.
+    Timestamps before 08:00 or at/after 12:00 ET are ignored when picking each day's first entry,
+    so overnight fills do not hide the morning open. Naive datetimes raise ValueError.
     """
     firsts: dict[date, datetime] = {}
     for ts in first_entries_et:
+        if ts.tzinfo is None:
+            raise ValueError("tz_cluster_warning requires aware datetimes")
         ts = ts.astimezone(ET)
+        if not (_FIRST_ENTRY_FROM <= ts.time() < _FIRST_ENTRY_BEFORE):
+            continue
         if ts.date() not in firsts or ts < firsts[ts.date()]:
             firsts[ts.date()] = ts
     early = on_open = late = 0
