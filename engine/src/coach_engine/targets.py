@@ -12,6 +12,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal
 
 from pydantic import BaseModel
 
+from coach_engine.ids import sim_ref
 from coach_engine.metrics import CoreMetrics
 from coach_engine.simulate import CapPerDay, SimResult
 
@@ -89,13 +90,13 @@ def _trades_per_day(m: CoreMetrics, sims: Sequence[SimResult]) -> TargetCandidat
     if not caps:
         return None
     best = min(caps, key=lambda s: (-s.delta, s.rule.n))  # highest delta, then smaller n
-    rid = best.rule.id
+    ref = sim_ref(best.rule)
     return TargetCandidate(
         metric_id="trades_per_day", baseline=m.trades_per_day, target=Decimal(best.rule.n),
         arithmetic=(f"best {best.confidence.label} daily cap: {best.rule.n} trades/day "
                     f"(simulated net change {_c(best.delta)})"),
-        inputs={"n": f"sim.{rid}.rule.n", "delta": f"sim.{rid}.delta",
-                "label": f"sim.{rid}.confidence.label", "baseline": "core.trades_per_day"},
+        inputs={"n": f"{ref}.rule.n", "delta": f"{ref}.delta",
+                "label": f"{ref}.confidence.label", "baseline": "core.trades_per_day"},
     )
 
 

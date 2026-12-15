@@ -3,6 +3,7 @@ from decimal import Decimal as D
 
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import Decision
+from coach_engine import targets
 from coach_engine.simulate import CapPerDay, Cooldown, SimResult
 from coach_engine.stats import Baseline, Confidence
 from coach_engine.targets import (
@@ -196,3 +197,11 @@ def test_all_decimal():
     for c in target_candidates(metrics(), sims):
         assert isinstance(c.target, D)
         assert c.baseline is None or isinstance(c.baseline, D)
+
+
+def test_trades_per_day_inputs_use_the_shared_sim_ref(monkeypatch):
+    # targets.py and result.py must name a sim the same way: both go through ids.sim_ref
+    monkeypatch.setattr(targets, "sim_ref", lambda rule: f"sim.SHARED_{rule.kind}")
+    c = by_id(target_candidates(metrics(), [sim_result(CapPerDay(n=3), "100", "strong")]))
+    assert c["trades_per_day"].inputs["delta"] == "sim.SHARED_cap_per_day.delta"
+    assert c["trades_per_day"].inputs["n"] == "sim.SHARED_cap_per_day.rule.n"

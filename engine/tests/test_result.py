@@ -8,7 +8,17 @@ import pytest
 
 from coach_engine.contracts import parse_symbol
 from coach_engine.models import AccountInfo, Fill
-from coach_engine.result import EngineResult, Field, FieldRegistry, analyze
+from coach_engine.ids import safe_token, sim_ref
+from coach_engine.result import (
+    EngineResult,
+    Field,
+    FieldRegistry,
+    WarningItem,
+    _register,
+    _sim_out,
+    analyze,
+)
+from coach_engine.simulate import CapPerDay, DailyStop, NoSizeUpAfterLoss, SkipWindow
 from coach_engine.timeutil import ET
 
 ACCT = "ALPHA-ACCT-55821"
@@ -188,11 +198,11 @@ def test_no_account_or_fill_ids_in_llm_view_of_csv_fixture(cmap):
 def test_id_grammar_and_examples(big):
     fields = big.registry.fields
     for fid in fields:
-        assert re.fullmatch(r"[^\s{}.]+(\.[^\s{}.]+)+", fid), fid
+        assert re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+", fid), fid
     for fid in ("core.win_rate", "core.n", "meta.n", "meta.r_usd", "meta.n_cuts_tested",
-                "meta.date_from", "meta.date_to", "seg.nth.3+.win_rate", "seg.nth.1.net",
-                "seg.size.1.n", "seg.hold.1-5m.n", "seg.nth.3+.impact",
-                "seg.nth.3+.confidence.label", "sim.cap_per_day.2.delta",
+                "meta.date_from", "meta.date_to", "seg.nth.3plus.win_rate", "seg.nth.1.net",
+                "seg.size.1.n", "seg.hold.1-5m.n", "seg.nth.3plus.impact",
+                "seg.nth.3plus.confidence.label", "seg.day_count.3plus.n", "sim.cap_per_day.2.delta",
                 "sim.cap_per_day.2.rule.n", "sim.cap_per_day.2.after.net",
                 "sim.cap_per_day.2.net_before", "sim.cap_per_day.2.net_after",
                 "sim.cap_per_day.2.n_affected", "sim.daily_stop.1.rule.r_multiple",
@@ -215,6 +225,18 @@ def test_kinds(big):
     assert k["meta.date_from"] == "date"
     assert k["meta.r_source"] == k["seg.nth.1.label"] == k["sim.cap_per_day.2.rule.kind"] == "text"
     assert k["target.win_rate.target"] == "pct"
+    # trades_per_day is an average of counts, so it can be fractional: a ratio, not a count
+    assert k["core.trades_per_day"] == k["seg.nth.1.trades_per_day"] == "ratio"
+    assert big.core.trades_per_day != big.core.trades_per_day.to_integral_value()
+    if "target.trades_per_day.target" in k:
+        assert k["target.trades_per_day.target"] == k["target.trades_per_day.baseline"] == "ratio"
+
+
+def test_trades_per_day_target_kind_is_ratio(big):
+    t = next((t for t in big.targets if t.metric_id == "trades_per_day"), None)
+    assert t is not None, "fixture should produce a trades_per_day target"
+    assert big.registry.fields["target.trades_per_day.baseline"].kind == "ratio"
+    assert big.registry.fields["target.trades_per_day.target"].kind == "ratio"
 
 
 def test_every_target_input_resolves(big):
@@ -236,7 +258,7 @@ def test_sim_delta_is_the_display_number(big):
 
 
 def test_none_values_not_registered():
-    # all winners but one loss: profit factor exists; a set with no wins leaves avg_win None
+    # every decision loses: with no wins, avg_win and rr_achieved are None and not registered
     r = analyze(make_fills([[-2, -3, -1]] * 3), infos(ACCT))
     assert r.core.avg_win is None
     assert "core.avg_win" not in r.registry.fields
@@ -253,6 +275,7 @@ def test_size_keys_sanitized():
         f.fill_id = "B" + (f.fill_id or "")
     r = analyze(a + b, infos(ACCT, COPY))
     assert [s.key for s in r.segments if s.cut == "size"] == ["1.5"]
+    assert next(s.ref for s in r.segments if s.cut == "size") == "seg.size.1_5"
     assert "seg.size.1_5.n" in r.registry.fields
     assert r.registry.fields["seg.size.1_5.n"].value == 50
 
@@ -262,7 +285,8 @@ def test_registry_rejects_bad_and_duplicate_ids():
     reg.add("core.n", 3, "count")
     reg.add("core.x", None, "usd")
     assert "core.x" not in reg.fields
-    for bad in ("core.n", "seg.a b.n", "seg.{x}.n", "core..n", "core"):
+    for bad in ("core.n", "seg.a b.n", "seg.{x}.n", "core..n", "core", "seg.nth.3+.n",
+                "seg.hold.<1m.n", "seg.hold.>15m.n", "acct.ACC1:x.n", "seg.é.n"):
         with pytest.raises(ValueError):
             reg.add(bad, 1, "count")
 
@@ -286,7 +310,7 @@ def test_findings_sorted_and_numbered(big):
         assert f.direction == ("harmful" if f.impact > seg.confidence.baseline.p90 else "helpful")
         assert big.registry.fields[f"{f.ref}.impact"].value == f.impact
         assert big.registry.fields[f"{f.ref}.seg"].value == f.seg
-    nth3 = next(f for f in big.findings if f.seg == "seg.nth.3+")
+    nth3 = next(f for f in big.findings if f.seg == "seg.nth.3plus")
     assert nth3.direction == "harmful"
 
 
@@ -316,6 +340,36 @@ def test_r_usd_stated_and_median_loss():
     assert other_root.meta.r_source == "median_loss"
 
 
+def test_median_loss_uses_primary_root_only():
+    # MES is the primary root (8 decisions); MNQ (4 decisions) has much bigger losses.
+    mes = make_fills([[4, -2, -3, 1]] * 2)
+    mnq = make_fills([[-40, -50]] * 2, symbol="MNQ 03-26")
+    for f in mnq:
+        f.ts += timedelta(minutes=10)
+        f.fill_id = "Q" + (f.fill_id or "")
+    r = analyze(mes + mnq, infos(ACCT))
+    assert (r.meta.primary_root, r.meta.roots) == ("MES", ["MES", "MNQ"])
+    # MES losses only: -11.24 and -16.24 per contract, median -13.74 (MNQ's -81.24/-101.24 ignored)
+    assert (r.meta.r_usd, r.meta.r_source) == (D("13.74"), "median_loss")
+
+
+def test_stop_only_for_other_root_falls_back_with_warning():
+    mes = make_fills([[4, -2, -3, 1]] * 2)
+    mnq = make_fills([[-4, 5]] * 1, symbol="MNQ 03-26")
+    for f in mnq:
+        f.ts += timedelta(minutes=10)
+        f.fill_id = "Q" + (f.fill_id or "")
+    r = analyze(mes + mnq, infos(ACCT), stated_stop_pts={"MNQ": D(10)})
+    assert (r.meta.r_usd, r.meta.r_source, r.meta.stated_stop_pts) == (D("13.74"), "median_loss", None)
+    msgs = [w.message for w in r.warnings]
+    assert any("MNQ" in m and "MES" in m and "median loss" in m for m in msgs), msgs
+    assert any("median loss" in w for w in r.llm_view()["warnings"])
+    # a stop for the primary root gives no such warning
+    ok = analyze(mes + mnq, infos(ACCT), stated_stop_pts={"MES": D(5), "MNQ": D(10)})
+    assert ok.meta.r_source == "stated"
+    assert not any("median loss" in w.message for w in ok.warnings)
+
+
 def test_need_stop_or_loss():
     fills = make_fills([[4, 2]] * 3)
     with pytest.raises(ValueError, match="need a stated stop or at least one loss"):
@@ -333,8 +387,8 @@ def test_open_position_is_a_warning_not_a_stat():
     assert r.meta.n == 12 and r.meta.n_open_positions == 1
     op = r.open_positions
     assert len(op) == 1 and (op[0].direction, op[0].qty) == ("short", 2)
-    lines = [w.text() for w in r.warnings]
-    assert any(ACCT in ln and "still open" in ln and "short 2 MES" in ln for ln in lines)
+    assert any(w.account == ACCT and "still open" in w.message and "short 2 MES" in w.message
+               for w in r.warnings)
     llm_lines = r.llm_view()["warnings"]
     assert any(ln.startswith("ACC1: ") and "still open" in ln for ln in llm_lines)
     assert ACCT not in json.dumps(r.llm_view())
@@ -363,13 +417,74 @@ def test_sim_accounts_left_out_but_listed():
 
 
 def test_input_warnings_flow_through_without_file_names():
-    from coach_engine.result import WarningItem
     r = analyze(make_fills([[4, -2, 1]] * 4), infos(ACCT),
                 input_warnings=[WarningItem(message="1 row(s) could not be read and were skipped.",
                                             file="ALPHA-ACCT-55821_export.csv")])
     assert "1 row(s) could not be read and were skipped." in r.llm_view()["warnings"]
     assert "export.csv" not in json.dumps(r.llm_view())
     assert r.registry.fields["warn.1"].value == "1 row(s) could not be read and were skipped."
+
+
+def test_warning_accounts_not_in_fills_are_aliased():
+    secret = "SECRET-ACCT-999"
+    r = analyze(make_fills([[4, -2, 1]] * 4), infos(ACCT),
+                input_warnings=[WarningItem(message="3 rows unreadable", account=secret),
+                                WarningItem(message="1 row late", account=ACCT)])
+    view = r.llm_view()
+    text = json.dumps(view)
+    assert secret not in text and "SECRET" not in text and "999" not in text
+    assert ACCT not in text
+    # fill accounts keep ACC1..; accounts named only in warnings come after them
+    assert view["warnings"][:2] == ["ACC2: 3 rows unreadable", "ACC1: 1 row late"]
+    assert r.registry.fields["warn.1"].value == "ACC2: 3 rows unreadable"
+    assert all(secret not in str(f.value) for f in r.registry.fields.values())
+    assert [a.alias for a in r.accounts] == ["ACC1"]
+    # the full result keeps the real name for the app
+    assert r.warnings[0].account == secret and r.warnings[0].alias == "ACC2"
+
+
+def test_warning_text_never_uses_the_real_name():
+    w = WarningItem(message="3 rows unreadable", account="SECRET-ACCT-999")
+    assert w.text() == "3 rows unreadable"
+    assert w.model_copy(update={"alias": "ACC4"}).text() == "ACC4: 3 rows unreadable"
+
+
+def test_safe_token():
+    assert [safe_token(k) for k in ("3+", "<1m", "1-5m", "5-15m", ">15m", "1.5", "0930-0940",
+                                    "after_loss", "MES")] == [
+        "3plus", "lt1m", "1-5m", "5-15m", "gt15m", "1_5", "0930-0940", "after_loss", "MES"]
+    with pytest.raises(ValueError):
+        safe_token("")
+
+
+def test_sim_ref_is_shared_and_safe(big):
+    assert sim_ref(DailyStop(r_multiple=D("1.5"))) == "sim.daily_stop.1_5"
+    assert sim_ref(CapPerDay(n=2)) == "sim.cap_per_day.2"
+    assert sim_ref(NoSizeUpAfterLoss()) == "sim.no_size_up_after_loss"
+    assert sim_ref(SkipWindow(start=datetime(2026, 1, 1, 9, 30).time(),
+                              end=datetime(2026, 1, 1, 9, 40).time())) == "sim.skip_window.0930-0940"
+    # result.py names every simulation with the same helper
+    for s in big.sims:
+        assert s.ref == sim_ref(s.rule)
+
+
+def test_sim_out_ref_for_fractional_daily_stop():
+    from coach_engine.simulate import SimResult
+    from coach_engine.stats import Baseline, Confidence
+
+    z = D(0)
+    m = analyze(make_fills([[4, -2, 1]] * 4), infos(ACCT)).core
+    sim = SimResult(rule=DailyStop(r_multiple=D("1.5")), net_before=z, net_after=z, delta=z,
+                    metrics_after=m, approximate=False, n_affected=0, oos=None,
+                    confidence=Confidence(label="none", trades_needed=None, delta=z,
+                                          baseline=Baseline(p05=z, p10=z, p50=z, p90=z, p95=z),
+                                          reasons=[]))
+    out = _sim_out(sim)
+    assert out.ref == "sim.daily_stop.1_5"
+    reg = FieldRegistry()
+    _register(reg, out.ref, out.model_dump())
+    assert reg.fields["sim.daily_stop.1_5.rule.r_multiple"].value == D("1.5")
+    assert reg.fields["sim.daily_stop.1_5.rule.id"].value == "daily_stop.1.5"
 
 
 def test_json_round_trip_and_decimal_strings(big):

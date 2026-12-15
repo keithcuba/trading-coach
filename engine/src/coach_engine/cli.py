@@ -76,6 +76,8 @@ def _parse_files(paths: list[Path], platform: str, map_path: Path | None,
             cmap = ColumnMap.model_validate_json(map_path.read_text(encoding="utf-8"))
         except OSError as e:
             raise InputError(f"cannot read map file {map_path}: {e.strerror}") from None
+        except UnicodeDecodeError:
+            raise InputError(f"bad map file {map_path}: not UTF-8 text") from None
         except ValidationError as e:
             raise InputError(f"bad map file {map_path}: {e.errors()[0]['msg']}") from None
 
@@ -133,13 +135,18 @@ def _analyze(args: argparse.Namespace) -> str:
     fills, warnings = _parse_files([Path(p) for p in args.csv], args.platform,
                                    Path(args.map) if args.map else None, args.tz)
     names = sorted({f.account for f in fills})
-    unknown = sorted(set(kinds) - set(names))
-    if unknown:
-        raise InputError(f"--account-kind names account(s) not in the files: {', '.join(unknown)}")
+    for flag, given in (("--account-kind", kinds), ("--commission", commission_named)):
+        unknown = sorted(set(given) - set(names))
+        if unknown:
+            raise InputError(f"{flag} names account(s) not in the files: {', '.join(unknown)}")
+    roots = {f.root for f in fills}
+    untraded = sorted(set(stop_named) - roots)
+    if untraded:
+        raise InputError(f"--stated-stop-pts names root(s) not traded in the files: {', '.join(untraded)}"
+                         f" (traded: {', '.join(sorted(roots))})")
     accounts = {a: AccountInfo(account=a, kind=kinds.get(a, "live")) for a in names}
     commission = {a: commission_named.get(a, commission_default) for a in names}
     commission = {a: v for a, v in commission.items() if v is not None}
-    roots = {f.root for f in fills}
     stops = {r: stop_named.get(r, stop_default) for r in roots}
     stops = {r: v for r, v in stops.items() if v is not None}
 

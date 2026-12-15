@@ -132,3 +132,41 @@ def test_cli_no_losses_without_stop(map_path, capsys):
                         "--tz", "America/New_York", "--commission", "0.75"], capsys)
     assert code != 0
     assert "need a stated stop or at least one loss" in err
+
+
+@pytest.mark.parametrize("extra, needle", [
+    (["--stated-stop-pts", "ZZZ=5"], "unknown root 'ZZZ'"),
+    (["--stated-stop-pts", "MNQ=10"], "MNQ"),  # a known root that the files never trade
+    (["--account-kind", "GHOST-1=eval"], "GHOST-1"),
+    (["--commission", "GHOST-2=0.5"], "GHOST-2"),
+])
+def test_cli_rejects_names_not_in_the_files(map_path, capsys, extra, needle):
+    code, out, err = run(base_args(map_path, FIX / "engine_e2e.csv") + extra, capsys)
+    assert code == 1 and out == ""
+    assert err.startswith("coach-engine: error: ") and err.count("\n") == 1
+    assert needle in err
+    if "MNQ" in needle:
+        assert "not traded" in err
+    if "GHOST" in needle:
+        assert "not in the files" in err
+
+
+@pytest.mark.parametrize("content", [b"{not json", b'{"account": "Account"}', b"\xff\xfe\x00{bad"])
+def test_cli_bad_map_file_is_one_line(tmp_path, capsys, content):
+    bad = tmp_path / "map.json"
+    bad.write_bytes(content)
+    code, out, err = run(["analyze", str(FIX / "engine_e2e.csv"), "--map", str(bad),
+                          "--tz", "America/New_York", "--commission", "0.62"], capsys)
+    assert code == 1 and out == ""
+    assert err.startswith("coach-engine: error: ") and err.count("\n") == 1
+    assert "map file" in err and "Traceback" not in err
+
+
+def test_cli_stop_only_for_other_root_needs_a_primary_loss(map_path, capsys):
+    # mapped_basic trades MES (primary, by tie-break) and MNQ: a stop only for MNQ leaves MES on
+    # the median-loss fallback, which here has no loss, so the run fails with a clear message.
+    code, _, err = run(["analyze", str(FIX / "mapped_basic.csv"), "--map", str(map_path),
+                        "--tz", "America/New_York", "--commission", "0.75",
+                        "--stated-stop-pts", "MNQ=10"], capsys)
+    assert code == 1
+    assert "need a stated stop or at least one loss" in err and "MES" in err

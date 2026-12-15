@@ -4,23 +4,25 @@ analyze() runs the whole pipeline over fills: trades, decisions, core metrics,
 segment cuts with confidence, rule simulations, target candidates and
 per-account drawdown. Every value the report may cite is also registered in a
 flat FieldRegistry under a stable, dot-joined id (e.g. "core.win_rate",
-"seg.time.0930-0940.net", "sim.cap_per_day.2.delta"). The registry is built by
+"seg.time.0930-0940.net", "sim.cap_per_day.2.delta"). Id components use only
+[A-Za-z0-9_-]; segment keys and rule parameters go through ids.safe_token
+("3+" -> "3plus", "<1m" -> "lt1m", "1.5" -> "1_5"). The registry is built by
 walking the result's own sections, so it is complete by construction:
 
-- an item's `ref` is its id prefix ("seg.nth.3+", "find.1", "sim.cap_per_day.2",
+- an item's `ref` is its id prefix ("seg.nth.3plus", "find.1", "sim.cap_per_day.2",
   "target.win_rate", "acct.ACC1", "open.1"); `meta` and `core` use their names;
-- `metrics` folds into the prefix ("seg.nth.3+.win_rate"), `metrics_after`
+- `metrics` folds into the prefix ("seg.nth.3plus.win_rate"), `metrics_after`
   becomes "after" ("sim.cap_per_day.2.after.net");
 - nested objects add their key ("sim.cap_per_day.2.rule.n");
 - None is never registered; decision ids, reasons and target inputs are not values.
 
-Accounts are aliased ACC1, ACC2, ... (sorted by name) in the registry and in
-llm_view(), which is the only thing meant for the Anthropic API.
+Accounts are aliased ACC1, ACC2, ... (sorted by name; accounts named only in
+warnings come after those in the fills) in the registry and in llm_view(), which
+is the only thing meant for the Anthropic API. Neither ever holds a real name.
 """
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -32,6 +34,7 @@ from pydantic import BaseModel, Field as PydField, model_validator
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.decisions import group_decisions
 from coach_engine.drawdown import account_drawdown
+from coach_engine.ids import FIELD_ID, safe_token, sim_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill
 from coach_engine.reconstruct import build_trades
@@ -49,15 +52,6 @@ Level = Literal["new", "experienced"]
 
 
 # --- field registry ---------------------------------------------------------
-
-_ID = re.compile(r"[^\s{}.]+(\.[^\s{}.]+)+")
-_UNSAFE = re.compile(r"[\s{}.]")
-
-
-def safe_key(key: str) -> str:
-    """One id component: dots, whitespace and braces become "_" ("1.5" -> "1_5")."""
-    return _UNSAFE.sub("_", key)
-
 
 class Field(BaseModel):
     """One citable value. Numbers are Decimal (int for whole counts); JSON keeps Decimals as strings."""
@@ -82,8 +76,8 @@ class FieldRegistry(BaseModel):
     fields: dict[str, Field] = PydField(default_factory=dict)
 
     def add(self, fid: str, value: Decimal | int | str | date | None, kind: Kind) -> None:
-        """Register a value; None is skipped. Ids are unique, dot-joined, without whitespace or braces."""
-        if not _ID.fullmatch(fid):
+        """Register a value; None is skipped. Ids are unique, dot-joined components of [A-Za-z0-9_-]."""
+        if not FIELD_ID.fullmatch(fid):
             raise ValueError(f"bad field id {fid!r}")
         if fid in self.fields:
             raise ValueError(f"duplicate field id {fid!r}")
@@ -102,13 +96,13 @@ _KINDS: dict[str, Kind] = {
         "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
     ), "usd"),
     **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "stated_stop_pts"), "pts"),
-    # counts; some are averages of counts (trades_per_day) and may be fractional
+    # whole counts only; an average of counts (trades_per_day) can be fractional, so it is a ratio
     **dict.fromkeys((
-        "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak", "trades_per_day",
+        "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
         "minutes", "qty",
     ), "count"),
-    **dict.fromkeys(("rr_achieved", "profit_factor", "r_multiple"), "ratio"),
+    **dict.fromkeys(("rr_achieved", "profit_factor", "r_multiple", "trades_per_day"), "ratio"),
     "median_hold_s": "time",
     **dict.fromkeys(("date_from", "date_to"), "date"),
     **dict.fromkeys((
@@ -269,12 +263,13 @@ class OpenPositionOut(BaseModel):
 
 class WarningItem(BaseModel):
     message: str
-    account: str | None = None  # real name; aliased in llm_view()
+    account: str | None = None  # real name: kept for the app, never in llm_view() or the registry
     file: str | None = None  # source file name; never in llm_view()
+    alias: str | None = None  # set by analyze() for every warning that names an account
 
-    def text(self, alias: str | None = None) -> str:
-        who = alias or self.account
-        return f"{who}: {self.message}" if who else self.message
+    def text(self) -> str:
+        """The line the coach sees: "ACCn: message". Never uses the real account name."""
+        return f"{self.alias}: {self.message}" if self.alias else self.message
 
 
 class EngineResult(BaseModel):
@@ -294,13 +289,9 @@ class EngineResult(BaseModel):
         """The full result (real account names and decision ids kept) as deterministic JSON."""
         return self.model_dump_json(indent=2)
 
-    def _aliases(self) -> dict[str, str]:
-        return {a.account: a.alias for a in self.accounts}
-
     def llm_view(self) -> dict[str, Any]:
         """JSON-safe summary for the coach: registry and sections, accounts aliased, no
         decision/trade ids, reasons, file names or raw fills."""
-        aliases = self._aliases()
         conf_drop = {"confidence": {"reasons"}}
         return {
             "meta": self.meta.model_dump(mode="json"),
@@ -314,7 +305,7 @@ class EngineResult(BaseModel):
             "accounts": [a.model_dump(mode="json", exclude={"account"}) for a in self.accounts],
             "open_positions": [p.model_dump(mode="json", exclude={"account"})
                                for p in self.open_positions],
-            "warnings": [w.text(aliases.get(w.account or "")) for w in self.warnings],
+            "warnings": [w.text() for w in self.warnings],
             "fields": {fid: f.model_dump(mode="json") for fid, f in self.registry.fields.items()},
         }
 
@@ -341,14 +332,17 @@ def _per_side(fills: list[Fill], accounts: dict[str, AccountInfo],
 
 def _r_usd(ds: list[Decision], primary: str,
            stated: dict[str, Decimal] | None) -> tuple[Decimal, Literal["stated", "median_loss"], Decimal | None]:
+    """1R for the primary root: its stated stop x point value, else |median net loss per
+    contract| over the primary root's losing decisions only (point values differ by root)."""
     if stated and primary in stated:
         pts = stated[primary]
         if pts <= 0:
             raise ValueError(f"stated stop for {primary} must be positive")
         return pts * CONTRACT_SPECS[primary].point_value, "stated", pts
-    per_contract = [d.net_usd / d.size for d in ds if d.outcome == "loss"]
+    per_contract = [d.net_usd / d.size for d in ds if d.root == primary and d.outcome == "loss"]
     if not per_contract:
-        raise ValueError("need a stated stop or at least one loss to set 1R")
+        raise ValueError(f"need a stated stop or at least one loss to set 1R "
+                         f"(on {primary}, the root with the most decisions)")
     return abs(Decimal(median(per_contract))), "median_loss", None
 
 
@@ -363,7 +357,7 @@ def _level(n: int, hint: str | None) -> Level:
 def _seg_out(seg: Segment, ds: list[Decision], n_cuts: int) -> SegmentOut:
     c = confidence(seg, ds, n_cuts)
     return SegmentOut(
-        ref=f"seg.{seg.cut}.{safe_key(seg.key)}", cut=seg.cut, key=seg.key, label=seg.label,
+        ref=f"seg.{seg.cut}.{safe_token(seg.key)}", cut=seg.cut, key=seg.key, label=seg.label,
         impact=c.delta,
         confidence=SegConfidence(label=c.label, trades_needed=c.trades_needed,
                                  baseline=c.baseline, reasons=c.reasons),
@@ -385,19 +379,13 @@ def _ranked(segs: list[SegmentOut], prefix: str) -> list[FindingOut]:
     ]
 
 
-def _sim_ref(sim: SimResult) -> str:
-    kind, rid = sim.rule.kind, sim.rule.id
-    param = rid[len(kind) + 1:] if rid != kind else ""
-    return f"sim.{kind}" + (f".{safe_key(param)}" if param else "")
-
-
 def _sim_out(sim: SimResult) -> SimOut:
     c = sim.confidence
     oos = None if sim.oos is None else OOSOut(
         chosen_on_first_half=sim.oos.chosen_on_first_half.id,
         delta_second_half=sim.oos.delta_second_half, holds=sim.oos.holds)
     return SimOut(
-        ref=_sim_ref(sim), rule=sim.rule, net_before=sim.net_before, net_after=sim.net_after,
+        ref=sim_ref(sim.rule), rule=sim.rule, net_before=sim.net_before, net_after=sim.net_after,
         delta=sim.delta, n_affected=sim.n_affected, approximate=sim.approximate, oos=oos,
         confidence=SimConfidence(label=c.label, trades_needed=c.trades_needed,
                                  affected_removal_delta=c.delta, baseline=c.baseline,
@@ -406,7 +394,7 @@ def _sim_out(sim: SimResult) -> SimOut:
     )
 
 
-_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "count", "expectancy": "usd"}
+_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "ratio", "expectancy": "usd"}
 
 
 def _build_registry(r: EngineResult) -> FieldRegistry:
@@ -420,9 +408,8 @@ def _build_registry(r: EngineResult) -> FieldRegistry:
         if kind is None:
             raise KeyError(f"no field kind for target {t.metric_id!r}")
         _register(reg, t.ref, t.model_dump(), {"baseline": kind, "target": kind})
-    aliases = r._aliases()
     for i, w in enumerate(r.warnings, start=1):
-        reg.add(f"warn.{i}", w.text(aliases.get(w.account or "")), "text")
+        reg.add(f"warn.{i}", w.text(), "text")
     return reg
 
 
@@ -439,11 +426,14 @@ def analyze(
     Accounts missing from `accounts` count as live. Commission per side comes from
     `commission_per_side`, else the AccountInfo; a fill without its own commission
     and neither setting is an error. 1R uses the stated stop for the root with the
-    most decisions, else |median loss per contract|; with neither, analyze raises.
+    most decisions, else |median loss per contract| on that root; with neither,
+    analyze raises. Every account in the fills or named by an input warning gets
+    an alias (ACC1, ... for the fills' accounts, then the warnings' others).
     """
     names = sorted({f.account for f in fills})
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
-    alias = {a: f"ACC{i}" for i, a in enumerate(names, start=1)}
+    warned = sorted({w.account for w in input_warnings or [] if w.account} - set(names))
+    alias = {a: f"ACC{i}" for i, a in enumerate([*names, *warned], start=1)}
 
     trades, open_pos = build_trades(fills, _per_side(fills, infos, commission_per_side))
     ds = group_decisions(trades, infos)
@@ -464,7 +454,7 @@ def analyze(
     sims_raw = simulate_rules(ds, r_usd, raw_segments)
     sims = [_sim_out(s) for s in sims_raw]
     targets = [
-        TargetOut(ref=f"target.{safe_key(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
+        TargetOut(ref=f"target.{safe_token(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
         for t in target_candidates(core, sims_raw)
     ]
@@ -493,6 +483,11 @@ def analyze(
     ]
 
     warnings = list(input_warnings or [])
+    if stated_stop_pts and r_source == "median_loss":
+        given = ", ".join(sorted(stated_stop_pts))
+        warnings.append(WarningItem(message=(
+            f"a stated stop was given for {given} but not for {primary}, the root with the most "
+            f"decisions, so 1R uses the median loss per contract on {primary} instead.")))
     warnings += [
         WarningItem(account=a, message="sim account: left out of trader-level stats; "
                                        "its own figures are still listed per account.")
@@ -505,6 +500,7 @@ def analyze(
             "brings the closing fill."))
         for p in open_out
     ]
+    warnings = [w.model_copy(update={"alias": alias[w.account]}) if w.account else w for w in warnings]
 
     meta = Meta(
         n=len(ds), n_trades=sum(len(d.trade_ids) for d in ds),
