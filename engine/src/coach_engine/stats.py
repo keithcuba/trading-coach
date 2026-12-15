@@ -105,24 +105,31 @@ def _sign(x: Decimal) -> int:
     return (x > 0) - (x < 0)
 
 
-def _half_diffs(seg: Segment, ds: Sequence[Decision]) -> tuple[Decimal, Decimal] | None:
-    """(segment mean - rest mean) in the earlier and later half of the history.
+def split_halves(ds: Sequence[Decision]) -> tuple[list[Decision], list[Decision]]:
+    """(earlier, later) halves of the history, each in input order.
 
     Split at the median distinct trading day (lower middle for an even count):
-    days on or before it are the first half. None if either half lacks a
-    segment or a rest decision. Means are taken in Decimal, so an exact tie
-    gives exactly 0 (equal rationals round to the same Decimal quotient),
-    never a float residue with a sign.
+    days on or before it are the earlier half. Whole days stay together. An
+    empty history gives two empty halves; a single day gives an empty later half.
+    """
+    days = sorted({d.trading_day for d in ds})
+    if not days:
+        return [], []
+    cut = days[(len(days) - 1) // 2]
+    return [d for d in ds if d.trading_day <= cut], [d for d in ds if d.trading_day > cut]
+
+
+def _half_diffs(seg: Segment, ds: Sequence[Decision]) -> tuple[Decimal, Decimal] | None:
+    """(segment mean - rest mean) in the earlier and later half (see split_halves).
+
+    None if either half lacks a segment or a rest decision. Means are taken in
+    Decimal, so an exact tie gives exactly 0 (equal rationals round to the same
+    Decimal quotient), never a float residue with a sign.
     """
     inside, _ = _split(seg, ds)
     ids = {d.id for d in inside}
-    days = sorted({d.trading_day for d in ds})
-    if not days:
-        return None
-    cut = days[(len(days) - 1) // 2]
     diffs = []
-    for in_half in (lambda d: d.trading_day <= cut, lambda d: d.trading_day > cut):
-        half = [d for d in ds if in_half(d)]
+    for half in split_halves(ds):
         s = [d for d in half if d.id in ids]
         r = [d for d in half if d.id not in ids]
         if not s or not r:
