@@ -1,0 +1,306 @@
+from datetime import date, datetime, timedelta
+from decimal import Decimal as D
+
+import numpy as np
+import pytest
+
+from coach_engine.metrics import core_metrics
+from coach_engine.models import Decision
+from coach_engine.segments import Segment
+from coach_engine.stats import (
+    Baseline,
+    Confidence,
+    bootstrap_diff_ci,
+    chance_baseline,
+    confidence,
+    halves_agree,
+)
+from coach_engine.timeutil import ET
+
+DAY0 = date(2026, 3, 2)
+CENT = D("0.01")
+
+
+def dec(i, net, day_idx):
+    net = D(str(net)).quantize(CENT)
+    day = DAY0 + timedelta(days=day_idx)
+    entry = datetime(day.year, day.month, day.day, 10, 0, tzinfo=ET) + timedelta(minutes=i % 300)
+    outcome = "win" if net > 0 else "loss" if net < 0 else "scratch"
+    return Decision(
+        id=f"D{i}", trade_ids=[f"T{i}"], accounts=["A"], root="MES", direction="long",
+        entry_ts=entry, exit_ts=entry + timedelta(seconds=60), trading_day=day,
+        size=D(1), gross_usd=net, costs_usd=D(0), net_usd=net, points_per_contract=net,
+        outcome=outcome, n_in_day=1,
+    )
+
+
+def history(nets, per_day=10):
+    """Decisions in order, `per_day` per trading day."""
+    return [dec(i, n, i // per_day) for i, n in enumerate(nets)]
+
+
+def segment(ds, ids):
+    ids = set(ids)
+    group = [d for d in ds if d.id in ids]
+    return Segment(cut="test", key="k", label="Test", decision_ids=[d.id for d in group],
+                   metrics=core_metrics(group))
+
+
+def normal_nets(n, seed, sd=10.0):
+    return [round(float(x), 2) for x in np.random.default_rng(seed).normal(0, sd, n)]
+
+
+def is_cents(x: D) -> bool:
+    return isinstance(x, D) and x == x.quantize(CENT) and x.as_tuple().exponent == -2
+
+
+# --- chance baseline ------------------------------------------------------
+
+def test_baseline_deterministic_with_seed():
+    ds = history(normal_nets(200, seed=3))
+    a = chance_baseline(ds, 30)
+    b = chance_baseline(ds, 30)
+    assert a == b
+    assert chance_baseline(ds, 30, seed=8) != a
+    assert a.p05 <= a.p10 <= a.p50 <= a.p90 <= a.p95
+    assert a.p05 < a.p95
+    assert all(is_cents(v) for v in (a.p05, a.p10, a.p50, a.p90, a.p95))
+
+
+def test_baseline_is_removal_delta():
+    # every net is -5, so removing any k decisions changes net by exactly +5k
+    ds = history([-5] * 50)
+    b = chance_baseline(ds, 7)
+    assert b == Baseline(p05=D("35.00"), p10=D("35.00"), p50=D("35.00"),
+                         p90=D("35.00"), p95=D("35.00"))
+    assert chance_baseline(ds, 50).p50 == D("250.00")
+    assert chance_baseline(ds, 0) == Baseline(p05=D("0.00"), p10=D("0.00"), p50=D("0.00"),
+                                             p90=D("0.00"), p95=D("0.00"))
+
+
+def test_baseline_rejects_bad_k():
+    ds = history([1] * 10)
+    with pytest.raises(ValueError):
+        chance_baseline(ds, 11)
+    with pytest.raises(ValueError):
+        chance_baseline(ds, -1)
+
+
+def test_removing_worst_k_beats_baseline():
+    ds = history(normal_nets(200, seed=5))
+    worst = sorted(ds, key=lambda d: d.net_usd)[:30]
+    seg = segment(ds, [d.id for d in worst])
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert c.delta == -sum(d.net_usd for d in worst)
+    assert c.delta > c.baseline.p95
+    assert c.baseline == chance_baseline(ds, 30)
+
+
+def test_best_k_is_below_baseline_p05():
+    ds = history(normal_nets(200, seed=5))
+    best = sorted(ds, key=lambda d: d.net_usd)[-30:]
+    c = confidence(segment(ds, [d.id for d in best]), ds, n_cuts_tested=1)
+    assert c.delta < c.baseline.p05
+
+
+# --- confidence labels ----------------------------------------------------
+
+def test_random_segment_not_strong():
+    ds = history(normal_nets(200, seed=1))
+    picks = np.random.default_rng(1).choice(200, 30, replace=False)
+    seg = segment(ds, [f"D{i}" for i in picks])
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert c.label != "strong"
+    assert c.label in ("worth_testing", "none")
+
+
+def test_thin_segment_too_early_with_needed():
+    nets = normal_nets(100, seed=2)
+    for i in range(0, 100, 8)[:12]:
+        nets[i] = -100.0  # 12 large losers
+    ds = history(nets)
+    seg = segment(ds, [f"D{i}" for i in range(0, 100, 8)[:12]])
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert (c.label, c.trades_needed) == ("too_early", 8)
+
+
+def test_thin_segment_not_interesting_is_none():
+    ds = history([10 if i % 2 else -10 for i in range(100)])
+    seg = segment(ds, [f"D{i}" for i in range(12)])  # six +10, six -10: delta 0
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert c.delta == D("0.00")
+    assert (c.label, c.trades_needed) == ("none", None)
+
+
+def test_thin_rest_too_early_counts_rest():
+    nets = [10.0 if i % 2 else -10.0 for i in range(200)]
+    rest = range(0, 200, 20)  # 10 decisions outside the segment, all big losers
+    for i in rest:
+        nets[i] = -200.0
+    ds = history(nets)
+    seg = segment(ds, [f"D{i}" for i in range(200) if i not in rest])
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert (c.label, c.trades_needed) == ("too_early", 10)
+
+
+def test_halves_disagree_caps_at_worth_testing():
+    # 20 days x 10. Background alternates +/-10. Segment: 3 per day, -40 in the
+    # first 10 days (harmful) and +5 in the last 10 days (slightly helpful).
+    nets, seg_ids = [], []
+    for i in range(200):
+        day, slot = divmod(i, 10)
+        if slot < 3:
+            nets.append(-40.0 if day < 10 else 5.0)
+            seg_ids.append(f"D{i}")
+        else:
+            nets.append(10.0 if i % 2 else -10.0)
+    ds = history(nets)
+    seg = segment(ds, seg_ids)
+    assert len(seg.decision_ids) == 60
+    assert halves_agree(seg, ds) is False
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert c.delta > c.baseline.p95  # would clear the baseline for strong
+    assert c.label == "worth_testing"
+    assert any("halves" in r and "fail" in r for r in c.reasons)
+
+
+def test_halves_pointing_against_overall_effect_not_strong():
+    # Simpson's paradox: the segment beats the rest by +10 in each half, yet its
+    # pooled mean is far below the rest's (it sits mostly in the bad half), so
+    # removing it clears p95. The halves contradict the finding: not strong.
+    nets, seg_ids = [], []
+    for i in range(50):  # days 0-4
+        if i % 5:
+            nets.append(-10.0); seg_ids.append(f"D{i}")
+        else:
+            nets.append(-20.0)
+    for i in range(50, 100):  # days 5-9
+        if i % 5 == 0:
+            nets.append(30.0); seg_ids.append(f"D{i}")
+        else:
+            nets.append(20.0)
+    ds = history(nets)
+    seg = segment(ds, seg_ids)
+    assert len(seg.decision_ids) == 50
+    assert halves_agree(seg, ds) is True  # agree with each other...
+    c = confidence(seg, ds, n_cuts_tested=1)
+    assert c.delta > c.baseline.p95  # ...but against the harmful overall effect
+    assert c.label == "worth_testing"
+    assert any("halves" in r and "fail" in r for r in c.reasons)
+
+
+def _moderate_effect():
+    """200 decisions over 20 days; a 50-decision segment whose mean is exactly 4
+    below the rest's in each half (noise sd 10): about 2.5 standard errors."""
+    rng = np.random.default_rng(11)
+
+    def exact(n, mean):
+        x = rng.normal(0, 10, n)
+        return list((x - x.mean()) / x.std() * 10 + mean)
+
+    nets, seg_ids = [], []
+    for half in range(2):
+        seg_vals, rest_vals = exact(25, -4.0), exact(75, 0.0)
+        for j in range(100):
+            i = half * 100 + j
+            if j % 4 == 0:
+                nets.append(seg_vals.pop())
+                seg_ids.append(f"D{i}")
+            else:
+                nets.append(rest_vals.pop())
+    ds = history(nets)
+    return ds, segment(ds, seg_ids)
+
+
+def test_moderate_effect_halves_agree():
+    ds, seg = _moderate_effect()
+    assert halves_agree(seg, ds) is True
+
+
+def test_more_cuts_tightens_alpha():
+    ds, seg = _moderate_effect()
+    one = confidence(seg, ds, n_cuts_tested=1)
+    many = confidence(seg, ds, n_cuts_tested=200)
+    assert one.label == "strong"
+    assert many.label == "worth_testing"
+    assert one.delta == many.delta and one.baseline == many.baseline
+    assert any("bootstrap" in r and "fail" in r for r in many.reasons)
+
+
+def test_small_segment_cannot_be_strong():
+    # 30 worst of 200: clears p95 easily, but n < 40 caps it at worth_testing
+    ds = history(normal_nets(200, seed=5))
+    worst = sorted(ds, key=lambda d: d.net_usd)[:30]
+    c = confidence(segment(ds, [d.id for d in worst]), ds, n_cuts_tested=1)
+    assert c.label == "worth_testing"
+    assert any("n_seg" in r and "fail" in r for r in c.reasons)
+
+
+def test_confidence_result_shape():
+    ds, seg = _moderate_effect()
+    c = confidence(seg, ds, n_cuts_tested=12)
+    assert isinstance(c, Confidence)
+    assert c.trades_needed is None
+    assert is_cents(c.delta)
+    assert c.reasons and all(isinstance(r, str) for r in c.reasons)
+
+
+def test_confidence_rejects_bad_input():
+    ds = history([1] * 50)
+    seg = segment(ds, ["D1"])
+    with pytest.raises(ValueError):
+        confidence(seg, ds, n_cuts_tested=0)
+    stray = seg.model_copy(update={"decision_ids": ["D1", "nope"]})
+    with pytest.raises(ValueError):
+        confidence(stray, ds, n_cuts_tested=1)
+
+
+# --- halves and bootstrap -------------------------------------------------
+
+def test_halves_need_both_groups_in_each_half():
+    ds = history([10 if i % 2 else -10 for i in range(100)])
+    first_half_only = segment(ds, [f"D{i}" for i in range(0, 40)])
+    assert halves_agree(first_half_only, ds) is False
+    one_day = history([1, -1, 2, -2, 3])  # all on a single trading day
+    assert halves_agree(segment(one_day, ["D1"]), one_day) is False
+
+
+def test_halves_split_on_median_day():
+    # 4 days -> days 0,1 first half, days 2,3 second half. Segment is worse
+    # than the rest on days 0 and 2 only; that is enough when the sign holds.
+    nets = [-20, 5, 5, 5, 0, 0, -20, 5, 5, 5, 0, 0]
+    ds = [dec(i, n, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3][i]) for i, n in enumerate(nets)]
+    seg = segment(ds, ["D0", "D6"])
+    assert halves_agree(seg, ds) is True
+
+
+def test_bootstrap_ci_deterministic_and_separates():
+    seg = [D(-20) + D(i % 5) for i in range(50)]
+    rest = [D(10) + D(i % 7) for i in range(150)]
+    lo, hi = bootstrap_diff_ci(seg, rest, alpha=0.05)
+    assert (lo, hi) == bootstrap_diff_ci(seg, rest, alpha=0.05)
+    assert lo <= hi < 0
+    assert is_cents(lo) and is_cents(hi)
+    point = sum(seg) / len(seg) - sum(rest) / len(rest)
+    assert lo <= point <= hi
+
+
+def test_bootstrap_ci_identical_groups_cover_zero():
+    xs = [D(v) for v in normal_nets(80, seed=4)]
+    lo, hi = bootstrap_diff_ci(xs, xs, alpha=0.10)
+    assert lo < 0 < hi
+
+
+def test_bootstrap_ci_narrows_with_larger_alpha():
+    a = [D(v) for v in normal_nets(60, seed=6)]
+    b = [D(v) for v in normal_nets(60, seed=9)]
+    lo1, hi1 = bootstrap_diff_ci(a, b, alpha=0.20)
+    lo2, hi2 = bootstrap_diff_ci(a, b, alpha=0.001)
+    assert lo2 <= lo1 and hi1 <= hi2
+
+
+def test_bootstrap_ci_rejects_bad_input():
+    with pytest.raises(ValueError):
+        bootstrap_diff_ci([], [D(1)], alpha=0.1)
+    with pytest.raises(ValueError):
+        bootstrap_diff_ci([D(1)], [D(1)], alpha=0)
