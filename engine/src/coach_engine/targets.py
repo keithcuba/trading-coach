@@ -16,9 +16,11 @@ from coach_engine.metrics import CoreMetrics
 from coach_engine.simulate import CapPerDay, SimResult
 
 CENT = Decimal("0.01")
+NANO = Decimal("1e-9")  # strips Decimal division noise before a ceiling
 HUNDRED = Decimal(100)
 WIN_RATE_MARGIN_PTS = Decimal("1.5")  # percentage points above break-even
 QUALIFYING_LABELS = frozenset({"strong", "worth_testing"})
+MINUS = "\u2212"
 
 
 class TargetCandidate(BaseModel):
@@ -29,25 +31,55 @@ class TargetCandidate(BaseModel):
     inputs: dict[str, str]  # input name -> engine field id
 
 
+def _sign(text: str) -> str:
+    return MINUS + text[1:] if text.startswith("-") else text
+
+
 def _c(x: Decimal) -> str:
-    return f"{x.quantize(CENT, ROUND_HALF_EVEN):.2f}"
+    """Money/rate to the cent, Unicode minus."""
+    return _sign(f"{x.quantize(CENT, ROUND_HALF_EVEN):.2f}")
 
 
-def _target_win_rate(breakeven_wr: Decimal) -> Decimal:
-    pct = (breakeven_wr * HUNDRED + WIN_RATE_MARGIN_PTS).to_integral_value(rounding=ROUND_CEILING)
-    return pct / HUNDRED
+def _q(x: Decimal) -> Decimal:
+    return x.quantize(NANO, ROUND_HALF_EVEN)
+
+
+def _x(x: Decimal) -> str:
+    """Value to 9 dp with trailing zeros dropped (at least 2 dp), Unicode minus."""
+    text = f"{_q(x).normalize():f}"
+    whole, _, frac = text.partition(".")
+    return _sign(f"{whole}.{frac.ljust(2, '0')}")
+
+
+def _ceil_pct(pct: Decimal) -> Decimal:
+    return pct.to_integral_value(rounding=ROUND_CEILING)
 
 
 def _win_rate(m: CoreMetrics) -> TargetCandidate | None:
+    """max(ceil(break-even% + 1.5), ceil(current%)) / 100: never below the current rate.
+
+    Omitted when the target would be 100% or more.
+    """
     if m.breakeven_wr is None:
         return None
-    target = _target_win_rate(m.breakeven_wr)
-    be_pct = m.breakeven_wr * HUNDRED
+    be_pct = _q(m.breakeven_wr * HUNDRED)
+    be_arg = _q(m.breakeven_wr * HUNDRED + WIN_RATE_MARGIN_PTS)
+    pct = _ceil_pct(be_arg)
+    inputs = {"breakeven_wr": "core.breakeven_wr", "baseline": "core.win_rate"}
+    if m.win_rate is None:
+        formula = f"ceil(break-even {_x(be_pct)} + 1.5) / 100 = ceil({_x(be_arg)}) / 100"
+    else:
+        wr_arg = _q(m.win_rate * HUNDRED)
+        pct = max(pct, _ceil_pct(wr_arg))
+        inputs["win_rate"] = "core.win_rate"
+        formula = (f"max(ceil(break-even {_x(be_pct)} + 1.5), ceil(current {_x(wr_arg)})) / 100 "
+                   f"= max(ceil({_x(be_arg)}), ceil({_x(wr_arg)})) / 100")
+    target = pct / HUNDRED
+    if target >= 1:
+        return None
     return TargetCandidate(
         metric_id="win_rate", baseline=m.win_rate, target=target,
-        arithmetic=(f"ceil(break-even {_c(be_pct)} + 1.5) / 100 "
-                    f"= ceil({_c(be_pct + WIN_RATE_MARGIN_PTS)}) / 100 = {_c(target)}"),
-        inputs={"breakeven_wr": "core.breakeven_wr", "baseline": "core.win_rate"},
+        arithmetic=f"{formula} = {_c(target)}", inputs=inputs,
     )
 
 
@@ -100,12 +132,15 @@ def _expectancy(m: CoreMetrics, wr_target: TargetCandidate | None) -> TargetCand
     assert m.avg_win is not None and m.avg_loss is not None
     _, scratch = _scratch_parts(m)
     non = m.n - m.n_scratches
+    shown = (twr, 1 - twr, m.avg_win, abs(m.avg_loss), scratch)
+    note = "" if all(_q(v) == v for v in shown) else " (inputs rounded to 9 dp)"
     return TargetCandidate(
         metric_id="expectancy", baseline=m.expectancy, target=target,
-        arithmetic=(f"({non}/{m.n}) × ({_c(twr)} × {_c(m.avg_win)} − {_c(1 - twr)} × "
-                    f"{_c(abs(m.avg_loss))}) + ({m.n_scratches}/{m.n}) × {_c(scratch)} "
-                    f"= {_c(target)}"),
-        inputs={"breakeven_wr": "core.breakeven_wr", "avg_win": "core.avg_win",
+        arithmetic=(f"({non}/{m.n}) × ({_x(twr)} × {_x(m.avg_win)} − {_x(1 - twr)} × "
+                    f"{_x(abs(m.avg_loss))}) + ({m.n_scratches}/{m.n}) × {_x(scratch)} "
+                    f"= {_c(target)}{note}"),
+        inputs={"target_win_rate": "target.win_rate.target",
+                "breakeven_wr": "core.breakeven_wr", "avg_win": "core.avg_win",
                 "avg_loss": "core.avg_loss", "n": "core.n", "n_wins": "core.n_wins",
                 "n_losses": "core.n_losses", "n_scratches": "core.n_scratches",
                 "net": "core.net", "baseline": "core.expectancy"},

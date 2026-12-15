@@ -53,19 +53,60 @@ def by_id(cands: list[TargetCandidate]) -> dict[str, TargetCandidate]:
 
 
 def test_winrate_target_matches_reference_style():
-    c = by_id(target_candidates(metrics(breakeven_wr=D("0.314")), []))["win_rate"]
+    c = by_id(target_candidates(metrics(breakeven_wr=D("0.314"), win_rate=D("0.30")), []))[
+        "win_rate"]
     assert c.target == D("0.33")
-    assert c.baseline == D(6) / D(18)
+    assert c.baseline == D("0.30")
     assert c.inputs["breakeven_wr"] == "core.breakeven_wr"
-    assert "31.40" in c.arithmetic and "0.33" in c.arithmetic
+    assert c.inputs["win_rate"] == "core.win_rate"
+    assert c.arithmetic == ("max(ceil(break-even 31.40 + 1.5), ceil(current 30.00)) / 100 "
+                            "= max(ceil(32.90), ceil(30.00)) / 100 = 0.33")
 
 
 def test_winrate_target_ceiling_edges():
     def t(be):
-        return by_id(target_candidates(metrics(breakeven_wr=D(be)), []))["win_rate"].target
+        m = metrics(breakeven_wr=D(be), win_rate=D("0.25"))
+        return by_id(target_candidates(m, []))["win_rate"].target
     assert t("0.315") == D("0.33")  # 33.0 exactly -> 33
     assert t("0.305") == D("0.32")  # 32.0 exactly -> 32, not 33
     assert t("0.30500001") == D("0.33")
+
+
+def test_winrate_arithmetic_shows_unrounded_ceil_argument():
+    m = metrics(breakeven_wr=D("0.305001"), win_rate=D("0.25"))
+    c = by_id(target_candidates(m, []))["win_rate"]
+    assert c.target == D("0.33")
+    assert "ceil(32.0001)" in c.arithmetic and "ceil(32.00)" not in c.arithmetic
+
+
+def test_winrate_target_ignores_decimal_division_noise():
+    # true break-even = 110.67 / 266.67 = 0.415 -> ceil(43.0) = 43, not 44
+    ds = [dec(0, "156"), dec(1, "-100"), dec(2, "-110"), dec(3, "-122")]
+    m = core_metrics(ds)
+    assert m.breakeven_wr != D("0.415")  # the raw value carries division noise
+    c = by_id(target_candidates(m, []))["win_rate"]
+    assert c.target == D("0.43")
+    assert "ceil(43.00)" in c.arithmetic
+
+
+def test_winrate_target_never_below_current_rate():
+    # win rate 4/7 = 57.14% is above break-even 44.44% + 1.5 -> target = ceil(57.14) = 58%
+    ds = [dec(i, "100") for i in range(4)] + [dec(10 + i, "-80") for i in range(3)]
+    m = core_metrics(ds)
+    assert m.win_rate * 100 > m.breakeven_wr * 100 + D("1.5")
+    cands = by_id(target_candidates(m, []))
+    assert cands["win_rate"].target == D("0.58")
+    assert "ceil(current 57.142857143)" in cands["win_rate"].arithmetic
+    e = cands["expectancy"]
+    assert e.target == D("24.40")  # 0.58*100 - 0.42*80
+    assert e.target >= e.baseline
+
+
+def test_win_rate_and_expectancy_omitted_at_or_above_100_percent():
+    for be in ("0.985", "0.99"):  # ceil(100.0) = 100, ceil(100.5) = 101
+        assert target_candidates(metrics(breakeven_wr=D(be)), []) == []
+    m = metrics(breakeven_wr=D("0.4"), win_rate=D("0.995"))  # current rate ceil -> 100
+    assert target_candidates(m, []) == []
 
 
 def test_expectancy_target_arithmetic():
@@ -78,7 +119,16 @@ def test_expectancy_target_arithmetic():
     assert c.inputs["avg_win"] == "core.avg_win"
     assert c.inputs["avg_loss"] == "core.avg_loss"
     assert c.inputs["breakeven_wr"] == "core.breakeven_wr"
-    assert "4.10" in c.arithmetic and "2/20" in c.arithmetic
+    assert c.inputs["target_win_rate"] == "target.win_rate.target"
+    assert c.arithmetic == "(18/20) × (0.42 × 150.00 − 0.58 × 100.00) + (2/20) × −4.00 = 4.10"
+
+
+def test_expectancy_arithmetic_flags_rounded_inputs():
+    m = metrics(avg_win=D(1000) / D(3), net=D(-308) - 6 * D(150) + 6 * D(1000) / D(3))
+    c = by_id(target_candidates(m, []))["expectancy"]
+    assert "333.333333333" in c.arithmetic
+    assert c.arithmetic.endswith("(inputs rounded to 9 dp)")
+    assert "-" not in c.arithmetic.replace("break-even", "")
 
 
 def test_expectancy_target_no_scratches():
@@ -112,6 +162,15 @@ def test_trades_per_day_picks_best_qualifying_cap():
     assert c.target == D(2)
     assert c.baseline == D(5)
     assert c.inputs["delta"] == "sim.cap_per_day.2.delta"
+    assert c.inputs["n"] == "sim.cap_per_day.2.rule.n"
+    assert c.inputs["label"] == "sim.cap_per_day.2.confidence.label"
+    assert c.arithmetic == "best strong daily cap: 2 trades/day (simulated net change 300.00)"
+
+
+def test_trades_per_day_arithmetic_uses_unicode_minus():
+    sims = [sim_result(CapPerDay(n=3), "-12.5", "strong")]
+    c = by_id(target_candidates(metrics(), sims))["trades_per_day"]
+    assert c.arithmetic.endswith("(simulated net change −12.50)")
 
 
 def test_order_win_rate_trades_per_day_expectancy():
