@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
 from statistics import median
@@ -21,6 +22,11 @@ class CoreMetrics(BaseModel):
     alike, not gross profit and not net gross P&L (which can be near zero or
     negative). Read it as "costs took this share of the gross dollars traded",
     never as "this share of your gross profit".
+
+    Points and per-contract figures (avg/median win/loss points,
+    expectancy_per_contract) are None when the set spans more than one root:
+    MES points and CL points, or MES and ES contracts, are different units. The
+    per-root segments carry them.
     """
 
     n: int
@@ -105,18 +111,20 @@ def core_metrics(ds: list[Decision], r_usd: Decimal | None = None) -> CoreMetric
             streak = 0
 
     days = len({d.trading_day for d in ds})
+    one_root = len({d.root for d in ds}) <= 1
+
+    def pts(xs: list[Decision], f: Callable[[list[Decimal]], Decimal | None]) -> Decimal | None:
+        return f([d.points_per_contract for d in xs]) if one_root else None
     return CoreMetrics(
         n=n, n_wins=len(wins), n_losses=len(losses), n_scratches=n_scr,
         win_rate=_div(Decimal(len(wins)), Decimal(len(wins) + len(losses))),
         avg_win=avg_win, avg_loss=avg_loss,
         median_win=_med([d.net_usd for d in wins]), median_loss=_med([d.net_usd for d in losses]),
-        avg_win_pts=_avg([d.points_per_contract for d in wins]),
-        avg_loss_pts=_avg([d.points_per_contract for d in losses]),
-        median_win_pts=_med([d.points_per_contract for d in wins]),
-        median_loss_pts=_med([d.points_per_contract for d in losses]),
+        avg_win_pts=pts(wins, _avg), avg_loss_pts=pts(losses, _avg),
+        median_win_pts=pts(wins, _med), median_loss_pts=pts(losses, _med),
         rr_achieved=rr, breakeven_wr=be,
         expectancy=_div(net, Decimal(n)),
-        expectancy_per_contract=_div(net, sum((d.size for d in ds), ZERO)),
+        expectancy_per_contract=_div(net, sum((d.size for d in ds), ZERO)) if one_root else None,
         profit_factor=_div(pos, abs(neg)) if pos > 0 and neg < 0 else None,
         net=net, gross=gross, costs=costs,
         cost_share_of_gross=_div(costs, sum((abs(d.gross_usd) for d in ds), ZERO)),

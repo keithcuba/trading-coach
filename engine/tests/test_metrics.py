@@ -131,3 +131,20 @@ def test_median_points_per_contract():
     # an even count takes the mean of the middle two
     two = core_metrics([dec(5, ppc="1", i=0), dec(9, ppc="2.25", i=1)])
     assert two.median_win_pts == D("1.625") and two.median_loss_pts is None
+
+
+def test_points_and_per_contract_figures_need_one_root():
+    # MES and ES points (and contracts) are not the same unit: averaging them is meaningless.
+    mes = [dec(20, ppc="4", i=0), dec(-10, ppc="-2", i=1)]
+    es = dec(400, ppc="8", i=2).model_copy(update={"root": "ES"})
+    m = core_metrics([*mes, es])
+    for f in ("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
+              "expectancy_per_contract"):
+        assert getattr(m, f) is None, f
+    # dollar figures still cover every decision
+    assert m.net == D(410) and m.avg_win == D(210) and m.expectancy == D(410) / 3
+    # one root: unchanged
+    one = core_metrics(mes)
+    assert (one.avg_win_pts, one.avg_loss_pts, one.median_win_pts, one.median_loss_pts) == (
+        D(4), D(-2), D(4), D(-2))
+    assert one.expectancy_per_contract == D(5)

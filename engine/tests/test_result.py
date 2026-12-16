@@ -525,3 +525,18 @@ def test_no_decisions_is_a_clear_error():
     fills = make_fills([[4, -2]] * 2)
     with pytest.raises(ValueError, match="no closed trades"):
         analyze(fills, infos(ACCT, kind="sim"))
+
+
+def test_multi_root_core_has_no_points_but_root_segments_do():
+    mes = make_fills([[4, -2, -3, 1]] * 2)
+    mnq = make_fills([[-4, 5]] * 2, symbol="MNQ 03-26")
+    for f in mnq:
+        f.ts += timedelta(minutes=10)
+        f.fill_id = "Q" + (f.fill_id or "")
+    r = analyze(mes + mnq, infos(ACCT))
+    f = r.registry.fields
+    for name in ("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
+                 "expectancy_per_contract"):
+        assert getattr(r.core, name) is None and f"core.{name}" not in f, name
+        assert f"seg.root.MES.{name}" in f and f"seg.root.MNQ.{name}" in f, name
+    assert f["seg.root.MNQ.avg_loss_pts"].value == D(-4)
