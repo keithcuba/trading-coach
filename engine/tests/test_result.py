@@ -1,6 +1,8 @@
 import json
 import random
 import re
+from collections import Counter
+from types import SimpleNamespace
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 
@@ -10,6 +12,7 @@ from coach_engine.contracts import parse_symbol
 from coach_engine.models import AccountInfo, Fill
 from coach_engine.ids import safe_token, sim_ref
 from coach_engine.result import (
+    NOT_FINDINGS,
     EngineResult,
     Field,
     FieldRegistry,
@@ -17,6 +20,7 @@ from coach_engine.result import (
     _register,
     _sim_out,
     analyze,
+    finding_eligibility,
 )
 from coach_engine.simulate import CapPerDay, DailyStop, NoSizeUpAfterLoss, SkipWindow
 from coach_engine.timeutil import ET
@@ -210,8 +214,9 @@ def test_id_grammar_and_examples(big):
                 "find.1.n", "find.1.confidence.label", "acct.ACC1.max_dd_eod",
                 "acct.ACC2.max_dd_realized"):
         assert fid in fields, fid
-    assert big.meta.n_cuts_tested == len(big.segments)
-    assert fields["meta.n_cuts_tested"].value == len(big.segments)
+    eligible = finding_eligibility(big.segments, big.meta.n, big.core.net)
+    assert 0 < big.meta.n_cuts_tested == sum(eligible) < len(big.segments)
+    assert fields["meta.n_cuts_tested"].value == sum(eligible)
 
 
 def test_kinds(big):
@@ -302,7 +307,8 @@ def test_findings_sorted_and_numbered(big):
     assert scores == sorted(scores, reverse=True)
     assert [f.ref for f in big.findings] == [f"find.{i}" for i in range(1, len(big.findings) + 1)]
     seg_by_ref = {s.ref: s for s in big.segments}
-    qualifying = [s for s in big.segments if s.confidence.label in WEIGHT]
+    eligible = finding_eligibility(big.segments, big.meta.n, big.core.net)
+    qualifying = [s for s, ok in zip(big.segments, eligible) if ok and s.confidence.label in WEIGHT]
     assert {f.seg for f in big.findings} == {s.ref for s in qualifying}
     for f in big.findings:
         seg = seg_by_ref[f.seg]
@@ -316,7 +322,8 @@ def test_findings_sorted_and_numbered(big):
 
 def test_not_sure_yet_are_too_early_segments():
     r = analyze(make_fills(pattern_days(12)), infos(ACCT))
-    too_early = [s for s in r.segments if s.confidence.label == "too_early"]
+    eligible = finding_eligibility(r.segments, r.meta.n, r.core.net)
+    too_early = [s for s, ok in zip(r.segments, eligible) if ok and s.confidence.label == "too_early"]
     assert {u.seg for u in r.not_sure_yet} == {s.ref for s in too_early}
     assert too_early, "fixture should produce at least one too_early segment"
     for i, u in enumerate(r.not_sure_yet, start=1):
@@ -324,6 +331,64 @@ def test_not_sure_yet_are_too_early_segments():
         assert u.confidence.trades_needed and u.confidence.trades_needed > 0
         assert r.registry.fields[f"unsure.{i}.confidence.trades_needed"].value == u.confidence.trades_needed
     assert not r.findings or all(f.confidence.label in WEIGHT for f in r.findings)
+
+
+def test_findings_exclude_catch_alls_duplicates_and_default_sides(big):
+    listed = [*big.findings, *big.not_sure_yet]
+    assert listed
+    for f in listed:
+        assert f.key != "other" and (f.cut, f.key) not in NOT_FINDINGS, f.seg
+    # the excluded segments still exist, with their labels
+    refs = {s.ref for s in big.segments}
+    assert {"seg.day_state.first", "seg.reentry.not_reentry", "seg.added_to_loser.no"} <= refs
+    # a two-key cut lists at most one side
+    keys_per_cut = Counter(s.cut for s in big.segments)
+    for cut, n in keys_per_cut.items():
+        if n == 2:
+            assert sum(f.cut == cut for f in listed) <= 1, cut
+
+
+def _seg(cut, key, n, net):
+    return SimpleNamespace(cut=cut, key=key, metrics=SimpleNamespace(n=n, net=D(net)))
+
+
+def test_finding_eligibility_rules():
+    # 100 decisions, net -100 (mean -1)
+    segs = [
+        _seg("time", "0930-1000", 60, "-90"), _seg("time", "other", 40, "-10"),  # other: never
+        _seg("nth", "1", 50, "-20"), _seg("nth", "2", 50, "-80"),                # 2 keys: larger |delta|
+        _seg("day_state", "first", 50, "-20"), _seg("day_state", "after_loss", 30, "-70"),
+        _seg("day_state", "other", 20, "-10"),
+        _seg("reentry", "reentry_5m", 10, "-30"), _seg("reentry", "not_reentry", 90, "-70"),
+        _seg("added_to_loser", "yes", 5, "-1"), _seg("added_to_loser", "no", 95, "-99"),
+        _seg("direction", "long", 100, "-100"),                                   # holds everything
+        _seg("root", "MES", 50, "-50"), _seg("root", "ES", 50, "-50"),           # same mean as rest
+        _seg("weekday", "Mon", 50, "30"), _seg("weekday", "Tue", 50, "-130"),    # |30| < |-130|
+        _seg("hold", "<1m", 30, "-60"), _seg("hold", "1-5m", 30, "-35"), _seg("hold", ">15m", 40, "-5"),
+        _seg("day_count", "1", 30, "-30"), _seg("day_count", "3+", 70, "-70"),  # mean = rest's: out
+        _seg("size", "1", 70, "-50"), _seg("size", "2", 30, "-50"),              # |delta| tie: first
+    ]
+    ok = finding_eligibility(segs, 100, D(-100))
+    got = {(s.cut, s.key) for s, e in zip(segs, ok) if e}
+    assert got == {
+        ("time", "0930-1000"),          # its pair is `other`, already out
+        ("nth", "2"),
+        ("day_state", "after_loss"),
+        ("reentry", "reentry_5m"),      # not_reentry is out, so no pairing
+        ("added_to_loser", "yes"),
+        ("weekday", "Tue"),
+        ("hold", "<1m"), ("hold", "1-5m"), ("hold", ">15m"),  # three keys: all stay
+        ("size", "1"),
+    }
+
+
+def test_tiny_history_with_no_comparable_cut_still_runs():
+    # two identical trades on Mon and Tue: every cut has one key, only excluded keys, or
+    # two keys with the same mean (weekday), so nothing can be compared
+    r = analyze(make_fills([[4]] * 2), infos(ACCT), stated_stop_pts={"MES": D(4)})
+    assert r.meta.n_cuts_tested == 0
+    assert r.findings == [] and r.not_sure_yet == []
+    assert r.registry.fields["meta.n_cuts_tested"].value == 0
 
 
 # --- r_usd, inputs, warnings -------------------------------------------------

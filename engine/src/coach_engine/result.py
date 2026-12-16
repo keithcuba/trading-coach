@@ -23,11 +23,13 @@ is the only thing meant for the Anthropic API. Neither ever holds a real name.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
+from fractions import Fraction
 from statistics import median
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field as PydField, model_validator
 
@@ -38,7 +40,7 @@ from coach_engine.ids import FIELD_ID, safe_token, sim_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill
 from coach_engine.reconstruct import build_trades
-from coach_engine.segments import Segment, build_segments, loss_followups
+from coach_engine.segments import OTHER, Segment, build_segments, loss_followups
 from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
 from coach_engine.targets import target_candidates
@@ -394,6 +396,46 @@ def _seg_out(seg: Segment, ds: list[Decision], n_cuts: int) -> SegmentOut:
     )
 
 
+# Kept as segments, never findings: day_state.first is the same set as nth.1, and
+# not_reentry / added_to_loser.no are the default side of a binary cut.
+NOT_FINDINGS = frozenset({("day_state", "first"), ("reentry", "not_reentry"),
+                          ("added_to_loser", "no")})
+
+
+class _SegLike(Protocol):
+    cut: str
+    key: str
+
+    @property
+    def metrics(self) -> CoreMetrics: ...
+
+
+def finding_eligibility(segs: Sequence[_SegLike], n_total: int, net_total: Decimal) -> list[bool]:
+    """Which segments may appear in findings / not_sure_yet, aligned with segs.
+
+    Not eligible: an `other` key (a catch-all is not actionable), the NOT_FINDINGS
+    keys, and a segment that can't be compared with a rest (it holds every
+    decision, or its mean net exactly equals the rest's). Then in a cut with
+    exactly two segments, both still eligible, only the side with the larger
+    |removal delta| stays (ties keep the first): the other is its mirror image.
+    meta.n_cuts_tested counts the eligible segments only.
+    """
+    ok: list[bool] = []
+    for s in segs:
+        k, net = s.metrics.n, Fraction(s.metrics.net)
+        rest_net = Fraction(net_total) - net
+        comparable = 0 < k < n_total and net * (n_total - k) != rest_net * k  # means differ
+        ok.append(s.key != OTHER and (s.cut, s.key) not in NOT_FINDINGS and comparable)
+    by_cut: dict[str, list[int]] = defaultdict(list)
+    for i, s in enumerate(segs):
+        by_cut[s.cut].append(i)
+    for idx in by_cut.values():
+        if len(idx) == 2 and ok[idx[0]] and ok[idx[1]]:
+            a, b = idx
+            ok[b if abs(segs[a].metrics.net) >= abs(segs[b].metrics.net) else a] = False
+    return ok
+
+
 def _ranked(segs: list[SegmentOut], prefix: str) -> list[FindingOut]:
     """Sorted by |impact| x confidence weight, descending; ties keep cut/key order."""
     order = sorted(enumerate(segs),
@@ -482,8 +524,11 @@ def analyze(
     core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,
                    n_size_up_after_loss=sized_up)
     raw_segments = build_segments(ds, r_map)
-    n_cuts = len(raw_segments)
-    segments = [_seg_out(s, ds, n_cuts) for s in raw_segments]
+    eligible = finding_eligibility(raw_segments, len(ds), core.net)
+    n_cuts = sum(eligible)
+    # n_cuts is at least 1 whenever any cut has two comparable keys; a tiny history
+    # can have none, and confidence() still needs a positive count
+    segments = [_seg_out(s, ds, max(n_cuts, 1)) for s in raw_segments]
     sims_raw = simulate_rules(ds, r_map, raw_segments)
     sims = [_sim_out(s) for s in sims_raw]
     targets = [
@@ -491,8 +536,9 @@ def analyze(
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
         for t in target_candidates(core, sims_raw)
     ]
-    findings = _ranked([s for s in segments if s.confidence.label in WEIGHTS], "find")
-    unsure = _ranked([s for s in segments if s.confidence.label == "too_early"], "unsure")
+    pool = [s for s, ok in zip(segments, eligible, strict=True) if ok]
+    findings = _ranked([s for s in pool if s.confidence.label in WEIGHTS], "find")
+    unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure")
 
     acct_out = []
     for a in names:
