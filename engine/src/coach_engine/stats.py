@@ -33,6 +33,8 @@ STRONG_N = 40
 FAMILY_ALPHA = 0.10  # strong: split across cuts tested (Bonferroni)
 WORTH_ALPHA = 0.20  # worth_testing: looser, but also split across cuts tested
 _CHUNK_CELLS = 1_000_000  # bound on random numbers held in memory at once
+BOOT_DRAWS = 4000
+BOOT_SEED = 7
 
 Label = Literal["strong", "worth_testing", "too_early", "none"]
 
@@ -187,7 +189,7 @@ def _ci(diffs: np.ndarray, alpha: float) -> tuple[Decimal, Decimal]:
 
 
 def bootstrap_diff_ci(seg_nets: Sequence[Decimal], rest_nets: Sequence[Decimal], alpha: float,
-                      draws: int = 4000, seed: int = 7) -> tuple[Decimal, Decimal]:
+                      draws: int = BOOT_DRAWS, seed: int = BOOT_SEED) -> tuple[Decimal, Decimal]:
     """Two-sided percentile CI at level 1 - alpha for mean(seg) - mean(rest).
 
     Each group is resampled independently with replacement at its own size.
@@ -242,7 +244,7 @@ def confidence(seg: Segment, ds: Sequence[Decision], n_cuts_tested: int) -> Conf
                    f"(seg - rest by half: {halves_txt})")
 
     # one set of resamples for both CIs, so the strong CI always contains the worth-testing one
-    diffs = _boot_diffs([d.net_usd for d in inside], [d.net_usd for d in rest], 4000, 7)
+    diffs = _boot_diffs([d.net_usd for d in inside], [d.net_usd for d in rest], BOOT_DRAWS, BOOT_SEED)
     alpha = FAMILY_ALPHA / n_cuts_tested
     lo, hi = _ci(diffs, alpha)
     excludes = (want == -1 and hi < 0) or (want == 1 and lo > 0)

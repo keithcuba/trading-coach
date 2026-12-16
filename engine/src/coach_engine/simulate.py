@@ -5,10 +5,11 @@ after. Every rule only looks at decisions on the same trading day, using the
 same "before this entry" test as the segment cuts (exit_ts <= entry_ts).
 Removal rules are exact; scaling rules rescale net per contract and are marked
 approximate. The daily stop measures the day in R per root and per contract
-(segments.day_progress_r), the same measure as the day_down_1r segment. Each rule family's parameter is also picked on the earlier half of
-the history and scored on the later half. A rule is "strong" or "worth testing"
-only if it is that pick and still helps on the later half (oos.holds), and only
-if it improves net over the whole history.
+(segments.r_multiple), the same measure as the day_down_1r segment. Each rule
+family's parameter is also picked on the earlier half of the history and scored
+on the later half. A rule is "strong" or "worth testing" only if it is that pick
+and still helps on the later half (oos.holds), and only if it improves net over
+the whole history.
 """
 
 from __future__ import annotations

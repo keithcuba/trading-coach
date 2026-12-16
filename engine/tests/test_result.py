@@ -308,7 +308,7 @@ def test_findings_sorted_and_numbered(big):
     assert [f.ref for f in big.findings] == [f"find.{i}" for i in range(1, len(big.findings) + 1)]
     seg_by_ref = {s.ref: s for s in big.segments}
     eligible = finding_eligibility(big.segments, big.meta.n, big.core.net)
-    qualifying = [s for s, ok in zip(big.segments, eligible) if ok and s.confidence.label in WEIGHT]
+    qualifying = [s for s, ok in zip(big.segments, eligible, strict=True) if ok and s.confidence.label in WEIGHT]
     assert {f.seg for f in big.findings} == {s.ref for s in qualifying}
     for f in big.findings:
         seg = seg_by_ref[f.seg]
@@ -349,7 +349,7 @@ def test_vs_rest_compares_mean_net_not_the_chance_baseline(big):
 def test_not_sure_yet_are_too_early_segments():
     r = analyze(make_fills(pattern_days(12)), infos(ACCT))
     eligible = finding_eligibility(r.segments, r.meta.n, r.core.net)
-    too_early = [s for s, ok in zip(r.segments, eligible) if ok and s.confidence.label == "too_early"]
+    too_early = [s for s, ok in zip(r.segments, eligible, strict=True) if ok and s.confidence.label == "too_early"]
     assert {u.seg for u in r.not_sure_yet} == {s.ref for s in too_early}
     assert too_early, "fixture should produce at least one too_early segment"
     for i, u in enumerate(r.not_sure_yet, start=1):
@@ -395,7 +395,7 @@ def test_finding_eligibility_rules():
         _seg("size", "1", 70, "-50"), _seg("size", "2", 30, "-50"),              # |delta| tie: first
     ]
     ok = finding_eligibility(segs, 100, D(-100))
-    got = {(s.cut, s.key) for s, e in zip(segs, ok) if e}
+    got = {(s.cut, s.key) for s, e in zip(segs, ok, strict=True) if e}
     assert got == {
         ("time", "0930-1000"),          # its pair is `other`, already out
         ("nth", "2"),

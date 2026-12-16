@@ -590,8 +590,10 @@ def analyze(
     and neither setting is an error. 1R is set per root: the stated stop for that
     root, else |median loss per contract| on that root. The root with the most
     decisions (meta.r_usd) must have one, or analyze raises; another root with
-    neither has no R (a warning says so). Every account in the fills or named by an input warning gets
-    an alias (ACC1, ... for the fills' accounts, then the warnings' others).
+    neither has no R (a warning says so). Every account in the fills, named by an
+    input warning or listed in `accounts` gets an alias (ACC1, ... for the fills'
+    accounts, then the warnings' others, then the rest), and every real name inside
+    a warning message is replaced by its alias.
     """
     names = sorted({f.account for f in fills})
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
