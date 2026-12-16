@@ -97,3 +97,36 @@ def test_absurd_quantity_is_an_unreadable_row(cmap, tmp_path, qty):
     res = parse_mapped(p, cmap, "America/New_York")
     assert res.unreadable_rows == [1]
     assert [(f.fill_id, f.qty) for f in res.fills] == [("2", 1_000_000)]
+
+
+def test_negative_commission_read_as_a_cost_with_a_warning(cmap, tmp_path):
+    # Many exports show fees as negative debits. Read them as costs (abs) and say so.
+    p = tmp_path / "f.csv"
+    p.write_text(
+        "Account,Instrument,Action,Quantity,Fill Price,Time,Commission,ExecId\n"
+        "A,MES 03-26,Buy,1,5000.00,2026-03-02 09:35:10,-1.00,1\n"
+        "A,MES 03-26,Sell,1,5000.25,2026-03-02 09:36:10,-1.00,2\n"
+        "A,MES 03-26,Buy,1,5000.00,2026-03-02 09:40:10,1.00,3\n"
+        "A,MES 03-26,Sell,1,5000.25,2026-03-02 09:41:10,0,4\n"
+    )
+    res = parse_mapped(p, cmap, "America/New_York")
+    assert [f.commission for f in res.fills] == [Decimal("1.00"), Decimal("1.00"), Decimal("1.00"),
+                                                 Decimal("0")]
+    assert res.unreadable_rows == []
+    assert "2 row(s) had a negative commission; read as a cost." in res.warnings
+
+
+def test_negative_commission_probe_stays_a_scratch(cmap, tmp_path):
+    # The review's probe: +1 tick gross ($1.25) against -1.00/side fees. Read as costs,
+    # it is a scratch with net -0.75; read as negative it became a +3.25 win.
+    from coach_engine.reconstruct import build_trades
+
+    p = tmp_path / "f.csv"
+    p.write_text(
+        "Account,Instrument,Action,Quantity,Fill Price,Time,Commission,ExecId\n"
+        "A,MES 03-26,Buy,1,5000.00,2026-03-02 09:35:10,-1.00,1\n"
+        "A,MES 03-26,Sell,1,5000.25,2026-03-02 09:36:10,-1.00,2\n"
+    )
+    t, = build_trades(parse_mapped(p, cmap, "America/New_York").fills, {})[0]
+    assert (t.gross_usd, t.costs_usd, t.net_usd, t.outcome) == (
+        Decimal("1.25"), Decimal("2.00"), Decimal("-0.75"), "scratch")

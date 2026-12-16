@@ -171,3 +171,23 @@ def test_same_entry_ts_gets_distinct_ids():
     assert trades[0].entry_ts == trades[1].entry_ts
     assert sorted(t.id.rsplit("|", 1)[1] for t in trades) == ["0", "1"]
     assert len({t.id for t in trades}) == 2
+
+
+def test_negative_fill_commission_raises():
+    # A negative cost would make |gross| <= costs never true and net = gross - costs
+    # add the fees back: every downstream number wrong with no warning.
+    fills = mk([("B", 1, "5000"), ("S", 1, "5002")])
+    fills[0].commission = D("0.50")
+    fills[1].commission = D("-0.50")
+    with pytest.raises(ValueError, match="negative cost"):
+        build_trades(fills, COMM)
+
+
+def test_negative_commission_per_side_raises():
+    with pytest.raises(ValueError, match="negative cost"):
+        build_trades(mk([("B", 1, "5000"), ("S", 1, "5002")]), {"A": D("-1")})
+
+
+def test_zero_commission_is_allowed():
+    t, = build_trades(mk([("B", 1, "5000"), ("S", 1, "5002")]), {"A": D("0")})[0]
+    assert t.costs_usd == D(0) and t.net_usd == t.gross_usd == D(10)

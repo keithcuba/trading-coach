@@ -21,7 +21,8 @@ def _required_columns(cmap: ColumnMap) -> list[str]:
     return cols
 
 
-def _row_to_fill(row: dict[str, str], cmap: ColumnMap, source_tz: str) -> Fill:
+def _row_to_fill(row: dict[str, str], cmap: ColumnMap, source_tz: str) -> tuple[Fill, bool]:
+    """The row's fill, and whether its commission was negative (read as a cost)."""
     account = row[cmap.account].strip()
     if not account:
         raise ValueError("empty account")
@@ -37,15 +38,19 @@ def _row_to_fill(row: dict[str, str], cmap: ColumnMap, source_tz: str) -> Fill:
         raise ValueError("bad price")
     ts = to_eastern(datetime.strptime(row[cmap.timestamp].strip(), cmap.timestamp_format), source_tz)
     commission = None
+    negative = False
     if cmap.commission:
         raw = row[cmap.commission].strip()
         if raw:
             commission = Decimal(raw)
             if not commission.is_finite():
                 raise ValueError("bad commission")
+            # many exports show fees as negative debits: a fee is always a cost
+            negative = commission < 0
+            commission = abs(commission)
     fill_id = (row[cmap.fill_id].strip() or None) if cmap.fill_id else None
     order_id = (row[cmap.order_id].strip() or None) if cmap.order_id else None
-    return Fill(
+    fill = Fill(
         account=account,
         symbol=symbol,
         root=root,
@@ -58,10 +63,12 @@ def _row_to_fill(row: dict[str, str], cmap: ColumnMap, source_tz: str) -> Fill:
         fill_id=fill_id,
         order_id=order_id,
     )
+    return fill, negative
 
 
 def parse_mapped(path: Path, cmap: ColumnMap, source_tz: str) -> ParseResult:
     result = ParseResult()
+    n_negative = 0
     with Path(path).open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
         header = [h.strip() for h in next(reader, [])]
@@ -74,11 +81,16 @@ def parse_mapped(path: Path, cmap: ColumnMap, source_tz: str) -> ParseResult:
                 continue  # blank line
             row = {name: (cells[i] if i < len(cells) else "") for name, i in index.items()}
             try:
-                result.fills.append(_row_to_fill(row, cmap, source_tz))
+                fill, negative = _row_to_fill(row, cmap, source_tz)
             except (ValueError, KeyError, InvalidOperation, UnknownSymbol):
                 result.unreadable_rows.append(n)
+                continue
+            result.fills.append(fill)
+            n_negative += negative
     if result.unreadable_rows:
         result.warnings.append(f"{len(result.unreadable_rows)} row(s) could not be read and were skipped.")
+    if n_negative:
+        result.warnings.append(f"{n_negative} row(s) had a negative commission; read as a cost.")
     warning = tz_cluster_warning([f.ts.astimezone(ET) for f in result.fills])
     if warning:
         result.warnings.append(warning)

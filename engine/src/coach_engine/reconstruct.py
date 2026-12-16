@@ -45,13 +45,22 @@ class _State:
 
 
 def _fill_cost(f: Fill, per_side: dict[str, Decimal]) -> Decimal:
+    """The fill's cost: its own commission, else the account's per-side rate x qty.
+
+    A cost is never negative: with one, |gross| <= costs could never hold and
+    net = gross - costs would add the fees back, so every result would be wrong.
+    """
     if f.commission is not None:
-        return f.commission
-    if f.account not in per_side:
+        cost = f.commission
+    elif f.account not in per_side:
         raise KeyError(
             f"No commission in fill and no commission_per_side set for account {f.account!r}"
         )
-    return per_side[f.account] * f.qty
+    else:
+        cost = per_side[f.account] * f.qty
+    if cost < 0:
+        raise ValueError(f"negative cost {cost} on a fill at {f.ts.isoformat()}: costs must be >= 0")
+    return cost
 
 
 def build_trades(
