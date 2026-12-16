@@ -687,3 +687,68 @@ def test_two_lot_day_measures_in_r_per_contract():
     sims = {s.ref: s for s in r.sims}
     assert sims["sim.daily_stop.1"].n_affected == 2 * days
     assert sims["sim.daily_stop.2"].n_affected == 0
+
+
+# --- privacy guard -------------------------------------------------------------
+
+def test_real_account_names_in_warning_messages_become_aliases():
+    # A parser could write a name into a message (Task 4 parsers will be new code).
+    secret = "SECRET-ACCT-999"
+    r = analyze(make_fills([[4, -2, 1]] * 4), infos(ACCT),
+                input_warnings=[WarningItem(message=f"3 rows unreadable in {ACCT}'s export"),
+                                WarningItem(message=f"{secret} and {ACCT}: 1 row late", account=secret)])
+    view = r.llm_view()
+    assert view["warnings"][:2] == ["3 rows unreadable in ACC1's export", "ACC2: ACC2 and ACC1: 1 row late"]
+    assert ACCT not in json.dumps(view) and secret not in json.dumps(view)
+    # the app keeps the real name in the warning's account field
+    assert r.warnings[1].account == secret and secret not in r.warnings[1].message
+
+
+def test_longer_names_are_replaced_before_their_prefixes():
+    short, long_ = "DESK-ACCT-1", "DESK-ACCT-12"
+    fills = make_fills([[4, -2]] * 3, accounts=(short,)) + make_fills(
+        [[3, -1]] * 3, accounts=(long_,), start=date(2026, 2, 2))
+    for f in fills[len(fills) // 2:]:
+        f.fill_id = "L" + (f.fill_id or "")
+    r = analyze(fills, infos(short, long_),
+                input_warnings=[WarningItem(message=f"{long_} then {short}")])
+    assert r.llm_view()["warnings"][0] == "ACC2 then ACC1"
+
+
+def test_llm_view_refuses_to_leak_a_name_fill_id_or_decision_id():
+    from coach_engine.result import PrivacyError
+
+    fills = make_fills([[4, -2, 1]] * 4)
+    base = analyze(fills, infos(ACCT))
+    assert base.fill_ids == sorted(f.fill_id for f in fills)
+    base.llm_view()  # clean
+
+    leaks = {
+        "account": lambda r: r.warnings.append(WarningItem(message=f"late row for {ACCT}")),
+        "fill id": lambda r: setattr(r.segments[0], "label", f"from fill {fills[3].fill_id}"),
+        "decision id": lambda r: setattr(r.segments[1], "label", r.segments[0].decision_ids[0]),
+    }
+    for kind, leak in leaks.items():
+        r = base.model_copy(deep=True)
+        leak(r)
+        with pytest.raises(PrivacyError) as e:
+            r.llm_view()
+        assert kind in str(e.value)
+        assert ACCT not in str(e.value) and "FX-" not in str(e.value)  # the error leaks nothing
+
+
+def test_llm_view_guard_has_no_false_positives_on_numbers():
+    # Numeric fill ids can coincide with digits inside long decimals ("0.4123456789..."),
+    # and short ids ("12") with counts: neither is a leak. A long numeric id in text is.
+    from coach_engine.result import PrivacyError
+
+    r = analyze(make_fills([[4, -2, 1]] * 4), infos(ACCT))
+    text = json.dumps(r.llm_view())
+    long_decimal = max(re.findall(r'"-?\d+\.(\d{12,})"', text), key=len)
+    inside = long_decimal[2:11]  # 9 digits from the middle of a decimal
+    assert inside in text
+    r.fill_ids = [*r.fill_ids, inside, "12", "2026"]
+    r.llm_view()  # no error
+    r.warnings.append(WarningItem(message=f"fill {inside} could not be matched"))
+    with pytest.raises(PrivacyError, match="fill id"):
+        r.llm_view()

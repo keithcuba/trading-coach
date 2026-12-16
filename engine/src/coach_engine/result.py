@@ -17,16 +17,20 @@ walking the result's own sections, so it is complete by construction:
 - None is never registered; decision ids, reasons and target inputs are not values.
 
 Accounts are aliased ACC1, ACC2, ... (sorted by name; accounts named only in
-warnings come after those in the fills) in the registry and in llm_view(), which
-is the only thing meant for the Anthropic API. Neither ever holds a real name.
+warnings come after those in the fills, then any others in `accounts`) in the
+registry and in llm_view(), which is the only thing meant for the Anthropic API.
+Neither ever holds a real name: analyze() replaces every known real name inside
+warning messages with its alias, and llm_view() refuses (PrivacyError) to return
+anything that holds a real account name, fill id or decision id.
 """
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from statistics import median
 from typing import Any, Literal, Protocol
@@ -301,6 +305,57 @@ class WarningItem(BaseModel):
         return f"{self.alias}: {self.message}" if self.alias else self.message
 
 
+class PrivacyError(RuntimeError):
+    """llm_view() found a real account name, fill id or decision id in its output."""
+
+
+_MIN_SECRET = 4  # shorter names/ids are not distinctive ("A", "12"): not checked
+_MIN_DIGIT_SECRET = 6  # an all-digit id must match a whole digit run, and be this long
+_DIGITS = re.compile(r"[0-9]+")
+
+
+def _strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            out.append(str(k))
+            _strings(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _strings(v, out)
+    elif isinstance(node, str):
+        out.append(node)
+
+
+def _is_number(text: str) -> bool:
+    try:
+        return Decimal(text).is_finite()
+    except InvalidOperation:
+        return False
+
+
+def _check_private(view: dict[str, Any], secrets: list[tuple[str, set[str]]]) -> None:
+    """Raise PrivacyError if any secret appears in the view's keys or string values.
+
+    Numbers are left out: they are computed, and a numeric fill id can coincide with
+    digits inside a long decimal ("0.4123456789..."), which would block a clean run.
+    An all-digit secret must equal a whole run of digits in the text (not part of a
+    longer number) and have at least _MIN_DIGIT_SECRET digits; any other secret is a
+    plain substring test, from _MIN_SECRET characters. The error names only the kind.
+    """
+    found: list[str] = []
+    _strings(view, found)
+    text = "\n".join(sorted({s for s in found if not _is_number(s)}))
+    runs = set(_DIGITS.findall(text))
+    for kind, values in secrets:
+        for v in values:
+            if _DIGITS.fullmatch(v):
+                hit = len(v) >= _MIN_DIGIT_SECRET and v in runs
+            else:
+                hit = len(v) >= _MIN_SECRET and v in text
+            if hit:
+                raise PrivacyError(f"llm_view() would expose a real {kind}; nothing was returned")
+
+
 class EngineResult(BaseModel):
     meta: Meta
     core: CoreOut
@@ -313,6 +368,7 @@ class EngineResult(BaseModel):
     open_positions: list[OpenPositionOut]
     warnings: list[WarningItem]
     registry: FieldRegistry
+    fill_ids: list[str] = PydField(default_factory=list)  # for the app and llm_view()'s check only
 
     def to_json(self) -> str:
         """The full result (real account names and decision ids kept) as deterministic JSON."""
@@ -320,9 +376,13 @@ class EngineResult(BaseModel):
 
     def llm_view(self) -> dict[str, Any]:
         """JSON-safe summary for the coach: registry and sections, accounts aliased, no
-        decision/trade ids, reasons, file names or raw fills."""
+        decision/trade ids, reasons, file names or raw fills.
+
+        It checks itself before returning: if any real account name, fill id or decision
+        id appears in it (see _check_private), it raises PrivacyError instead.
+        """
         conf_drop = {"confidence": {"reasons"}}
-        return {
+        view = {
             "meta": self.meta.model_dump(mode="json"),
             "core": self.core.model_dump(mode="json"),
             "segments": [s.model_dump(mode="json", exclude={"decision_ids": True, **conf_drop})
@@ -337,6 +397,13 @@ class EngineResult(BaseModel):
             "warnings": [w.text() for w in self.warnings],
             "fields": {fid: f.model_dump(mode="json") for fid, f in self.registry.fields.items()},
         }
+        names = {a.account for a in self.accounts} | {p.account for p in self.open_positions}
+        names |= {w.account for w in self.warnings if w.account}
+        decision_ids = {i for s in self.segments for i in s.decision_ids}
+        # decision ids first: each one holds an account name, and the error names the kind
+        _check_private(view, [
+            ("decision id", decision_ids), ("fill id", set(self.fill_ids)), ("account name", names)])
+        return view
 
 
 # --- analysis ---------------------------------------------------------------
@@ -381,6 +448,15 @@ def _r_by_root(ds: list[Decision], roots: list[str], primary: str,
         raise ValueError(f"need a stated stop or at least one loss to set 1R "
                          f"(on {primary}, the root with the most decisions)")
     return out
+
+
+def _alias_names(text: str, alias: dict[str, str]) -> str:
+    """Every known real account name inside text replaced by its alias, in one pass,
+    longest name first (so "ACCT-12" is not read as "ACCT-1" followed by "2")."""
+    if not alias:
+        return text
+    pattern = re.compile("|".join(re.escape(a) for a in sorted(alias, key=lambda a: (-len(a), a))))
+    return pattern.sub(lambda m: alias[m.group(0)], text)
 
 
 def _level(n: int, hint: str | None) -> Level:
@@ -520,7 +596,8 @@ def analyze(
     names = sorted({f.account for f in fills})
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
     warned = sorted({w.account for w in input_warnings or [] if w.account} - set(names))
-    alias = {a: f"ACC{i}" for i, a in enumerate([*names, *warned], start=1)}
+    others = sorted(set(accounts) - set(names) - set(warned))  # known only from `accounts`
+    alias = {a: f"ACC{i}" for i, a in enumerate([*names, *warned, *others], start=1)}
 
     trades, open_pos = build_trades(fills, _per_side(fills, infos, commission_per_side))
     ds = group_decisions(trades, infos)
@@ -601,7 +678,9 @@ def analyze(
             "brings the closing fill."))
         for p in open_out
     ]
-    warnings = [w.model_copy(update={"alias": alias[w.account]}) if w.account else w for w in warnings]
+    warnings = [w.model_copy(update={"alias": alias[w.account] if w.account else None,
+                                     "message": _alias_names(w.message, alias)})
+                for w in warnings]
 
     meta = Meta(
         n=len(ds), n_trades=sum(len(d.trade_ids) for d in ds),
@@ -615,7 +694,7 @@ def analyze(
     result = EngineResult(
         meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,
         not_sure_yet=unsure, accounts=acct_out, open_positions=open_out, warnings=warnings,
-        registry=FieldRegistry(),
+        registry=FieldRegistry(), fill_ids=sorted({f.fill_id for f in fills if f.fill_id}),
     )
     result.registry = _build_registry(result)
     return result
