@@ -47,5 +47,5 @@ def test_dedupe_is_idempotent(cmap):
     assert dropped == 7 and len(again) == 13
 
 
-def test_detect_with_empty_registry_returns_none():
+def test_detect_returns_none_for_unknown_header():
     assert detect(FIX / "mapped_basic.csv") is None

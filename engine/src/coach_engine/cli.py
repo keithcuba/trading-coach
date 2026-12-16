@@ -1,9 +1,14 @@
 """coach-engine command line.
 
-    coach-engine analyze <csv...> [--platform mapped|<name>] --map map.json --tz <IANA>
+    coach-engine analyze <csv...> [--platform mapped|auto|<name>] [--map map.json] [--tz <IANA>]
         [--commission <usd/side> | --commission ACC=<usd/side> ...]
         [--account-kind ACC=eval ...] [--stated-stop-pts 5 | --stated-stop-pts MES=5 ...]
         [--level-hint new|experienced] [-o result.json]
+
+--platform mapped (the default) needs --map and --tz. A named platform parser
+(e.g. tradovate) or `auto` (pick each file's parser from its header) needs
+neither; --tz defaults to the parser's own time zone, and a parser whose file
+states its zone (tradovate: UTC timestamps) ignores it.
 
 Files are parsed in order and deduped into one history. The full EngineResult
 JSON goes to -o, or to stdout. Bad input exits with status 1 and a one-line
@@ -24,7 +29,7 @@ from pydantic import ValidationError
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.ingest import dedupe
 from coach_engine.models import AccountInfo, Fill
-from coach_engine.parsers.base import PARSERS, ColumnMap, ParseResult
+from coach_engine.parsers.base import PARSERS, ColumnMap, ParseResult, detect
 from coach_engine.parsers.mapped import parse_mapped
 from coach_engine.result import WarningItem, analyze
 
@@ -68,10 +73,13 @@ def _per_name_or_all(items: list[str], what: str) -> tuple[Decimal | None, dict[
 
 
 def _parse_files(paths: list[Path], platform: str, map_path: Path | None,
-                 tz: str) -> tuple[list[Fill], list[WarningItem]]:
+                 tz: str | None) -> tuple[list[Fill], list[WarningItem]]:
     if platform == "mapped":
         if map_path is None:
             raise InputError("--map is required with --platform mapped")
+        if tz is None:
+            raise InputError("--tz is required with --platform mapped")
+        mapped_tz = tz
         try:
             cmap = ColumnMap.model_validate_json(map_path.read_text(encoding="utf-8"))
         except OSError as e:
@@ -82,13 +90,22 @@ def _parse_files(paths: list[Path], platform: str, map_path: Path | None,
             raise InputError(f"bad map file {map_path}: {e.errors()[0]['msg']}") from None
 
         def parse(p: Path) -> ParseResult:
-            return parse_mapped(p, cmap, tz)
+            return parse_mapped(p, cmap, mapped_tz)
+    elif platform == "auto":
+        def parse(p: Path) -> ParseResult:
+            found = detect(p)
+            if found is None:
+                raise InputError(f"{p}: no platform parser recognises this file's header;"
+                                 " use --platform mapped with --map")
+            return found.parse(p, tz or found.default_tz)
     else:
         parser = next((p for p in PARSERS if p.name == platform), None)
         if parser is None:
-            known = ", ".join(["mapped", *(p.name for p in PARSERS)])
+            known = ", ".join(["mapped", "auto", *(p.name for p in PARSERS)])
             raise InputError(f"unknown platform {platform!r} (known: {known})")
-        parse = lambda p: parser.parse(p, tz)  # noqa: E731
+
+        def parse(p: Path) -> ParseResult:
+            return parser.parse(p, tz or parser.default_tz)
 
     fills: list[Fill] = []
     warnings: list[WarningItem] = []
@@ -114,7 +131,8 @@ def _parse_files(paths: list[Path], platform: str, map_path: Path | None,
 
 def _analyze(args: argparse.Namespace) -> str:
     try:
-        ZoneInfo(args.tz)
+        if args.tz is not None:
+            ZoneInfo(args.tz)
     except (ZoneInfoNotFoundError, ValueError):
         raise InputError(f"unknown time zone {args.tz!r} (use an IANA name such as America/New_York)") from None
 
@@ -164,9 +182,11 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("analyze", help="fills CSV(s) -> EngineResult JSON")
     a.add_argument("csv", nargs="+", help="fills export(s), parsed then deduped in order")
     a.add_argument("--platform", default="mapped",
-                   help="'mapped' (column map, the default) or a registered platform parser name")
+                   help="'mapped' (column map, the default), 'auto' (detect from the header)"
+                        f" or a platform parser: {', '.join(p.name for p in PARSERS)}")
     a.add_argument("--map", help="column map JSON (required for --platform mapped)")
-    a.add_argument("--tz", required=True, help="IANA time zone of the file's timestamps")
+    a.add_argument("--tz", help="IANA time zone of the file's timestamps (required for --platform"
+                                " mapped; platform parsers default to their own)")
     a.add_argument("--commission", action="append", default=[], metavar="USD|ACC=USD",
                    help="commission per side per contract, for fills without one; repeatable")
     a.add_argument("--account-kind", action="append", default=[], metavar="ACC=KIND",
