@@ -92,7 +92,7 @@ _KINDS: dict[str, Kind] = {
     **dict.fromkeys((
         "avg_win", "avg_loss", "median_win", "median_loss", "expectancy", "expectancy_per_contract",
         "net", "gross", "costs", "max_drawdown", "impact", "delta", "net_before", "net_after",
-        "delta_second_half", "affected_removal_delta", "p05", "p10", "p50", "p90", "p95", "r_usd",
+        "delta_second_half", "affected_removal_delta", "p05", "p10", "p50", "p90", "p95", "r_usd", "usd",
         "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
     ), "usd"),
     **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
@@ -110,7 +110,7 @@ _KINDS: dict[str, Kind] = {
         "label", "kind", "id", "r_source", "level", "primary_root", "roots", "cut", "key",
         "direction", "seg", "chosen_on_first_half", "holds", "approximate", "breached",
         "is_estimate", "arithmetic", "metric_id", "start", "end", "root", "expiry", "since",
-        "drawdown_type",
+        "drawdown_type", "source",
     ), "text"),
 }
 _NOT_VALUES = frozenset({"ref", "decision_ids", "reasons", "inputs", "account", "alias"})
@@ -150,6 +150,18 @@ def _register(reg: FieldRegistry, prefix: str, data: dict[str, Any],
 
 # --- result sections --------------------------------------------------------
 
+RSource = Literal["stated", "median_loss", "none"]
+
+
+class RootR(BaseModel):
+    """1R for one root, in dollars per contract (spec 6). "stated": the trader's stop
+    in points x the root's point value; "median_loss": |median net per contract| over
+    the root's losing decisions; "none": neither, so the root has no R and its
+    decisions count 0 toward R-based day measures (a warning says so)."""
+    usd: Decimal | None
+    source: RSource
+
+
 class Meta(BaseModel):
     n: int  # decisions
     n_trades: int  # closed trades behind those decisions
@@ -159,9 +171,10 @@ class Meta(BaseModel):
     date_to: date
     roots: list[str]
     primary_root: str
-    r_usd: Decimal
+    r_usd: Decimal  # the primary root's 1R (dollars per contract)
     r_source: Literal["stated", "median_loss"]
-    stated_stop_pts: Decimal | None
+    stated_stop_pts: Decimal | None  # the primary root's
+    r: dict[str, RootR]  # 1R per traded root: meta.r.<root>.usd / .source
     level: Level
     n_cuts_tested: int
 
@@ -338,20 +351,28 @@ def _per_side(fills: list[Fill], accounts: dict[str, AccountInfo],
     return out
 
 
-def _r_usd(ds: list[Decision], primary: str,
-           stated: dict[str, Decimal] | None) -> tuple[Decimal, Literal["stated", "median_loss"], Decimal | None]:
-    """1R for the primary root: its stated stop x point value, else |median net loss per
-    contract| over the primary root's losing decisions only (point values differ by root)."""
-    if stated and primary in stated:
-        pts = stated[primary]
+def _root_r(ds: list[Decision], root: str, stated: dict[str, Decimal] | None) -> RootR:
+    """1R for one root: its stated stop x point value, else |median net per contract|
+    over that root's losing decisions only (point values differ by root), else none."""
+    if stated and root in stated:
+        pts = stated[root]
         if pts <= 0:
-            raise ValueError(f"stated stop for {primary} must be positive")
-        return pts * CONTRACT_SPECS[primary].point_value, "stated", pts
-    per_contract = [d.net_usd / d.size for d in ds if d.root == primary and d.outcome == "loss"]
+            raise ValueError(f"stated stop for {root} must be positive")
+        return RootR(usd=pts * CONTRACT_SPECS[root].point_value, source="stated")
+    per_contract = [d.net_usd / d.size for d in ds if d.root == root and d.outcome == "loss"]
     if not per_contract:
+        return RootR(usd=None, source="none")
+    return RootR(usd=abs(Decimal(median(per_contract))), source="median_loss")
+
+
+def _r_by_root(ds: list[Decision], roots: list[str], primary: str,
+               stated: dict[str, Decimal] | None) -> dict[str, RootR]:
+    """1R per traded root. The primary root must have one; analyze raises otherwise."""
+    out = {root: _root_r(ds, root, stated) for root in roots}
+    if out[primary].usd is None:
         raise ValueError(f"need a stated stop or at least one loss to set 1R "
                          f"(on {primary}, the root with the most decisions)")
-    return abs(Decimal(median(per_contract))), "median_loss", None
+    return out
 
 
 def _level(n: int, hint: str | None) -> Level:
@@ -433,9 +454,10 @@ def analyze(
 
     Accounts missing from `accounts` count as live. Commission per side comes from
     `commission_per_side`, else the AccountInfo; a fill without its own commission
-    and neither setting is an error. 1R uses the stated stop for the root with the
-    most decisions, else |median loss per contract| on that root; with neither,
-    analyze raises. Every account in the fills or named by an input warning gets
+    and neither setting is an error. 1R is set per root: the stated stop for that
+    root, else |median loss per contract| on that root. The root with the most
+    decisions (meta.r_usd) must have one, or analyze raises; another root with
+    neither has no R (a warning says so). Every account in the fills or named by an input warning gets
     an alias (ACC1, ... for the fills' accounts, then the warnings' others).
     """
     names = sorted({f.account for f in fills})
@@ -453,15 +475,16 @@ def analyze(
 
     roots = Counter(d.root for d in ds)
     primary = min(roots, key=lambda r: (-roots[r], r))
-    r_usd, r_source, stop_pts = _r_usd(ds, primary, stated_stop_pts)
+    r_info = _r_by_root(ds, sorted(roots), primary, stated_stop_pts)
+    r_map = {root: x.usd for root, x in r_info.items() if x.usd is not None}
 
     followed, sized_up = loss_followups(ds)
     core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,
                    n_size_up_after_loss=sized_up)
-    raw_segments = build_segments(ds, r_usd)
+    raw_segments = build_segments(ds, r_map)
     n_cuts = len(raw_segments)
     segments = [_seg_out(s, ds, n_cuts) for s in raw_segments]
-    sims_raw = simulate_rules(ds, r_usd, raw_segments)
+    sims_raw = simulate_rules(ds, r_map, raw_segments)
     sims = [_sim_out(s) for s in sims_raw]
     targets = [
         TargetOut(ref=f"target.{safe_token(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
@@ -493,11 +516,18 @@ def analyze(
     ]
 
     warnings = list(input_warnings or [])
-    if stated_stop_pts and r_source == "median_loss":
+    fallback = [root for root, x in r_info.items() if x.source == "median_loss"]
+    if stated_stop_pts and fallback:
         given = ", ".join(sorted(stated_stop_pts))
         warnings.append(WarningItem(message=(
-            f"a stated stop was given for {given} but not for {primary}, the root with the most "
-            f"decisions, so 1R uses the median loss per contract on {primary} instead.")))
+            f"a stated stop was given for {given} but not for {', '.join(fallback)}, so 1R "
+            "there uses the median loss per contract on that root instead.")))
+    warnings += [
+        WarningItem(message=(
+            f"no stated stop and no losing trade on {root}, so 1R on {root} is undefined: its "
+            "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
+        for root, x in r_info.items() if x.source == "none"
+    ]
     warnings += [
         WarningItem(account=a, message="sim account: left out of trader-level stats; "
                                        "its own figures are still listed per account.")
@@ -516,8 +546,10 @@ def analyze(
         n=len(ds), n_trades=sum(len(d.trade_ids) for d in ds),
         n_days=len({d.trading_day for d in ds}), n_open_positions=len(open_out),
         date_from=min(d.trading_day for d in ds), date_to=max(d.trading_day for d in ds),
-        roots=sorted(roots), primary_root=primary, r_usd=r_usd, r_source=r_source,
-        stated_stop_pts=stop_pts, level=_level(len(ds), level_hint), n_cuts_tested=n_cuts,
+        roots=sorted(roots), primary_root=primary, r_usd=r_map[primary],
+        r_source=r_info[primary].source,
+        stated_stop_pts=(stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None,
+        r=r_info, level=_level(len(ds), level_hint), n_cuts_tested=n_cuts,
     )
     result = EngineResult(
         meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,

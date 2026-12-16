@@ -1,11 +1,18 @@
-"""Segment cuts over decisions (spec 9.1, "Cuts"). Each cut maps every decision to one key."""
+"""Segment cuts over decisions (spec 9.1, "Cuts"). Each cut maps every decision to one key.
+
+1R is per root and per contract (spec 6): `r_by_root` maps a root to its 1R in
+dollars per contract. A decision's result in R is net / (size x that root's R),
+so one full stop-out is -1R at any size; a day's progress in R is the sum over
+its decisions. Roots missing from the map have no R and count 0 toward it.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import time, timedelta
 from decimal import Decimal
+from fractions import Fraction
 
 from pydantic import BaseModel
 
@@ -14,6 +21,7 @@ from coach_engine.models import Decision
 from coach_engine.timeutil import ET
 
 Groups = dict[str, list[Decision]]
+RByRoot = Mapping[str, Decimal]
 
 MIN_BUCKET_N = 20
 REENTRY = timedelta(seconds=300)
@@ -60,6 +68,28 @@ def _exited_before(d: Decision, same_day: list[Decision]) -> list[Decision]:
 def _previous(d: Decision, same_day: list[Decision]) -> Decision | None:
     earlier = _exited_before(d, same_day)
     return max(earlier, key=lambda o: (o.exit_ts, o.entry_ts, o.id)) if earlier else None
+
+
+def check_r(r_by_root: RByRoot) -> None:
+    """A per-root map of positive 1R values (dollars per contract)."""
+    if not isinstance(r_by_root, Mapping):
+        raise TypeError("1R must be a per-root map {root: dollars per contract}")
+    for root, r in r_by_root.items():
+        if not r > 0:
+            raise ValueError(f"1R for {root} must be positive")
+
+
+def r_multiple(d: Decision, r_by_root: RByRoot) -> Fraction | None:
+    """d's result in R: net / (size x its root's 1R), exact. None if the root has no R."""
+    r = r_by_root.get(d.root)
+    if r is None:
+        return None
+    return Fraction(d.net_usd) / (Fraction(d.size) * Fraction(r))
+
+
+def day_progress_r(ds: Iterable[Decision], r_by_root: RByRoot) -> Fraction:
+    """Sum of r_multiple over ds, exact (so -1R boundaries are exact). No-R roots add 0."""
+    return sum((x for d in ds if (x := r_multiple(d, r_by_root)) is not None), Fraction(0))
 
 
 def _next_after(d: Decision, same_day: list[Decision]) -> Decision | None:
@@ -113,7 +143,7 @@ def _bucket(d: Decision) -> int | None:
     return None
 
 
-def seg_time(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_time(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     by_bucket: dict[int, list[Decision]] = defaultdict(list)
     other: list[Decision] = []
     for d in ds:
@@ -154,20 +184,22 @@ def _count_key(n: int) -> str:
     return "3+" if n >= 3 else str(n)
 
 
-def seg_nth(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_nth(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((_count_key(d.n_in_day), d) for d in ds), ["1", "2", "3+"])
 
 
 DAY_STATES = ["first", "after_win", "after_loss", "after_scratch", "day_down_1r", "day_up", OTHER]
 
 
-def _day_state(d: Decision, same_day: list[Decision], r_usd: Decimal) -> str:
+def _day_state(d: Decision, same_day: list[Decision], r_by_root: RByRoot) -> str:
+    """Day down 1R: the day's progress in R (decisions exited before this entry) is
+    <= -1, the same measure DailyStop uses. Day up: their net dollars are above 0."""
     if d.n_in_day == 1:
         return "first"
-    cum = sum((o.net_usd for o in _exited_before(d, same_day)), Decimal(0))
-    if cum <= -r_usd:
+    before = _exited_before(d, same_day)
+    if day_progress_r(before, r_by_root) <= -1:
         return "day_down_1r"
-    if cum > 0:
+    if sum((o.net_usd for o in before), Decimal(0)) > 0:
         return "day_up"
     prev = _previous(d, same_day)
     if prev is None:
@@ -175,16 +207,16 @@ def _day_state(d: Decision, same_day: list[Decision], r_usd: Decimal) -> str:
     return f"after_{prev.outcome}"
 
 
-def seg_day_state(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_day_state(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     days = _by_day(ds)
-    return _ordered(((_day_state(d, days[d.trading_day], r_usd), d) for d in ds), DAY_STATES)
+    return _ordered(((_day_state(d, days[d.trading_day], r_by_root), d) for d in ds), DAY_STATES)
 
 
 def _size_key(size: Decimal) -> str:
     return format(size.normalize(), "f")
 
 
-def seg_size(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_size(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((_size_key(d.size), d) for d in ds), sort_key=Decimal)
 
 
@@ -200,23 +232,23 @@ def _size_vs_prev(d: Decision, same_day: list[Decision]) -> str:
     return "same_after_loss" if d.size == prev.size else "down_after_loss"
 
 
-def seg_size_vs_prev(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_size_vs_prev(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     days = _by_day(ds)
     return _ordered(((_size_vs_prev(d, days[d.trading_day]), d) for d in ds), SIZE_VS_PREV)
 
 
-def seg_direction(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_direction(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((d.direction, d) for d in ds), ["long", "short"])
 
 
-def seg_root(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_root(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((d.root, d) for d in ds), sort_key=str)
 
 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
-def seg_weekday(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_weekday(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((WEEKDAYS[d.trading_day.weekday()], d) for d in ds), WEEKDAYS)
 
 
@@ -231,7 +263,7 @@ def _hold_key(d: Decision) -> str:
     return HOLDS[-1]
 
 
-def seg_hold(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_hold(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered(((_hold_key(d), d) for d in ds), HOLDS)
 
 
@@ -242,22 +274,22 @@ def _is_reentry(d: Decision, same_day: list[Decision]) -> bool:
     )
 
 
-def seg_reentry(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_reentry(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     days = _by_day(ds)
     pairs = (("reentry_5m" if _is_reentry(d, days[d.trading_day]) else "not_reentry", d) for d in ds)
     return _ordered(pairs, ["reentry_5m", "not_reentry"])
 
 
-def seg_added_to_loser(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_added_to_loser(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     return _ordered((("yes" if d.added_to_loser else "no", d) for d in ds), ["yes", "no"])
 
 
-def seg_day_count(ds: list[Decision], r_usd: Decimal) -> Groups:
+def seg_day_count(ds: list[Decision], r_by_root: RByRoot) -> Groups:
     days = _by_day(ds)
     return _ordered(((_count_key(len(days[d.trading_day])), d) for d in ds), ["1", "2", "3+"])
 
 
-SEGMENTERS: dict[str, Callable[[list[Decision], Decimal], Groups]] = {
+SEGMENTERS: dict[str, Callable[[list[Decision], RByRoot], Groups]] = {
     "time": seg_time,
     "nth": seg_nth,
     "day_state": seg_day_state,
@@ -303,15 +335,14 @@ def _label(cut: str, key: str) -> str:
     return _LABELS[cut][key]
 
 
-def build_segments(ds: list[Decision], r_usd: Decimal) -> list[Segment]:
+def build_segments(ds: list[Decision], r_by_root: RByRoot) -> list[Segment]:
     """Every (cut, key) with at least one decision, cuts in SEGMENTERS order, keys in natural order."""
-    if r_usd <= 0:
-        raise ValueError("r_usd must be positive")
+    check_r(r_by_root)
     out: list[Segment] = []
     for cut, fn in SEGMENTERS.items():
-        for key, group in fn(ds, r_usd).items():
+        for key, group in fn(ds, r_by_root).items():
             out.append(Segment(
                 cut=cut, key=key, label=_label(cut, key),
-                decision_ids=[d.id for d in group], metrics=core_metrics(group, r_usd),
+                decision_ids=[d.id for d in group], metrics=core_metrics(group),
             ))
     return out

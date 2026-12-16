@@ -26,7 +26,7 @@ from coach_engine.stats import Baseline, Confidence, split_halves
 from coach_engine.timeutil import ET
 
 DAY0 = date(2026, 3, 2)  # a Monday
-R = D(10)
+R = {"MES": D(10)}  # 1R per root, dollars per contract
 
 
 def dec(i, net, day=0, hm=(10, 0), hold=60, size="1", gross=None, costs="0", entry=None):
@@ -313,7 +313,7 @@ def test_simulate_rules_shape_and_arithmetic():
         assert r.net_before == net(ds) == D(40)
         assert r.net_after == net(kept)
         assert r.delta == r.net_after - r.net_before
-        assert r.metrics_after == core_metrics(kept, R)
+        assert r.metrics_after == core_metrics(kept)
         assert r.approximate is (r.rule.kind in ("no_size_up_after_loss", "max_size"))
         assert isinstance(r.confidence, Confidence)
     skip = {r.rule.id: r for r in results}["skip_window.1000-1010"]
@@ -330,7 +330,7 @@ def test_simulate_rules_deterministic():
 
 def test_simulate_rules_rejects_bad_r():
     with pytest.raises(ValueError):
-        simulate_rules([], D(0), [])
+        simulate_rules([], {"MES": D(0)}, [])
 
 
 def test_oos_none_when_a_half_is_empty():
@@ -525,3 +525,73 @@ def test_confidence_uses_affected_decisions_and_grid_size(monkeypatch):
     assert by_key["cap_per_day.2"][:3] == ("sim", "cap_per_day.2", ["D2"])
     assert by_key["cap_per_day.1"][2] == ["D1", "D2"]
     assert [r.confidence.label for r in results] == ["none"] * n_grid
+
+
+# --- 1R per root and per contract ------------------------------------------
+
+def test_daily_stop_is_per_contract_for_two_lots():
+    # 1R = $20 per contract. One 2-lot loss of -44 is -1.1R: DailyStop(1) stops the day,
+    # DailyStop(2) does not (the old dollar rule fired -2R at -40, after this one trade).
+    r = {"MES": D(20)}
+    ds = numbered([dec(0, -44, hm=(10, 0), size="2"), dec(1, 10, hm=(10, 5), size="2"),
+                   dec(2, -6, hm=(10, 10), size="2")])
+    assert ids(apply_rule(ds, DailyStop(r_multiple=D(1)), r)) == ["D0"]
+    assert ids(apply_rule(ds, DailyStop(r_multiple=D(2)), r)) == ["D0", "D1", "D2"]
+
+
+def test_daily_stop_uses_each_roots_own_r():
+    # ES 1R = $200: an ES loss of -150 is -0.75R and does not stop the day at -1R.
+    # A further MES loss of -6 (1R $20, -0.3R) takes it to -1.05R: the next entry is dropped.
+    r = {"MES": D(20), "ES": D(200)}
+    ds = numbered([dec(0, -150, hm=(10, 0)), dec(1, -6, hm=(10, 5)), dec(2, 9, hm=(10, 10))])
+    ds[0] = ds[0].model_copy(update={"root": "ES"})
+    assert ids(apply_rule(ds, DailyStop(r_multiple=D(1)), r)) == ["D0", "D1"]
+    ds_mes_only = [ds[0]] + numbered([dec(2, 9, hm=(10, 10))])
+    assert ids(apply_rule(ds_mes_only, DailyStop(r_multiple=D(1)), r)) == ["D0", "D2"]
+
+
+def test_daily_stop_root_without_r_counts_zero():
+    ds = numbered([dec(0, -500, hm=(10, 0)), dec(1, 3, hm=(10, 5))])
+    ds[0] = ds[0].model_copy(update={"root": "MNQ"})
+    assert ids(apply_rule(ds, DailyStop(r_multiple=D(1)), {"MES": D(20)})) == ["D0", "D1"]
+
+
+def test_rules_need_a_per_root_map():
+    ds = numbered(day_of([5, -10], day=0))
+    with pytest.raises(TypeError):
+        apply_rule(ds, CapPerDay(n=1), D(10))
+    with pytest.raises(TypeError):
+        simulate_rules(ds, D(10), [])
+
+
+def test_day_down_1r_keys_are_exactly_the_daily_stop_1_drops():
+    # One fixture through both definitions: the segment cutter's day_down_1r keys and the
+    # decisions DailyStop(1) drops are the same set. 1-lot and 2-lot, MES ($20) and ES ($200).
+    # Sequential trades; once a day crosses -1R it never climbs back above it.
+    from coach_engine.segments import SEGMENTERS
+
+    r = {"MES": D(20), "ES": D(200)}
+
+    def seq(day, rows, first_id):
+        out = []
+        for j, (net, size, root) in enumerate(rows):
+            d = dec(first_id + j, net, day=day, hm=(10, 5 * j), size=size)
+            out.append(d.model_copy(update={"root": root}) if root != "MES" else d)
+        return out
+
+    ds = numbered(
+        # -44 at 2 lots is -1.1R: the stop fires; +1 (2 lots, +0.025R) and -5 stay below -1R
+        seq(0, [(-44, "2", "MES"), (1, "2", "MES"), (-5, "1", "MES")], 0)
+        # -0.5R on MES, then -0.5R on ES: exactly -1R; the next two are after the stop
+        + seq(1, [(-10, "1", "MES"), (-100, "1", "ES"), (-2, "1", "MES"), (3, "1", "MES")], 10)
+        # -30 at 2 lots is only -0.75R (a dollar rule would stop here); +5 (+0.25R), then
+        # -20 at 2 lots (-0.5R) reaches -1.0R; the last trade is after the stop
+        + seq(2, [(-30, "2", "MES"), (5, "1", "MES"), (-20, "2", "MES"), (4, "1", "MES")], 20)
+        # never reaches -1R: -0.75R, +0.1R, -0.3R
+        + seq(3, [(-15, "1", "MES"), (4, "2", "MES"), (-6, "1", "MES"), (3, "1", "MES")], 30)
+    )
+    groups = SEGMENTERS["day_state"](ds, r)
+    down = {d.id for d in groups.get("day_down_1r", [])}
+    kept = {d.id for d in apply_rule(ds, DailyStop(r_multiple=D(1)), r)}
+    dropped = {d.id for d in ds} - kept
+    assert down == dropped == {"D1", "D2", "D12", "D13", "D23"}

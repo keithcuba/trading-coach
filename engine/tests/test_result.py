@@ -540,3 +540,59 @@ def test_multi_root_core_has_no_points_but_root_segments_do():
         assert getattr(r.core, name) is None and f"core.{name}" not in f, name
         assert f"seg.root.MES.{name}" in f and f"seg.root.MNQ.{name}" in f, name
     assert f["seg.root.MNQ.avg_loss_pts"].value == D(-4)
+
+
+# --- 1R per root ---------------------------------------------------------------
+
+def _mes_and_mnq(mnq_days):
+    mes = make_fills([[4, -2, -3, 1]] * 2)
+    mnq = make_fills(mnq_days, symbol="MNQ 03-26")
+    for f in mnq:
+        f.ts += timedelta(minutes=10)
+        f.fill_id = "Q" + (f.fill_id or "")
+    return mes + mnq
+
+
+def test_r_per_root_registered():
+    # MES stated 5 pts x $5 = $25; MNQ median loss: -4 pts x $2 - 1.24 = -9.24 per contract
+    r = analyze(_mes_and_mnq([[-4, 5]] * 2), infos(ACCT), stated_stop_pts={"MES": D(5)})
+    f = r.registry.fields
+    assert (r.meta.r_usd, r.meta.r_source, r.meta.stated_stop_pts) == (D(25), "stated", D(5))
+    assert f["meta.r.MES.usd"] == Field(value=D(25), kind="usd")
+    assert f["meta.r.MES.source"] == Field(value="stated", kind="text")
+    assert f["meta.r.MNQ.usd"] == Field(value=D("9.24"), kind="usd")
+    assert f["meta.r.MNQ.source"] == Field(value="median_loss", kind="text")
+    assert any("not for MNQ" in w.message and "median loss" in w.message for w in r.warnings)
+
+
+def test_stated_stop_for_a_non_primary_root_is_used():
+    r = analyze(_mes_and_mnq([[-4, 5]] * 2), infos(ACCT), stated_stop_pts={"MNQ": D(10)})
+    assert (r.meta.r_usd, r.meta.r_source) == (D("13.74"), "median_loss")  # MES, primary
+    assert r.meta.r["MNQ"].model_dump() == {"usd": D(20), "source": "stated"}  # 10 pts x $2
+
+
+def test_root_with_no_stop_and_no_loss_has_no_r():
+    r = analyze(_mes_and_mnq([[3, 5]] * 2), infos(ACCT))
+    assert r.meta.r["MNQ"].model_dump() == {"usd": None, "source": "none"}
+    assert "meta.r.MNQ.usd" not in r.registry.fields
+    assert r.registry.fields["meta.r.MNQ.source"].value == "none"
+    assert any("no stated stop and no losing trade on MNQ" in w for w in r.llm_view()["warnings"])
+
+
+def test_two_lot_day_measures_in_r_per_contract():
+    # 2-lot MES, stated stop 4 pts: 1R = $20 per contract, $40 per 2-lot stop-out.
+    # Each day: -2, +1, -4, +1, +1 pts at 2 lots, costs 2.48 per trade:
+    #   -22.48 (-0.562R) -> +7.52 (+0.188R) -> -42.48 (-1.062R): the day is at -1.436R
+    #   before the 4th trade and -1.248R before the 5th.
+    # So 2 day_down_1r decisions a day and DailyStop(1) drops those two; DailyStop(2) never
+    # fires. (The old dollar rule keyed 3 a day as down 1R and fired -2R = -$40 on 2 lots.)
+    days = 6
+    r = analyze(make_fills([[-2, 1, -4, 1, 1]] * days, qty=2), infos(ACCT),
+                stated_stop_pts={"MES": D(4)})
+    assert r.meta.r_usd == D(20)
+    seg = {s.ref: s for s in r.segments}
+    assert seg["seg.day_state.day_down_1r"].metrics.n == 2 * days
+    assert seg["seg.day_state.after_loss"].metrics.n == days
+    sims = {s.ref: s for s in r.sims}
+    assert sims["sim.daily_stop.1"].n_affected == 2 * days
+    assert sims["sim.daily_stop.2"].n_affected == 0

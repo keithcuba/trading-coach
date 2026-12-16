@@ -10,7 +10,7 @@ from coach_engine.segments import SEGMENTERS, Segment, build_segments, loss_foll
 from coach_engine.timeutil import ET
 
 MON = date(2026, 3, 2)  # a Monday
-R = D(25)
+R = {"MES": D(25)}  # 1R per root, dollars per contract
 
 
 def dec(i, hm=(10, 0), sec=0, hold=60, net="10", day=MON, size="1", direction="long",
@@ -214,13 +214,13 @@ def test_previous_is_latest_by_exit():
 
 def test_day_down_1r_uses_stated_r():
     ds = numbered([dec(0, (10, 0), net=-30), dec(1, (10, 5))])
-    assert keys("day_state", ds, D(25))["D1"] == "day_down_1r"
-    assert keys("day_state", ds, D(40))["D1"] == "after_loss"
+    assert keys("day_state", ds, {"MES": D(25)})["D1"] == "day_down_1r"
+    assert keys("day_state", ds, {"MES": D(40)})["D1"] == "after_loss"
 
 
 def test_day_down_1r_boundary_is_inclusive():
     ds = numbered([dec(0, (10, 0), net=-25), dec(1, (10, 5))])
-    assert keys("day_state", ds, D(25))["D1"] == "day_down_1r"
+    assert keys("day_state", ds, {"MES": D(25)})["D1"] == "day_down_1r"
 
 
 def test_day_state_priority_and_keys():
@@ -333,7 +333,7 @@ def test_build_segments_empty():
 
 def test_build_segments_rejects_nonpositive_r():
     with pytest.raises(ValueError):
-        build_segments(numbered([dec(0)]), D(0))
+        build_segments(numbered([dec(0)]), {"MES": D(0)})
 
 
 # --- losses followed the same day -----------------------------------------
@@ -362,3 +362,47 @@ def test_loss_followups_hand_count():
 def test_loss_followups_empty_and_no_losses():
     assert loss_followups([]) == (0, 0)
     assert loss_followups(numbered([dec(0), dec(1, (10, 5), size="2")])) == (0, 0)
+
+
+# --- 1R per root and per contract -----------------------------------------
+
+def test_day_down_1r_is_per_contract_for_two_lots():
+    # 1R = $20 per contract. A 2-lot loss of -44 is -1.1R: day down 1R. A 2-lot loss of
+    # -30 is -0.75R: not yet (the old dollar rule called -30 <= -20 "down 1R").
+    r = {"MES": D(20)}
+    big = numbered([dec(0, (10, 0), net=-44, size="2"), dec(1, (10, 5), size="2")])
+    assert keys("day_state", big, r)["D1"] == "day_down_1r"
+    half = numbered([dec(0, (10, 0), net=-30, size="2"), dec(1, (10, 5), size="2")])
+    assert keys("day_state", half, r)["D1"] == "after_loss"
+
+
+def test_day_down_1r_uses_each_roots_own_r():
+    # ES 1R = 4 pts x $50 = $200; MES 1R = $20. An ES loss of -150 is -0.75R even though
+    # it is far more than MES's $20. Then an MES loss of -6 (-0.3R) takes the day to -1.05R.
+    r = {"MES": D(20), "ES": D(200)}
+    ds = numbered([
+        dec(0, (10, 0), net=-150, root="ES"),
+        dec(1, (10, 5), net=-6),
+        dec(2, (10, 10)),
+    ])
+    k = keys("day_state", ds, r)
+    assert (k["D1"], k["D2"]) == ("after_loss", "day_down_1r")
+
+
+def test_day_down_1r_boundary_is_exact():
+    # Three -10 losses at 1R = $30 are -1/3 R each: exactly -1R in total, which Decimal
+    # division (0.333...3 x 3) would miss.
+    ds = numbered([dec(i, (10, 5 * i), net=-10) for i in range(3)] + [dec(3, (10, 20))])
+    assert keys("day_state", ds, {"MES": D(30)})["D3"] == "day_down_1r"
+
+
+def test_root_without_r_counts_zero_toward_day_progress():
+    ds = numbered([dec(0, (10, 0), net=-500, root="MNQ"), dec(1, (10, 5))])
+    assert keys("day_state", ds, {"MES": D(20)})["D1"] == "after_loss"
+
+
+def test_build_segments_needs_a_per_root_map():
+    with pytest.raises(TypeError):
+        build_segments(numbered([dec(0)]), D(25))
+    with pytest.raises(ValueError):
+        build_segments(numbered([dec(0)]), {"MES": D(25), "ES": D(-1)})

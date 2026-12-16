@@ -4,7 +4,8 @@ Each candidate rule replays the decision history and reports net before and
 after. Every rule only looks at decisions on the same trading day, using the
 same "before this entry" test as the segment cuts (exit_ts <= entry_ts).
 Removal rules are exact; scaling rules rescale net per contract and are marked
-approximate. Each rule family's parameter is also picked on the earlier half of
+approximate. The daily stop measures the day in R per root and per contract
+(segments.day_progress_r), the same measure as the day_down_1r segment. Each rule family's parameter is also picked on the earlier half of
 the history and scored on the later half; a rule is "strong" only if it is that
 pick and still helps on the later half.
 """
@@ -15,13 +16,14 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, computed_field, model_validator
 
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import Decision
-from coach_engine.segments import OTHER, Segment, _previous
+from coach_engine.segments import OTHER, RByRoot, Segment, _previous, check_r, r_multiple
 from coach_engine.stats import Confidence, confidence, split_halves
 from coach_engine.timeutil import ET
 
@@ -53,6 +55,9 @@ class CapPerDay(_Rule):
 
 
 class DailyStop(_Rule):
+    """No new entries once the day's realized result reaches -r_multiple R, each
+    decision counted as net / (size x its root's 1R): one full stop-out is -1R
+    at any size and on any root."""
     kind: Literal["daily_stop"] = "daily_stop"
     r_multiple: Annotated[Decimal, Field(gt=0)]
 
@@ -159,21 +164,26 @@ def _keep_if(pred: Callable[[Decision], bool]) -> DayFn:
     return lambda day: [d if pred(d) else None for d in day]
 
 
-def _daily_stop(limit: Decimal) -> DayFn:
-    """No new entries once the kept decisions' cumulative net has touched -limit.
+def _daily_stop(k: Decimal, r_by_root: RByRoot) -> DayFn:
+    """No new entries once the kept decisions' cumulative result in R has touched -k.
 
-    The running total is checked at every exit (simultaneous exits net together),
-    so the stop stays on even if an overlapping trade later lifts the day back.
+    Each decision counts net / (size x its root's 1R) (segments.r_multiple; roots
+    without an R count 0), summed exactly. The running total is checked at every
+    exit (simultaneous exits net together), so the stop stays on even if an
+    overlapping trade later lifts the day back.
     """
+    limit = -Fraction(k)
+
     def crossed(kept: list[Decision], at: datetime) -> bool:
-        by_exit: dict[datetime, Decimal] = defaultdict(lambda: ZERO)
+        by_exit: dict[datetime, Fraction] = defaultdict(Fraction)
         for o in kept:
-            if o.exit_ts <= at:
-                by_exit[o.exit_ts] += o.net_usd
-        cum = ZERO
+            x = r_multiple(o, r_by_root)
+            if o.exit_ts <= at and x is not None:
+                by_exit[o.exit_ts] += x
+        cum = Fraction(0)
         for ts in sorted(by_exit):
             cum += by_exit[ts]
-            if cum <= -limit:
+            if cum <= limit:
                 return True
         return False
 
@@ -229,12 +239,12 @@ def _max_size(n: int) -> DayFn:
     return lambda day: [_scaled(d, cap) if d.size > cap else d for d in day]
 
 
-def _day_fn(rule: Rule, r_usd: Decimal) -> DayFn:
+def _day_fn(rule: Rule, r_by_root: RByRoot) -> DayFn:
     match rule:
         case CapPerDay(n=n):
             return _keep_if(lambda d: d.n_in_day <= n)
         case DailyStop(r_multiple=k):
-            return _daily_stop(k * r_usd)
+            return _daily_stop(k, r_by_root)
         case SkipWindow(start=start, end=end):
             return _keep_if(lambda d: not start <= d.entry_ts.astimezone(ET).time() < end)
         case NoSizeUpAfterLoss():
@@ -246,11 +256,10 @@ def _day_fn(rule: Rule, r_usd: Decimal) -> DayFn:
     raise TypeError(f"unknown rule {rule!r}")
 
 
-def _replay(ds: Sequence[Decision], rule: Rule, r_usd: Decimal) -> list[Decision | None]:
+def _replay(ds: Sequence[Decision], rule: Rule, r_by_root: RByRoot) -> list[Decision | None]:
     """Aligned with ds: each decision's new copy under the rule, or None if dropped."""
-    if r_usd <= 0:
-        raise ValueError("r_usd must be positive")
-    fn = _day_fn(rule, r_usd)
+    check_r(r_by_root)
+    fn = _day_fn(rule, r_by_root)
     days: dict = defaultdict(list)
     for i, d in enumerate(ds):
         days[d.trading_day].append(i)
@@ -262,17 +271,17 @@ def _replay(ds: Sequence[Decision], rule: Rule, r_usd: Decimal) -> list[Decision
     return out
 
 
-def apply_rule(ds: Sequence[Decision], rule: Rule, r_usd: Decimal) -> list[Decision]:
+def apply_rule(ds: Sequence[Decision], rule: Rule, r_by_root: RByRoot) -> list[Decision]:
     """Kept and adjusted decisions under the rule, as new objects in input order."""
-    return [d for d in _replay(ds, rule, r_usd) if d is not None]
+    return [d for d in _replay(ds, rule, r_by_root) if d is not None]
 
 
 def _net(ds: Sequence[Decision]) -> Decimal:
     return sum((d.net_usd for d in ds), ZERO)
 
 
-def _delta(ds: Sequence[Decision], rule: Rule, r_usd: Decimal) -> Decimal:
-    return _net(apply_rule(ds, rule, r_usd)) - _net(ds)
+def _delta(ds: Sequence[Decision], rule: Rule, r_by_root: RByRoot) -> Decimal:
+    return _net(apply_rule(ds, rule, r_by_root)) - _net(ds)
 
 
 # --- candidate grid ---------------------------------------------------------
@@ -303,7 +312,7 @@ def candidate_grid(segments: Sequence[Segment]) -> list[Rule]:
 # --- out of sample ----------------------------------------------------------
 
 def _first_half_picks(first: list[Decision], grid: list[Rule], segments: Sequence[Segment],
-                      r_usd: Decimal) -> dict[str, Rule]:
+                      r_by_root: RByRoot) -> dict[str, Rule]:
     """Per family (rule kind), the candidate with the highest first-half delta.
 
     Ties go to the earlier candidate. Skip-window candidates are every time
@@ -318,21 +327,21 @@ def _first_half_picks(first: list[Decision], grid: list[Rule], segments: Sequenc
         families["skip_window"] = _time_windows(segments)
     picks: dict[str, Rule] = {}
     for kind, rules in families.items():
-        deltas = [_delta(first, rule, r_usd) for rule in rules]
+        deltas = [_delta(first, rule, r_by_root) for rule in rules]
         picks[kind] = rules[deltas.index(max(deltas))]  # index() finds the first maximum
     return picks
 
 
 def _oos_results(ds: Sequence[Decision], grid: list[Rule], segments: Sequence[Segment],
-                 r_usd: Decimal) -> list[OOSResult | None]:
+                 r_by_root: RByRoot) -> list[OOSResult | None]:
     first, second = split_halves(ds)
     if not first or not second:
         return [None] * len(grid)
-    picks = _first_half_picks(first, grid, segments, r_usd)
+    picks = _first_half_picks(first, grid, segments, r_by_root)
     out = []
     for rule in grid:
         pick = picks[rule.kind]
-        d2 = _delta(second, rule, r_usd)
+        d2 = _delta(second, rule, r_by_root)
         out.append(OOSResult(chosen_on_first_half=pick, delta_second_half=d2,
                              holds=rule == pick and d2 > 0))
     return out
@@ -340,13 +349,13 @@ def _oos_results(ds: Sequence[Decision], grid: list[Rule], segments: Sequence[Se
 
 # --- simulation -------------------------------------------------------------
 
-def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision], r_usd: Decimal,
+def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision],
                      n_cuts: int, delta: Decimal, oos: OOSResult | None) -> Confidence:
     """stats.confidence on the affected decisions; strong also needs an out-of-sample
     hold and a net improvement, else it drops to worth_testing. Then any rule whose
     simulated delta is <= 0 is labelled none: a losing rule is never proposed."""
     seg = Segment(cut="sim", key=rule.id, label=rule.id,
-                  decision_ids=[d.id for d in affected], metrics=core_metrics(affected, r_usd))
+                  decision_ids=[d.id for d in affected], metrics=core_metrics(affected))
     conf = confidence(seg, ds, n_cuts)
     if oos is None:
         oos_txt = "fail (a half of the history is empty)"
@@ -370,25 +379,25 @@ def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision
                                    "reasons": reasons})
 
 
-def simulate_rules(ds: Sequence[Decision], r_usd: Decimal,
+def simulate_rules(ds: Sequence[Decision], r_by_root: RByRoot,
                    segments: Sequence[Segment]) -> list[SimResult]:
-    """Replay the history under every grid rule, in grid order."""
-    if r_usd <= 0:
-        raise ValueError("r_usd must be positive")
+    """Replay the history under every grid rule, in grid order. r_by_root: 1R in
+    dollars per contract for each root (see segments.r_multiple)."""
+    check_r(r_by_root)
     grid = candidate_grid(segments)
-    oos_all = _oos_results(ds, grid, segments, r_usd)
+    oos_all = _oos_results(ds, grid, segments, r_by_root)
     net_before = _net(ds)
     results = []
     for rule, oos in zip(grid, oos_all, strict=True):
-        replayed = _replay(ds, rule, r_usd)
+        replayed = _replay(ds, rule, r_by_root)
         kept = [d for d in replayed if d is not None]
         affected = [d for d, new in zip(ds, replayed, strict=True) if new is None or new.size != d.size]
         net_after = _net(kept)
         delta = net_after - net_before
         results.append(SimResult(
             rule=rule, net_before=net_before, net_after=net_after, delta=delta,
-            metrics_after=core_metrics(kept, r_usd),
+            metrics_after=core_metrics(kept),
             approximate=rule.kind in SCALING_KINDS, n_affected=len(affected), oos=oos,
-            confidence=_rule_confidence(rule, affected, ds, r_usd, len(grid), delta, oos),
+            confidence=_rule_confidence(rule, affected, ds, len(grid), delta, oos),
         ))
     return results
