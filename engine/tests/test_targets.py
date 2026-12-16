@@ -19,6 +19,7 @@ def metrics(**kw) -> CoreMetrics:
         "n": 20, "n_wins": 6, "n_losses": 12, "n_scratches": 2,
         "win_rate": D(6) / D(18), "avg_win": D(150), "avg_loss": D(-100),
         "median_win": None, "median_loss": None, "avg_win_pts": None, "avg_loss_pts": None,
+        "median_win_pts": None, "median_loss_pts": None,
         "rr_achieved": None, "breakeven_wr": D("0.4"),
         "net": D(-308), "gross": D(0), "costs": D(0), "expectancy": D("-15.4"),
         "expectancy_per_contract": None, "profit_factor": None, "cost_share_of_gross": None,

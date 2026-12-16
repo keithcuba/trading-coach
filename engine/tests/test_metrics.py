@@ -96,7 +96,7 @@ def test_empty():
     m = core_metrics([])
     assert m.n == 0 and m.net == D(0) and m.max_drawdown == D(0) and m.longest_losing_streak == 0
     for f in ("win_rate", "avg_win", "avg_loss", "median_win", "median_loss", "avg_win_pts", "avg_loss_pts",
-              "rr_achieved", "breakeven_wr", "expectancy", "expectancy_per_contract", "profit_factor",
+              "median_win_pts", "median_loss_pts", "rr_achieved", "breakeven_wr", "expectancy", "expectancy_per_contract", "profit_factor",
               "cost_share_of_gross", "trades_per_day", "median_hold_s"):
         assert getattr(m, f) is None, f
 
@@ -111,3 +111,23 @@ def test_per_day_and_per_contract():
     m = core_metrics(ds)
     assert m.trades_per_day == D(1) and m.expectancy_per_contract == D("1.5")
     assert m.median_hold_s == D(90) and m.avg_win_pts == D(10)
+
+
+def test_median_points_per_contract():
+    # Points per contract differ from dollars (2-lots, costs): medians come from the points.
+    ds = [
+        dec("38.76", ppc="4", size="2", i=0),       # wins: 4, 8.25, 10 pts -> median 8.25
+        dec("81.26", ppc="8.25", size="2", i=1),
+        dec("48.76", ppc="10", size="1", i=2),
+        dec("-36.24", ppc="-3.5", size="2", i=3),   # losses: -3.5, -1, -4 pts -> median -3.5
+        dec("-11.24", ppc="-1", size="2", i=4),
+        dec("-21.24", ppc="-4", size="1", i=5),
+        dec("-1.24", gross="0", costs="1.24", ppc="0", outcome="scratch", i=6),  # in neither
+    ]
+    m = core_metrics(ds)
+    assert m.median_win_pts == D("8.25") and m.median_loss_pts == D("-3.5")
+    assert m.avg_win_pts == D("22.25") / 3 and m.avg_loss_pts == D("-8.5") / 3
+    assert m.median_win == D("48.76") and m.median_loss == D("-21.24")
+    # an even count takes the mean of the middle two
+    two = core_metrics([dec(5, ppc="1", i=0), dec(9, ppc="2.25", i=1)])
+    assert two.median_win_pts == D("1.625") and two.median_loss_pts is None

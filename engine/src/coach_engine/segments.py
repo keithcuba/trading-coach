@@ -62,6 +62,34 @@ def _previous(d: Decision, same_day: list[Decision]) -> Decision | None:
     return max(earlier, key=lambda o: (o.exit_ts, o.entry_ts, o.id)) if earlier else None
 
 
+def _next_after(d: Decision, same_day: list[Decision]) -> Decision | None:
+    """The first same-day decision entered at or after d's exit, by (entry_ts, id)."""
+    later = [o for o in same_day if o is not d and o.entry_ts >= d.exit_ts]
+    return min(later, key=lambda o: (o.entry_ts, o.id)) if later else None
+
+
+def loss_followups(ds: list[Decision]) -> tuple[int, int]:
+    """(losses followed the same day, those whose next decision was bigger).
+
+    Counted in losses, so "sized up after X of Y losses" reads straight off it.
+    A loss is followed when a same-day decision was entered at or after its exit
+    (the same "before" test as everywhere else); its next decision is the first
+    such one by (entry_ts, id). The size_vs_prev segments count decisions instead
+    (each by the latest decision exited before it), so their sums can differ
+    when trades overlap.
+    """
+    days = _by_day(ds)
+    followed = up = 0
+    for d in ds:
+        if d.outcome != "loss":
+            continue
+        nxt = _next_after(d, days[d.trading_day])
+        if nxt is not None:
+            followed += 1
+            up += nxt.size > d.size
+    return followed, up
+
+
 # --- time -------------------------------------------------------------------
 
 _EDGES = [time(9, 30), time(9, 40), time(9, 50), time(10, 0), time(10, 10), time(10, 20), time(10, 30)]

@@ -35,6 +35,8 @@ class CoreMetrics(BaseModel):
     median_loss: Decimal | None
     avg_win_pts: Decimal | None
     avg_loss_pts: Decimal | None
+    median_win_pts: Decimal | None
+    median_loss_pts: Decimal | None
     rr_achieved: Decimal | None
     breakeven_wr: Decimal | None
     # all decisions
@@ -110,6 +112,8 @@ def core_metrics(ds: list[Decision], r_usd: Decimal | None = None) -> CoreMetric
         median_win=_med([d.net_usd for d in wins]), median_loss=_med([d.net_usd for d in losses]),
         avg_win_pts=_avg([d.points_per_contract for d in wins]),
         avg_loss_pts=_avg([d.points_per_contract for d in losses]),
+        median_win_pts=_med([d.points_per_contract for d in wins]),
+        median_loss_pts=_med([d.points_per_contract for d in losses]),
         rr_achieved=rr, breakeven_wr=be,
         expectancy=_div(net, Decimal(n)),
         expectancy_per_contract=_div(net, sum((d.size for d in ds), ZERO)),

@@ -6,7 +6,7 @@ import pytest
 
 from coach_engine.metrics import core_metrics
 from coach_engine.models import Decision
-from coach_engine.segments import SEGMENTERS, Segment, build_segments
+from coach_engine.segments import SEGMENTERS, Segment, build_segments, loss_followups
 from coach_engine.timeutil import ET
 
 MON = date(2026, 3, 2)  # a Monday
@@ -334,3 +334,31 @@ def test_build_segments_empty():
 def test_build_segments_rejects_nonpositive_r():
     with pytest.raises(ValueError):
         build_segments(numbered([dec(0)]), D(0))
+
+
+# --- losses followed the same day -----------------------------------------
+
+def test_loss_followups_hand_count():
+    tue, wed = date(2026, 3, 3), date(2026, 3, 4)
+    ds = numbered([
+        dec(0, (10, 0), hold=60, net=-10, size="1"),          # loss, exits 10:01
+        dec(1, (10, 0), sec=30, hold=600, net=8, size="3"),   # entered before D0's exit: not D0's next
+        dec(2, (10, 5), net=6, size="2"),                     # D0's next: 2 > 1, sized up
+        dec(3, (10, 20), hold=60, net=-10, size="2"),         # loss, exits 10:21
+        dec(4, (10, 21), net=4, size="2"),                    # entered at D3's exit: next, same size
+        dec(5, (10, 30), net=-10, size="1"),                  # loss, last of the day: not followed
+        dec(6, (9, 35), day=tue, net=-10, size="1"),          # loss, nothing after it on Tuesday
+        dec(7, (9, 35), day=wed, net=-10, size="1"),          # loss, exits 9:36
+        dec(8, (9, 50), day=wed, net=3, size="1.5"),          # next: 1.5 > 1, sized up
+        dec(9, (9, 55), day=wed, net=3, size="4"),            # a later follow-up, not the next
+    ])
+    # losses: D0, D3, D5, D6, D7. Followed the same day: D0, D3, D7. Sized up next: D0, D7.
+    assert loss_followups(ds) == (3, 2)
+    # the next decision is the first entered at or after the loss's exit, by (entry_ts, id)
+    assert keys("size_vs_prev", ds)["D2"] == "up_after_loss"
+    assert keys("size_vs_prev", ds)["D8"] == "up_after_loss"
+
+
+def test_loss_followups_empty_and_no_losses():
+    assert loss_followups([]) == (0, 0)
+    assert loss_followups(numbered([dec(0), dec(1, (10, 5), size="2")])) == (0, 0)

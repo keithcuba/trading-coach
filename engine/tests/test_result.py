@@ -328,6 +328,20 @@ def test_not_sure_yet_are_too_early_segments():
 
 # --- r_usd, inputs, warnings -------------------------------------------------
 
+def test_core_loss_followups_and_median_points_registered():
+    # per day: +4, -2, -3, +1 pts, 1 lot, in sequence. Both losses are followed the same
+    # day (by -3 and by +1), none at a bigger size: 10 losses followed, 0 sized up.
+    r = analyze(make_fills([[4, -2, -3, 1]] * 5), infos(ACCT))
+    f = r.registry.fields
+    assert f["core.n_losses_followed_same_day"] == Field(value=10, kind="count")
+    assert f["core.n_size_up_after_loss"] == Field(value=0, kind="count")
+    # points per contract: wins 4 and 1 -> median 2.5; losses -2 and -3 -> median -2.5
+    assert f["core.median_win_pts"] == Field(value=D("2.5"), kind="pts")
+    assert f["core.median_loss_pts"] == Field(value=D("-2.5"), kind="pts")
+    # the counts are trader-level only: segments don't carry them
+    assert not any(k.startswith("seg.") and k.endswith(".n_losses_followed_same_day") for k in f)
+
+
 def test_r_usd_stated_and_median_loss():
     fills = make_fills([[4, -2, -3, 1]] * 5)
     stated = analyze(fills, infos(ACCT), stated_stop_pts={"MES": D(5)})

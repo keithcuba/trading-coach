@@ -38,7 +38,7 @@ from coach_engine.ids import FIELD_ID, safe_token, sim_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill
 from coach_engine.reconstruct import build_trades
-from coach_engine.segments import Segment, build_segments
+from coach_engine.segments import Segment, build_segments, loss_followups
 from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
 from coach_engine.targets import target_candidates
@@ -95,12 +95,13 @@ _KINDS: dict[str, Kind] = {
         "delta_second_half", "affected_removal_delta", "p05", "p10", "p50", "p90", "p95", "r_usd",
         "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
     ), "usd"),
-    **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "stated_stop_pts"), "pts"),
+    **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
+                     "stated_stop_pts"), "pts"),
     # whole counts only; an average of counts (trades_per_day) can be fractional, so it is a ratio
     **dict.fromkeys((
         "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
-        "minutes", "qty",
+        "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss",
     ), "count"),
     **dict.fromkeys(("rr_achieved", "profit_factor", "r_multiple", "trades_per_day"), "ratio"),
     "median_hold_s": "time",
@@ -163,6 +164,13 @@ class Meta(BaseModel):
     stated_stop_pts: Decimal | None
     level: Level
     n_cuts_tested: int
+
+
+class CoreOut(CoreMetrics):
+    """Core metrics over every decision, plus trader-level counts that only make
+    sense over the whole history (a subset would cut follow-ups off)."""
+    n_losses_followed_same_day: int  # losses with a same-day decision entered at/after their exit
+    n_size_up_after_loss: int  # of those, losses whose next decision was bigger
 
 
 class SegConfidence(BaseModel):
@@ -274,7 +282,7 @@ class WarningItem(BaseModel):
 
 class EngineResult(BaseModel):
     meta: Meta
-    core: CoreMetrics
+    core: CoreOut
     segments: list[SegmentOut]
     findings: list[FindingOut]
     sims: list[SimOut]
@@ -447,7 +455,9 @@ def analyze(
     primary = min(roots, key=lambda r: (-roots[r], r))
     r_usd, r_source, stop_pts = _r_usd(ds, primary, stated_stop_pts)
 
-    core = core_metrics(ds, r_usd)
+    followed, sized_up = loss_followups(ds)
+    core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,
+                   n_size_up_after_loss=sized_up)
     raw_segments = build_segments(ds, r_usd)
     n_cuts = len(raw_segments)
     segments = [_seg_out(s, ds, n_cuts) for s in raw_segments]
