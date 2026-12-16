@@ -66,3 +66,34 @@ def test_cluster_warning_added_when_first_entries_look_shifted(cmap, tmp_path):
     p.write_text("\n".join(lines) + "\n")
     res = parse_mapped(p, cmap, "America/New_York")
     assert any("time zone" in w for w in res.warnings)
+
+
+@pytest.mark.parametrize("qty", ["inf", "Infinity", "-inf", "nan", "sNaN"])
+def test_non_finite_quantity_is_an_unreadable_row(cmap, tmp_path, qty):
+    # Decimal("inf") passes the integral and > 0 checks; int() of it used to raise
+    # OverflowError, which was not caught, so the whole run crashed.
+    p = tmp_path / "f.csv"
+    p.write_text(
+        "Account,Instrument,Action,Quantity,Fill Price,Time,Commission,ExecId\n"
+        f"A,MES 03-26,Buy,{qty},5000,2026-03-02 09:35:10,,1\n"
+        "A,MES 03-26,Buy,1,5000,2026-03-02 09:35:11,,2\n"
+    )
+    res = parse_mapped(p, cmap, "America/New_York")
+    assert res.unreadable_rows == [1]
+    assert [f.fill_id for f in res.fills] == ["2"]
+    assert "1 row(s) could not be read and were skipped." in res.warnings
+
+
+@pytest.mark.parametrize("qty", ["1e999999999", "1000001"])
+def test_absurd_quantity_is_an_unreadable_row(cmap, tmp_path, qty):
+    # A finite but absurd quantity: int("1e999999999") would build a billion-digit
+    # number and hang the run. Fills above MAX_QTY contracts are unreadable rows.
+    p = tmp_path / "f.csv"
+    p.write_text(
+        "Account,Instrument,Action,Quantity,Fill Price,Time,Commission,ExecId\n"
+        f"A,MES 03-26,Buy,{qty},5000,2026-03-02 09:35:10,,1\n"
+        "A,MES 03-26,Buy,1000000,5000,2026-03-02 09:35:11,,2\n"
+    )
+    res = parse_mapped(p, cmap, "America/New_York")
+    assert res.unreadable_rows == [1]
+    assert [(f.fill_id, f.qty) for f in res.fills] == [("2", 1_000_000)]

@@ -12,6 +12,8 @@ from coach_engine.models import Fill
 from coach_engine.parsers.base import ColumnMap, ParseResult
 from coach_engine.timeutil import ET, to_eastern, tz_cluster_warning
 
+MAX_QTY = 1_000_000  # contracts in one fill; anything larger is not a real fill
+
 
 def _required_columns(cmap: ColumnMap) -> list[str]:
     cols = [cmap.account, cmap.symbol, cmap.side, cmap.qty, cmap.price, cmap.timestamp]
@@ -27,7 +29,8 @@ def _row_to_fill(row: dict[str, str], cmap: ColumnMap, source_tz: str) -> Fill:
     root, expiry = parse_symbol(symbol)  # raises UnknownSymbol (a ValueError)
     side = cmap.side_values[row[cmap.side].strip()]  # KeyError if unmapped
     qty_dec = Decimal(row[cmap.qty].strip())
-    if qty_dec != qty_dec.to_integral_value() or qty_dec <= 0:
+    # finite and in range first: int() of inf raises OverflowError, and of 1e999999999 hangs
+    if not qty_dec.is_finite() or not 0 < qty_dec <= MAX_QTY or qty_dec != qty_dec.to_integral_value():
         raise ValueError("bad quantity")
     price = Decimal(row[cmap.price].strip())
     if not price.is_finite():
