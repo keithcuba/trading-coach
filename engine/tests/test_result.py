@@ -313,11 +313,37 @@ def test_findings_sorted_and_numbered(big):
     for f in big.findings:
         seg = seg_by_ref[f.seg]
         assert (f.impact, f.metrics, f.confidence.label) == (seg.impact, seg.metrics, seg.confidence.label)
-        assert f.direction == ("harmful" if f.impact > seg.confidence.baseline.p90 else "helpful")
+        n_rest = big.meta.n - seg.metrics.n
+        assert f.seg_mean_net == seg.metrics.net / seg.metrics.n == seg.metrics.expectancy
+        assert f.rest_mean_net == (big.core.net - seg.metrics.net) / n_rest
+        assert f.vs_rest == ("worse" if f.seg_mean_net < f.rest_mean_net else "better")
         assert big.registry.fields[f"{f.ref}.impact"].value == f.impact
         assert big.registry.fields[f"{f.ref}.seg"].value == f.seg
+        assert big.registry.fields[f"{f.ref}.vs_rest"] == Field(value=f.vs_rest, kind="text")
+        assert big.registry.fields[f"{f.ref}.seg_mean_net"] == Field(value=f.seg_mean_net, kind="usd")
+        assert big.registry.fields[f"{f.ref}.rest_mean_net"] == Field(value=f.rest_mean_net, kind="usd")
+        assert f"{f.ref}.direction" not in big.registry.fields
     nth3 = next(f for f in big.findings if f.seg == "seg.nth.3plus")
-    assert nth3.direction == "harmful"
+    assert nth3.vs_rest == "worse" and nth3.seg_mean_net < 0 < nth3.rest_mean_net
+
+
+def test_vs_rest_compares_mean_net_not_the_chance_baseline(big):
+    # The review's case: a net-losing trader, and a segment that lost money but less per
+    # decision than the rest. Removing it lowers net (impact > 0, above the baseline's p90,
+    # which the old `direction` called "harmful"), yet per decision it did better than the
+    # rest: vs_rest is "better", and both means are there to cite.
+    from coach_engine.result import _ranked
+
+    seg = big.segments[0].model_copy(deep=True)
+    seg.metrics = seg.metrics.model_copy(update={"n": 50, "net": D(-50)})
+    seg.impact = D("50.00")
+    seg.confidence.baseline = seg.confidence.baseline.model_copy(update={"p90": D("40.00")})
+    f, = _ranked([seg], "find", n_total=200, net_total=D(-400))
+    assert (f.vs_rest, f.seg_mean_net, f.rest_mean_net) == ("better", D(-1), D(-350) / 150)
+    # the mirror: a profitable trader, a segment that made money but less than the rest
+    seg.metrics = seg.metrics.model_copy(update={"n": 50, "net": D(50)})
+    f, = _ranked([seg], "find", n_total=200, net_total=D(400))
+    assert (f.vs_rest, f.seg_mean_net, f.rest_mean_net) == ("worse", D(1), D(350) / 150)
 
 
 def test_not_sure_yet_are_too_early_segments():

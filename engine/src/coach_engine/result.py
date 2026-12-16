@@ -94,6 +94,7 @@ _KINDS: dict[str, Kind] = {
     **dict.fromkeys((
         "avg_win", "avg_loss", "median_win", "median_loss", "expectancy", "expectancy_per_contract",
         "net", "gross", "costs", "max_drawdown", "impact", "delta", "net_before", "net_after",
+        "seg_mean_net", "rest_mean_net",
         "delta_second_half", "affected_removal_delta", "p05", "p10", "p50", "p90", "p95", "r_usd", "usd",
         "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
     ), "usd"),
@@ -110,7 +111,7 @@ _KINDS: dict[str, Kind] = {
     **dict.fromkeys(("date_from", "date_to"), "date"),
     **dict.fromkeys((
         "label", "kind", "id", "r_source", "level", "primary_root", "roots", "cut", "key",
-        "direction", "seg", "chosen_on_first_half", "holds", "approximate", "breached",
+        "direction", "vs_rest", "seg", "chosen_on_first_half", "holds", "approximate", "breached",
         "is_estimate", "arithmetic", "metric_id", "start", "end", "root", "expiry", "since",
         "drawdown_type", "source",
     ), "text"),
@@ -213,7 +214,12 @@ class FindingOut(BaseModel):
     cut: str
     key: str
     label: str
-    direction: Literal["harmful", "helpful"]
+    # Per decision, vs every decision outside the segment: "worse" when the segment's
+    # mean net is below the rest's. Says nothing about whether the segment made or
+    # lost money: cite metrics.net / seg_mean_net for that.
+    vs_rest: Literal["worse", "better"]
+    seg_mean_net: Decimal  # the segment's mean net per decision
+    rest_mean_net: Decimal  # mean net per decision of the decisions outside it
     impact: Decimal
     confidence: SegConfidence
     metrics: CoreMetrics
@@ -436,18 +442,27 @@ def finding_eligibility(segs: Sequence[_SegLike], n_total: int, net_total: Decim
     return ok
 
 
-def _ranked(segs: list[SegmentOut], prefix: str) -> list[FindingOut]:
+def _finding(s: SegmentOut, ref: str, n_total: int, net_total: Decimal) -> FindingOut:
+    """s as a finding. s must be eligible (finding_eligibility): it has a rest and
+    its mean differs from the rest's, so vs_rest is always worse or better."""
+    n_rest = n_total - s.metrics.n
+    seg_mean = s.metrics.net / s.metrics.n
+    rest_mean = (net_total - s.metrics.net) / n_rest
+    # compare exactly: the Decimal quotients are rounded
+    worse = Fraction(s.metrics.net) * n_rest < (Fraction(net_total) - Fraction(s.metrics.net)) * s.metrics.n
+    return FindingOut(
+        ref=ref, seg=s.ref, cut=s.cut, key=s.key, label=s.label,
+        vs_rest="worse" if worse else "better", seg_mean_net=seg_mean, rest_mean_net=rest_mean,
+        impact=s.impact, confidence=s.confidence, metrics=s.metrics,
+    )
+
+
+def _ranked(segs: list[SegmentOut], prefix: str, n_total: int, net_total: Decimal) -> list[FindingOut]:
     """Sorted by |impact| x confidence weight, descending; ties keep cut/key order."""
     order = sorted(enumerate(segs),
                    key=lambda p: (-abs(p[1].impact) * WEIGHTS.get(p[1].confidence.label, Decimal(1)), p[0]))
-    return [
-        FindingOut(
-            ref=f"{prefix}.{i}", seg=s.ref, cut=s.cut, key=s.key, label=s.label,
-            direction="harmful" if s.impact > s.confidence.baseline.p90 else "helpful",
-            impact=s.impact, confidence=s.confidence, metrics=s.metrics,
-        )
-        for i, (_, s) in enumerate(order, start=1)
-    ]
+    return [_finding(s, f"{prefix}.{i}", n_total, net_total)
+            for i, (_, s) in enumerate(order, start=1)]
 
 
 def _sim_out(sim: SimResult) -> SimOut:
@@ -537,8 +552,8 @@ def analyze(
         for t in target_candidates(core, sims_raw)
     ]
     pool = [s for s, ok in zip(segments, eligible, strict=True) if ok]
-    findings = _ranked([s for s in pool if s.confidence.label in WEIGHTS], "find")
-    unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure")
+    findings = _ranked([s for s in pool if s.confidence.label in WEIGHTS], "find", len(ds), core.net)
+    unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure", len(ds), core.net)
 
     acct_out = []
     for a in names:
