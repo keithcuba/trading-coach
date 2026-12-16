@@ -6,8 +6,9 @@ same "before this entry" test as the segment cuts (exit_ts <= entry_ts).
 Removal rules are exact; scaling rules rescale net per contract and are marked
 approximate. The daily stop measures the day in R per root and per contract
 (segments.day_progress_r), the same measure as the day_down_1r segment. Each rule family's parameter is also picked on the earlier half of
-the history and scored on the later half; a rule is "strong" only if it is that
-pick and still helps on the later half.
+the history and scored on the later half. A rule is "strong" or "worth testing"
+only if it is that pick and still helps on the later half (oos.holds), and only
+if it improves net over the whole history.
 """
 
 from __future__ import annotations
@@ -351,9 +352,10 @@ def _oos_results(ds: Sequence[Decision], grid: list[Rule], segments: Sequence[Se
 
 def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision],
                      n_cuts: int, delta: Decimal, oos: OOSResult | None) -> Confidence:
-    """stats.confidence on the affected decisions; strong also needs an out-of-sample
-    hold and a net improvement, else it drops to worth_testing. Then any rule whose
-    simulated delta is <= 0 is labelled none: a losing rule is never proposed."""
+    """stats.confidence on the affected decisions. Strong and worth_testing both need
+    an out-of-sample hold: without one either label drops to none (a rule that only
+    helps where it was chosen is not worth testing). Then any rule whose simulated
+    delta is <= 0 is labelled none: a losing rule is never proposed."""
     seg = Segment(cut="sim", key=rule.id, label=rule.id,
                   decision_ids=[d.id for d in affected], metrics=core_metrics(affected))
     conf = confidence(seg, ds, n_cuts)
@@ -369,12 +371,13 @@ def _rule_confidence(rule: Rule, affected: list[Decision], ds: Sequence[Decision
         reasons.append(f"confidence delta {conf.delta:.2f} is the affected-set removal delta; "
                        f"simulated delta is SimResult.delta ({delta:.2f})")
     label, trades_needed = conf.label, conf.trades_needed
-    if label == "strong" and not (oos is not None and oos.holds and helps):
-        label = "worth_testing"
     if not helps and label != "none":
         reasons.append(f"label none: the rule does not improve net (delta {delta:.2f} <= 0), "
                        f"so it is never proposed (was {label})")
         label, trades_needed = "none", None
+    elif label in ("strong", "worth_testing") and not (oos is not None and oos.holds):
+        reasons.append(f"label none: {label} needs an out-of-sample hold, and it failed")
+        label = "none"
     return conf.model_copy(update={"label": label, "trades_needed": trades_needed,
                                    "reasons": reasons})
 

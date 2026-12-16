@@ -401,8 +401,10 @@ def test_oos_flags_rule_that_only_helps_first_half(monkeypatch):
     assert cap1.delta > 0  # net-improving overall, so the delta gates don't apply
     monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("strong"))
     cap1 = {r.rule.id: r for r in simulate_rules(ds, R, [])}["cap_per_day.1"]
-    assert cap1.confidence.label == "worth_testing"
+    assert cap1.confidence.label == "none"  # worth testing needs the hold too
     assert any(x.startswith("out of sample: fail") for x in cap1.confidence.reasons)
+    assert any(x.startswith("label none: strong needs an out-of-sample hold")
+               for x in cap1.confidence.reasons)
 
 
 def test_strong_rule_that_holds_out_of_sample():
@@ -426,16 +428,30 @@ def _fake_conf(label):
                       baseline=Baseline(p05=z, p10=z, p50=z, p90=z, p95=z), reasons=["stub"])
 
 
-def test_strong_demoted_without_oos_hold(monkeypatch):
-    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("strong"))
+@pytest.mark.parametrize("base", ["strong", "worth_testing"])
+def test_no_oos_hold_means_none(monkeypatch, base):
+    # A rule that only helps where it was chosen is neither strong nor worth testing.
+    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf(base))
     ds = numbered(day_of([5, -10, -10], day=0) + day_of([5, -10, -10], day=1, first_id=10)
                   + day_of([5, 10, 10], day=2, first_id=20))
     res = {r.rule.id: r for r in simulate_rules(ds, R, [])}
-    assert res["cap_per_day.1"].confidence.label == "worth_testing"
-    assert any("out of sample" in x and "fail" in x for x in res["cap_per_day.1"].confidence.reasons)
-    one_day = numbered(day_of([5, -10], day=0))
+    cap1 = res["cap_per_day.1"]
+    assert cap1.delta > 0 and cap1.oos.holds is False
+    assert cap1.confidence.label == "none"
+    assert any("out of sample" in x and "fail" in x for x in cap1.confidence.reasons)
+    assert any(x.startswith(f"label none: {base} needs an out-of-sample hold")
+               for x in cap1.confidence.reasons)
+    one_day = numbered(day_of([5, -10], day=0))  # no later half: no out-of-sample check at all
     for r in simulate_rules(one_day, R, []):
-        assert r.confidence.label == ("worth_testing" if r.delta > 0 else "none"), r.rule.id
+        assert r.oos is None and r.confidence.label == "none", r.rule.id
+
+
+def test_worth_testing_kept_when_oos_holds_and_rule_helps(monkeypatch):
+    monkeypatch.setattr(sim, "confidence", lambda seg, ds, n: _fake_conf("worth_testing"))
+    ds = numbered(day_of([5, -10], day=0) + day_of([5, -10], day=1, first_id=10))
+    cap1 = {r.rule.id: r for r in simulate_rules(ds, R, [])}["cap_per_day.1"]
+    assert cap1.oos.holds is True and cap1.delta > 0
+    assert cap1.confidence.label == "worth_testing"
 
 
 def test_strong_kept_when_oos_holds_and_rule_helps(monkeypatch):

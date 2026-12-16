@@ -1,9 +1,16 @@
 """Chance baseline and confidence labels for segment findings (spec 9.2).
 
-Guards against turning noise into rules: a segment counts only when removing it
-moves net P&L further than removing the same number of random decisions, and it
-is "strong" only when it is also big enough, stable across both halves of the
-history, and its mean difference survives a Bonferroni-corrected bootstrap.
+Guards against turning noise into rules (spec 5, 9.2). Every label accounts for
+the number of cuts tested:
+
+- worth_testing: removing the segment moves net P&L further than removing the
+  same number of random decisions (beyond p90/p10 of the chance baseline), both
+  sides have at least MIN_N decisions, and the bootstrap CI of the mean
+  difference (segment - rest) excludes 0 at WORTH_ALPHA / n_cuts_tested, on the
+  side of the effect.
+- strong: also n >= STRONG_N, beyond p95/p05, both halves of the history agree
+  with the effect, and the CI excludes 0 at FAMILY_ALPHA / n_cuts_tested.
+
 Thresholds are fixed and the same for every trader. numpy floats are used
 internally; every returned number is a Decimal quantized to cents.
 """
@@ -23,7 +30,8 @@ from coach_engine.segments import Segment
 CENT = Decimal("0.01")
 MIN_N = 20  # below this on either side: too early
 STRONG_N = 40
-FAMILY_ALPHA = 0.10  # split across cuts tested (Bonferroni)
+FAMILY_ALPHA = 0.10  # strong: split across cuts tested (Bonferroni)
+WORTH_ALPHA = 0.20  # worth_testing: looser, but also split across cuts tested
 _CHUNK_CELLS = 1_000_000  # bound on random numbers held in memory at once
 
 Label = Literal["strong", "worth_testing", "too_early", "none"]
@@ -159,28 +167,40 @@ def _boot_means(x: np.ndarray, rng: np.random.Generator, draws: int) -> np.ndarr
     return np.concatenate(out)
 
 
+def _boot_diffs(seg_nets: Sequence[Decimal], rest_nets: Sequence[Decimal],
+                draws: int, seed: int) -> np.ndarray:
+    if not seg_nets or not rest_nets:
+        raise ValueError("both groups need at least one value")
+    if draws < 1:
+        raise ValueError("draws must be positive")
+    rng = np.random.default_rng(seed)
+    s = _boot_means(np.array([float(v) for v in seg_nets]), rng, draws)
+    r = _boot_means(np.array([float(v) for v in rest_nets]), rng, draws)
+    return s - r
+
+
+def _ci(diffs: np.ndarray, alpha: float) -> tuple[Decimal, Decimal]:
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be in (0, 1)")
+    lo, hi = np.percentile(diffs, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return _cents(lo), _cents(hi)
+
+
 def bootstrap_diff_ci(seg_nets: Sequence[Decimal], rest_nets: Sequence[Decimal], alpha: float,
                       draws: int = 4000, seed: int = 7) -> tuple[Decimal, Decimal]:
     """Two-sided percentile CI at level 1 - alpha for mean(seg) - mean(rest).
 
     Each group is resampled independently with replacement at its own size.
     """
-    if not seg_nets or not rest_nets:
-        raise ValueError("both groups need at least one value")
     if not 0 < alpha < 1:
         raise ValueError("alpha must be in (0, 1)")
-    if draws < 1:
-        raise ValueError("draws must be positive")
-    rng = np.random.default_rng(seed)
-    s = _boot_means(np.array([float(v) for v in seg_nets]), rng, draws)
-    r = _boot_means(np.array([float(v) for v in rest_nets]), rng, draws)
-    lo, hi = np.percentile(s - r, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return _cents(lo), _cents(hi)
+    return _ci(_boot_diffs(seg_nets, rest_nets, draws, seed), alpha)
 
 
 def confidence(seg: Segment, ds: Sequence[Decision], n_cuts_tested: int) -> Confidence:
     """Label a segment finding. Order: too_early/none on thin samples, then strong,
-    then worth_testing if it clears the p90/p10 baseline, else none."""
+    then worth_testing if it clears the p90/p10 baseline and its CI at
+    WORTH_ALPHA / n_cuts_tested excludes 0 on the effect's side, else none."""
     if n_cuts_tested < 1:
         raise ValueError("n_cuts_tested must be at least 1")
     inside, rest = _split(seg, ds)
@@ -221,15 +241,26 @@ def confidence(seg: Segment, ds: Sequence[Decision], n_cuts_tested: int) -> Conf
     reasons.append(f"halves agree with effect direction: {'pass' if agree else 'fail'} "
                    f"(seg - rest by half: {halves_txt})")
 
+    # one set of resamples for both CIs, so the strong CI always contains the worth-testing one
+    diffs = _boot_diffs([d.net_usd for d in inside], [d.net_usd for d in rest], 4000, 7)
     alpha = FAMILY_ALPHA / n_cuts_tested
-    lo, hi = bootstrap_diff_ci([d.net_usd for d in inside], [d.net_usd for d in rest], alpha)
+    lo, hi = _ci(diffs, alpha)
     excludes = (want == -1 and hi < 0) or (want == 1 and lo > 0)
     reasons.append(f"bootstrap CI excludes 0: {'pass' if excludes else 'fail'} "
                    f"([{lo}, {hi}] at alpha {alpha:.4g}, {n_cuts_tested} cuts)")
 
+    # worth testing: the CI at the looser corrected level excludes 0 on the side the
+    # baseline points to (harmful: segment mean below the rest's; helpful: above)
+    w_alpha = WORTH_ALPHA / n_cuts_tested
+    w_lo, w_hi = _ci(diffs, w_alpha)
+    w_excludes = (harmful and w_hi < 0) or (helpful and w_lo > 0)
+    reasons.append(f"worth-testing CI excludes 0 on the effect's side: "
+                   f"{'pass' if w_excludes else 'fail'} "
+                   f"([{w_lo}, {w_hi}] at alpha {w_alpha:.4g}, {n_cuts_tested} cuts)")
+
     if big and beyond and agree and excludes:
         label: Label = "strong"
-    elif interesting:
+    elif interesting and w_excludes:
         label = "worth_testing"
     else:
         label = "none"

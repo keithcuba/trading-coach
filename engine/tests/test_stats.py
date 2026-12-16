@@ -139,8 +139,9 @@ def test_random_segment_not_strong():
 def test_random_large_segment_rarely_strong():
     # 60 random decisions of 200 (n >= STRONG_N), 100 seeds, one cut tested.
     # Under the null, strong should come up at most at the family alpha (0.10);
-    # observed: 6 strong, 11 worth_testing, 83 none. Without the strong gates
-    # every segment clearing p10/p90 would be strong (17), failing the cap.
+    # observed: 6 strong, 10 worth_testing, 84 none (one of the 17 that clear p10/p90
+    # fails the worth-testing CI at 0.20). Without the strong gates every segment
+    # clearing p10/p90 would be strong (17), failing the cap.
     labels = []
     for s in range(100):
         ds = history(normal_nets(200, seed=s))
@@ -254,13 +255,45 @@ def test_moderate_effect_halves_agree():
 
 
 def test_more_cuts_tightens_alpha():
+    # The same ~2.5 SE effect: strong with 1 cut, worth testing with 10 (strong's CI at
+    # 0.10/10 includes 0, worth testing's at 0.20/10 doesn't), nothing with 200.
     ds, seg = _moderate_effect()
     one = confidence(seg, ds, n_cuts_tested=1)
+    ten = confidence(seg, ds, n_cuts_tested=10)
     many = confidence(seg, ds, n_cuts_tested=200)
-    assert one.label == "strong"
-    assert many.label == "worth_testing"
+    assert (one.label, ten.label, many.label) == ("strong", "worth_testing", "none")
     assert one.delta == many.delta and one.baseline == many.baseline
+    assert any(r.startswith("bootstrap CI excludes 0: fail") for r in ten.reasons)
+    assert any(r.startswith("worth-testing CI excludes 0 on the effect's side: pass") for r in ten.reasons)
     assert any("bootstrap" in r and "fail" in r for r in many.reasons)
+
+
+def test_worth_testing_needs_the_corrected_ci():
+    # Clears the p90/p10 baseline with n >= 20 on both sides, but with 20 cuts tested the
+    # CI at 0.20/20 includes 0: before the multiplicity rule this was worth_testing.
+    ds, seg = _moderate_effect()
+    c = confidence(seg, ds, n_cuts_tested=20)
+    assert any(r.startswith("baseline p10/p90: pass") for r in c.reasons)
+    assert any(r.startswith("min sample: pass") for r in c.reasons)
+    assert any(r.startswith("worth-testing CI excludes 0 on the effect's side: fail")
+               and "at alpha 0.01, 20 cuts" in r for r in c.reasons)
+    assert c.label == "none"
+
+
+def test_worth_testing_ci_must_agree_with_the_effect(monkeypatch):
+    # A harmful segment (removal clears p90) whose CI excluded 0 on the wrong side
+    # (segment better than the rest) is not worth testing.
+    from coach_engine import stats
+
+    ds = history(normal_nets(200, seed=5))
+    worst = sorted(ds, key=lambda d: d.net_usd)[:30]
+    seg = segment(ds, [d.id for d in worst])
+    assert confidence(seg, ds, 1).label == "worth_testing"
+    monkeypatch.setattr(stats, "_ci", lambda diffs, alpha: (D("1.00"), D("2.00")))
+    c = confidence(seg, ds, 1)
+    assert c.delta > c.baseline.p90
+    assert c.label == "none"
+    assert any(r.startswith("worth-testing CI excludes 0 on the effect's side: fail") for r in c.reasons)
 
 
 def test_small_segment_cannot_be_strong():
