@@ -24,7 +24,11 @@ Codes:
   or minutes) is not a rule the engine simulated, so its numbers are invented.
 - rule_sim_not_cited: based_on does not cite the rule's own sim
   (ids.sim_ref(rule)), the only evidence for that exact spec.
-- rule_sim_mismatch: based_on cites a sim of a different rule than the spec.
+- rule_sim_mismatch: based_on cites a sim, or a starter rule, of a different rule
+  than the spec.
+- finding_not_strong: at level new, a finding or based_on finding whose label is
+  not one coach.starter.finding_labels allows ("strong" only, §9.6). analyze()
+  already keeps only those; this catches a result that holds others anyway.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
 - market_language: prose that reads as a market call or trade signal.
 - finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
@@ -32,6 +36,12 @@ Codes:
 - target_not_in_candidates: a next_100 target that is not an engine candidate.
 - cost_not_a_loss: a finding's cost is not a usd field holding a loss (> 0, as
   find.N.impact is when the segment hurt): the report shows cost unsigned.
+
+Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
+starter rules (EngineResult.starter) and whose based_on cites its own starter ref
+(ids.starter_ref, "starter.cap_per_day.2") needs no sim: it is a fixed default,
+not drawn from the record, so the sim checks are skipped for it. A starter
+ref the engine does not list is an unknown_ref.
 
 A violation's detail quotes only the draft's own text and field ids, never a
 registry value or account data.
@@ -53,13 +63,14 @@ from pydantic import BaseModel, ConfigDict
 
 from coach_engine.coach.resolve import UnknownRefError, lookup, require_prefix
 from coach_engine.coach.schema import REF_TOKEN, DraftReport
-from coach_engine.ids import sim_ref
+from coach_engine.coach.starter import finding_labels
+from coach_engine.ids import sim_ref, starter_ref
 from coach_engine.result import EngineResult
 
 Code = Literal[
     "unknown_ref", "bare_digit", "rule_on_too_early", "rule_on_no_effect", "banned_rule_kind",
     "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
-    "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch",
+    "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch", "finding_not_strong",
 ]
 
 
@@ -154,6 +165,10 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                                           "which the coach never gives")
 
     findings = {f.ref: f.confidence.label for f in result.findings}
+    # labels a finding may have at any level but not at this one (worth_testing at level
+    # new); too_early and none have codes of their own
+    hidden = finding_labels("experienced") - finding_labels(result.meta.level)
+    starters = {s.ref for s in result.starter}
     sims = {s.ref: s.confidence.label for s in result.sims}
     unsure = {u.ref for u in result.not_sure_yet}
     targets = {t.ref for t in result.targets}
@@ -167,6 +182,9 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         p = f"findings[{i}]"
         if f.finding_id not in findings:
             add("finding_not_in_engine", f"{p}.finding_id", f"{f.finding_id} is not one of the engine's findings")
+        elif findings[f.finding_id] in hidden:
+            add("finding_not_strong", f"{p}.finding_id", f"{f.finding_id} is not strong; a new trader's "
+                                                          "report shows strong findings only")
         prose(f"{p}.title", f.title)
         prose(f"{p}.evidence", f.evidence)
         if not known(f.cost):
@@ -188,7 +206,11 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     for i, r in enumerate(draft.playbook):
         p = f"playbook[{i}]"
         own = sim_ref(r.rule)
-        if own not in sims:
+        own_starter = starter_ref(r.rule)
+        is_starter = own_starter in starters and own_starter in r.based_on
+        if is_starter:
+            pass  # a fixed starter default: no sim behind it, and none needed
+        elif own not in sims:
             add("rule_not_simulated", f"{p}.rule", f"the rule {r.rule.id} is not one the engine simulated "
                                                     f"(no {own}); use a simulated rule's exact spec")
         elif own not in r.based_on:
@@ -201,11 +223,21 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         prose(f"{p}.why", r.why)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
+            if ref.startswith("starter."):
+                if ref not in starters:
+                    add("unknown_ref", bp, f"{ref} is not one of the engine's starter rules")
+                elif ref != own_starter:
+                    add("rule_sim_mismatch", bp, f"{ref} is a different starter rule; the rule "
+                                                 f"{r.rule.id} can only cite {own_starter}")
+                continue
             if ref.startswith("find."):
                 label = findings.get(ref)
                 if label is None:
                     add("finding_not_in_engine", bp, f"{ref} is not one of the engine's findings")
                     continue
+                if label in hidden:
+                    add("finding_not_strong", bp, f"{ref} is not strong; a new trader's report "
+                                                  "builds on strong findings only")
             else:
                 label = sims.get(ref)
                 if label is None:
@@ -218,7 +250,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             if ref.startswith("sim.") and ref != own:
                 add("rule_sim_mismatch", bp, f"{ref} is a different rule's sim; the rule {r.rule.id} "
                                              f"can only cite {own}")
-        if own in sims and own not in r.based_on:
+        if not is_starter and own in sims and own not in r.based_on:
             add("rule_sim_not_cited", f"{p}.based_on", f"based_on must cite {own}, the sim of this exact rule")
 
     for i, t in enumerate(draft.next_100):

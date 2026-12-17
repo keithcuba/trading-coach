@@ -39,3 +39,9 @@ def sim_ref(rule: Rule) -> str:
     if not rid.startswith(f"{kind}."):
         raise ValueError(f"rule id {rid!r} does not start with its kind {kind!r}")
     return f"sim.{kind}.{safe_token(rid[len(kind) + 1:])}"
+
+
+def starter_ref(rule: Rule) -> str:
+    """A starter rule's id prefix: sim_ref() with "starter" for "sim"
+    ("starter.max_size.1", "starter.daily_stop.2")."""
+    return "starter." + sim_ref(rule).removeprefix("sim.")

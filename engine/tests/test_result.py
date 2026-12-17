@@ -109,7 +109,7 @@ def _expected_ids(data: dict) -> list[tuple[str, object]]:
 
     walk("meta", data["meta"])
     walk("core", data["core"])
-    for section in ("segments", "findings", "sims", "targets", "not_sure_yet", "accounts",
+    for section in ("segments", "findings", "sims", "targets", "not_sure_yet", "starter", "accounts",
                     "open_positions"):
         for item in data[section]:
             walk(item["ref"], {k: v for k, v in item.items() if k != "ref"})
@@ -611,7 +611,7 @@ def test_llm_view_is_json_safe(big):
     view = big.llm_view()
     assert json.loads(json.dumps(view)) == view
     assert set(view) == {"meta", "core", "segments", "findings", "sims", "targets",
-                         "not_sure_yet", "accounts", "open_positions", "warnings", "fields"}
+                         "not_sure_yet", "starter", "accounts", "open_positions", "warnings", "fields"}
     assert view["fields"]["core.n"] == {"value": big.core.n, "kind": "count"}
     assert view["meta"]["date_from"] == big.meta.date_from.isoformat()
 

@@ -40,8 +40,11 @@ _FIND_ID = r"find\.[1-9][0-9]*"
 _KINDS = {m.model_fields["kind"].default: set(m.model_fields) - {"kind"} for m in get_args(Rule)}
 _PLAIN_KINDS = sorted(k for k, params in _KINDS.items() if not params)
 _PARAM_KINDS = sorted(k for k, params in _KINDS.items() if params)
-_SIM_ID = (rf"sim\.(?:(?:{'|'.join(_PARAM_KINDS)})\.[A-Za-z0-9_-]+"
-           rf"|(?:{'|'.join(_PLAIN_KINDS)}))")
+_RULE_TAIL = (rf"(?:(?:{'|'.join(_PARAM_KINDS)})\.[A-Za-z0-9_-]+"
+              rf"|(?:{'|'.join(_PLAIN_KINDS)}))")
+_SIM_ID = rf"sim\.{_RULE_TAIL}"
+# A new trader's fixed starter rule, as ids.starter_ref() builds it ("starter.max_size.1").
+_STARTER_ID = rf"starter\.{_RULE_TAIL}"
 
 
 def extract_refs(text: str) -> list[str]:
@@ -68,8 +71,9 @@ Headline = Annotated[str, StringConstraints(min_length=1, max_length=MAX_REF_TEX
 FindingId = Annotated[str, StringConstraints(pattern=f"^{_FIND_ID}$")]
 UnsureId = Annotated[str, StringConstraints(pattern=r"^unsure\.[1-9][0-9]*$")]
 TargetId = Annotated[str, StringConstraints(pattern=r"^target\.[A-Za-z0-9_-]+$")]
-# a finding ("find.2") or a sim ("sim.cap_per_day.2"), never one of their fields
-BasedOnRef = Annotated[str, StringConstraints(pattern=rf"^(?:{_FIND_ID}|{_SIM_ID})$")]
+# a finding ("find.2"), a sim ("sim.cap_per_day.2") or a starter rule
+# ("starter.cap_per_day.2"), never one of their fields
+BasedOnRef = Annotated[str, StringConstraints(pattern=rf"^(?:{_FIND_ID}|{_SIM_ID}|{_STARTER_ID})$")]
 
 
 class _Draft(BaseModel):

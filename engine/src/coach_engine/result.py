@@ -37,10 +37,11 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field as PydField, model_validator
 
+from coach_engine.coach.starter import STARTER_METRIC, finding_labels, starter_rules, starter_target
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.decisions import group_decisions
 from coach_engine.drawdown import account_drawdown
-from coach_engine.ids import FIELD_ID, safe_token, sim_ref
+from coach_engine.ids import FIELD_ID, safe_token, sim_ref, starter_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill
 from coach_engine.reconstruct import build_trades
@@ -270,6 +271,13 @@ class TargetOut(BaseModel):
     inputs: dict[str, str]  # input name -> field id
 
 
+class StarterRuleOut(BaseModel):
+    """A fixed starter rule for a new trader (coach.starter): not drawn from the
+    record, so it has no sim. ref is ids.starter_ref(rule)."""
+    ref: str
+    rule: RuleSpec
+
+
 class AccountOut(BaseModel):
     ref: str
     alias: str
@@ -371,6 +379,7 @@ class EngineResult(BaseModel):
     open_positions: list[OpenPositionOut]
     warnings: list[WarningItem]
     registry: FieldRegistry
+    starter: list[StarterRuleOut] = PydField(default_factory=list)  # level new with a stated stop only
     fill_ids: list[str] = PydField(default_factory=list)  # for the app and llm_view()'s check only
 
     def to_json(self) -> str:
@@ -393,6 +402,7 @@ class EngineResult(BaseModel):
             "findings": [f.model_dump(mode="json", exclude=conf_drop) for f in self.findings],
             "sims": [s.model_dump(mode="json", exclude=conf_drop) for s in self.sims],
             "targets": [t.model_dump(mode="json") for t in self.targets],
+            "starter": [s.model_dump(mode="json") for s in self.starter],
             "not_sure_yet": [u.model_dump(mode="json", exclude=conf_drop) for u in self.not_sure_yet],
             "accounts": [a.model_dump(mode="json", exclude={"account"}) for a in self.accounts],
             "open_positions": [p.model_dump(mode="json", exclude={"account"})
@@ -559,14 +569,16 @@ def _sim_out(sim: SimResult) -> SimOut:
     )
 
 
-_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "num", "expectancy": "usd"}
+_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "num", "expectancy": "usd",
+                                   STARTER_METRIC: "count"}
 
 
 def _build_registry(r: EngineResult) -> FieldRegistry:
     reg = FieldRegistry()
     _register(reg, "meta", r.meta.model_dump())
     _register(reg, "core", r.core.model_dump())
-    for item in (*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.accounts, *r.open_positions):
+    for item in (*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.starter, *r.accounts,
+                 *r.open_positions):
         _register(reg, item.ref, item.model_dump())
     for t in r.targets:
         kind = _TARGET_KINDS.get(t.metric_id)
@@ -628,13 +640,19 @@ def analyze(
     segments = [_seg_out(s, ds, max(n_cuts, 1)) for s in raw_segments]
     sims_raw = simulate_rules(ds, r_map, raw_segments)
     sims = [_sim_out(s) for s in sims_raw]
+    level = _level(len(ds), level_hint)
+    stated_primary = (stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None
+    # the starter plan (level new) needs the trader's own stop on the primary root
+    starter = starter_rules(stated_primary) if level == "new" and stated_primary is not None else []
+    candidates = target_candidates(core, sims_raw) + ([starter_target(starter)] if starter else [])
     targets = [
         TargetOut(ref=f"target.{safe_token(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
-        for t in target_candidates(core, sims_raw)
+        for t in candidates
     ]
     pool = [s for s, ok in zip(segments, eligible, strict=True) if ok]
-    findings = _ranked([s for s in pool if s.confidence.label in WEIGHTS], "find", len(ds), core.net)
+    shown = finding_labels(level)  # level new: strong only (spec 9.6)
+    findings = _ranked([s for s in pool if s.confidence.label in shown], "find", len(ds), core.net)
     unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure", len(ds), core.net)
 
     acct_out = []
@@ -671,6 +689,10 @@ def analyze(
             "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
         for root, x in r_info.items() if x.source == "none"
     ]
+    if level == "new" and not starter:
+        warnings.append(WarningItem(message=(
+            f"no stated stop on {primary}, so there is no starter plan: the starter rules' daily "
+            "stop is set in R from the trader's own stop, and the engine never sets one.")))
     warnings += [
         WarningItem(account=a, message="sim account: left out of trader-level stats; "
                                        "its own figures are still listed per account.")
@@ -693,12 +715,12 @@ def analyze(
         date_from=min(d.trading_day for d in ds), date_to=max(d.trading_day for d in ds),
         roots=sorted(roots), primary_root=primary, r_usd=r_map[primary],
         r_source=r_info[primary].source,
-        stated_stop_pts=(stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None,
-        r=r_info, level=_level(len(ds), level_hint), n_cuts_tested=n_cuts,
+        stated_stop_pts=stated_primary, r=r_info, level=level, n_cuts_tested=n_cuts,
     )
     result = EngineResult(
         meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,
         not_sure_yet=unsure, accounts=acct_out, open_positions=open_out, warnings=warnings,
+        starter=[StarterRuleOut(ref=starter_ref(rule), rule=rule) for rule in starter],
         registry=FieldRegistry(), fill_ids=sorted({f.fill_id for f in fills if f.fill_id}),
     )
     result.registry = _build_registry(result)
