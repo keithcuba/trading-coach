@@ -659,7 +659,8 @@ def analyze(
     stated_primary = (stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None
     # the starter plan (level new); its daily stop needs the trader's own stop on the primary root
     starter = starter_rules(stated_primary) if level == "new" else []
-    candidates = target_candidates(core, sims_raw) + ([starter_target(starter)] if starter else [])
+    # level new: the first-50 goal only; targets built from so few trades are noise (spec 9.6)
+    candidates = [starter_target(starter)] if level == "new" else target_candidates(core, sims_raw)
     targets = [
         TargetOut(ref=f"target.{safe_token(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)

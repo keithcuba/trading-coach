@@ -6,7 +6,9 @@ A trader at level "new" (result.NEW_TRADER_N: under about 30 decisions) gets:
   EngineResult.starter (refs "starter.max_size.1", ...) and the checker accepts a
   playbook rule that cites its own starter ref.
 - a "first 50 trades" goal: target.starter_trades, STARTER_TRADES trades under the
-  starter rules, built as a TargetCandidate like every other target.
+  starter rules, built as a TargetCandidate like every other target. It is the only
+  target at level new: win rate, expectancy and trades-per-day targets built from
+  under about 30 decisions are noise, so analyze() leaves them out.
 - only "strong" evidence (shown_labels, the one place the level decides which
   confidence labels a report may show): analyze() keeps only strong findings, sims
   and segments at level new (too-early segments stay for not_sure_yet), and the

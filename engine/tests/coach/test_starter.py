@@ -336,3 +336,17 @@ def test_checker_flags_non_strong_finding_at_level_new(mixed_labels):
     assert ("finding_not_strong", "playbook[0].based_on[0]") in got
     # the same draft at level experienced has no such violation
     assert not any(v.code == "finding_not_strong" for v in check(draft, exp))
+
+
+# --- phase 2 final review I3 (ruling): level new gets the first-50 target only --------
+
+def test_new_level_targets_are_the_first_50_goal_only(mixed_labels):
+    # targets built from under 30 trades are noise; a new trader's next_100 is the
+    # first-50 goal of following the starter rules
+    for key in ("new", "new_no_stop"):
+        r = mixed_labels[key]
+        assert [t.ref for t in r.targets] == ["target.starter_trades"], key
+        assert not any(k.startswith("target.") and not k.startswith("target.starter_trades.")
+                       for k in r.registry.fields), key
+    # experienced traders keep the core-based targets
+    assert {"target.win_rate", "target.expectancy"} <= {t.ref for t in mixed_labels["exp"].targets}
