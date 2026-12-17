@@ -632,3 +632,21 @@ def test_rule_spec_round_trips_with_its_own_id():
     assert DailyStop.model_validate_json(rule.model_dump_json()) == rule
     with pytest.raises(ValidationError):
         DailyStop.model_validate({"kind": "daily_stop", "r_multiple": "1.5", "id": "daily_stop.2"})
+
+
+# --- phase 2 final review I2: a skip window is whole minutes ----------------------
+
+@pytest.mark.parametrize("start,end", [
+    ("10:30:59", "11:00:00"),
+    ("10:30:00", "11:00:59"),
+    ("10:30:00.5", "11:00:00"),
+    ("10:30:00+00:00", "11:00:00+00:00"),
+])
+def test_skip_window_times_are_whole_minutes(start, end):
+    # its id (and sim ref) keeps hours and minutes only, so two windows that differ
+    # only in seconds would share a sim; the model rejects them instead
+    with pytest.raises(ValidationError, match="whole minutes"):
+        TypeAdapter(RuleSpec).validate_python({"kind": "skip_window", "start": start, "end": end})
+    assert TypeAdapter(RuleSpec).validate_python(
+        {"kind": "skip_window", "start": "10:30:00", "end": "11:00"}) == SkipWindow(
+        start=time(10, 30), end=time(11, 0))

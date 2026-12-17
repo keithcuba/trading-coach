@@ -298,3 +298,52 @@ def test_unknown_confidence_from_raises(conf):
     with pytest.raises(UnknownRefError) as exc:
         resolve(_draft(conf=conf), _result(_BASE))
     assert exc.value.ref == conf
+
+
+# --- phase 2 final review ------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    # T15 M1: round the original value once, not the cent-rounded one again
+    (Decimal("100.495"), "+$100"),
+    (Decimal("150.495"), "+$150"),
+    (Decimal("-100.495"), f"{M}$100"),
+    (Decimal("99.995"), "+$100"),  # rounds into the whole-dollar range
+    (Decimal("100.5"), "+$101"),
+])
+def test_usd_rounds_the_original_value_once(value, expected):
+    assert format_value(f(value, "usd")) == expected
+
+
+@pytest.mark.parametrize("value,kind,expected", [
+    (Decimal("-674.4"), "usd", "$674"),
+    (Decimal("674.4"), "usd", "$674"),
+    (Decimal("-45.2"), "usd", "$45.20"),
+    (Decimal("-100.495"), "usd", "$100"),
+    (Decimal("-0.001"), "usd", "$0"),
+    (Decimal("-0.299"), "pct", "29.9%"),
+    (Decimal("-3.5"), "pts", "3.50 pt"),
+    (Decimal("-2.3125"), "ratio", "2.31:1"),
+    (Decimal("-3.2"), "num", "3.20"),
+    (Decimal("-1"), "r", "1.00R"),
+    (-1234, "count", "1,234"),
+    (Decimal("-754"), "time", "12m 34s"),
+])
+def test_format_value_unsigned(value, kind, expected):
+    assert format_value(f(value, kind), unsigned=True) == expected
+
+
+@pytest.mark.parametrize("value,kind", [(date(2026, 1, 2), "date"), ("strong", "text")])
+def test_unsigned_needs_a_number(value, kind):
+    with pytest.raises(ValueError, match="abs"):
+        format_value(f(value, kind), unsigned=True)
+
+
+def test_abs_ref_resolves_to_the_unsigned_magnitude():
+    fields = {**_BASE, "find.1.net": f(Decimal("-550"), "usd")}
+    draft = DraftReport.model_validate({
+        "headline": "It cost you {find.1.impact|abs}; it lost {find.1.net|abs}; net {core.net}.",
+        "where_you_stand": ["core.net"], "findings": [], "playbook": [], "next_100": [],
+        "not_sure_yet": [],
+    })
+    out = resolve(draft, _result(fields))
+    assert out.headline == f"It cost you $1,849; it lost $550; net {M}$1,510."

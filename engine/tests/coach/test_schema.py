@@ -300,3 +300,29 @@ def test_json_schema_is_a_fixed_point_of_the_sdk_transform():
     anthropic = pytest.importorskip("anthropic")
     schema = draft_report_json_schema()
     assert anthropic.transform_schema(schema) == schema
+
+
+# --- phase 2 final review C1: the unsigned ref form {field.id|abs} ------------
+
+def test_abs_modifier_is_a_ref():
+    text = "It cost you {find.1.impact|abs}; net {core.net}."
+    assert extract_refs(text) == ["find.1.impact", "core.net"]
+    assert extract_ref_tokens(text) == ["find.1.impact", "core.net"]
+    assert REF_PATTERN.search("{find.1.impact|abs}").group(1) == "find.1.impact"
+    assert DraftReport.model_validate(_report(headline=text)).headline == text
+    # a non-id with the modifier is still a token for the checker's unknown_ref
+    assert extract_ref_tokens("lost {5.0|abs}") == ["5.0"]
+
+
+@pytest.mark.parametrize("bad", [
+    "lost {core.net|neg}",     # only |abs
+    "lost {core.net|ABS}",
+    "lost {core.net|abs|abs}",
+    "lost {core.net| abs}",
+    "lost {core.net|}",
+    "lost {|abs}",
+    "lost {core.net}|abs}",
+])
+def test_only_the_abs_modifier_is_accepted(bad):
+    with pytest.raises(ValidationError):
+        DraftReport.model_validate(_report(headline=bad))

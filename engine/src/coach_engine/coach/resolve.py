@@ -15,6 +15,11 @@ Display rules (rounding is ROUND_HALF_UP on Decimal; negatives use U+2212 "−")
 - date: ISO; text: unchanged.
 A value that rounds to zero is shown without a sign.
 
+A ref with the "|abs" modifier ("{find.1.impact|abs}") shows the unsigned magnitude
+of any numeric kind ("$674", "29.9%"): prose whose verb already says the direction
+("cost you", "lost", "made") must not repeat it as a sign. |abs on a date or text
+field is a ValueError.
+
 where_you_stand and each finding's cost are field ids whose numbers the trader sees:
 resolve() turns each into a ResolvedStat (id + display). A cost is shown as an
 unsigned dollar magnitude ("$1,849"), since its label already says cost.
@@ -83,11 +88,15 @@ def _signed(r: Decimal, body: str) -> str:
 
 
 def _usd_mag(v: Decimal) -> str:
-    """|v| as "$1,510" ($100 or more), "$45.20" (below) or "$0" (rounds to zero)."""
-    mag = abs(_round(v, _CENT))
-    if mag == 0:
+    """|v| as "$1,510" ($100 or more), "$45.20" (below) or "$0" (rounds to zero).
+
+    Cents decide the range; whole dollars are then rounded from v itself, once
+    (100.495 is "$100", not "$101" by way of 100.50).
+    """
+    cents = abs(_round(v, _CENT))
+    if cents == 0:
         return "$0"
-    return f"${_round(mag, _ONE):,.0f}" if mag >= 100 else f"${mag:,.2f}"
+    return f"${_round(abs(v), _ONE):,.0f}" if cents >= 100 else f"${cents:,.2f}"
 
 
 def _usd(v: Decimal) -> str:
@@ -108,16 +117,22 @@ def _time(v: Decimal) -> str:
     return f"{sign}{s // 3600}h {s % 3600 // 60}m"
 
 
-def format_value(field: Field) -> str:
-    """The display string for one registry field, by its kind."""
+def format_value(field: Field, unsigned: bool = False) -> str:
+    """The display string for one registry field, by its kind.
+
+    unsigned (a "{id|abs}" ref): the magnitude of a numeric field, with no sign;
+    ValueError for a date or text field.
+    """
     v, kind = field.value, field.kind
+    if unsigned and kind in ("date", "text"):
+        raise ValueError(f"|abs needs a numeric field, not a {kind!r} one")
     if kind == "date":
         return v.isoformat() if isinstance(v, date) else str(v)
     if kind == "text":
         return str(v)
-    d = _dec(v)
+    d = abs(_dec(v)) if unsigned else _dec(v)
     if kind == "usd":
-        return _usd(d)
+        return _usd_mag(d) if unsigned else _usd(d)
     if kind == "pct":
         r = _round(d * 100, _TENTH)
         return _signed(r, f"{abs(r)}%")
@@ -189,7 +204,8 @@ class ResolvedReport(_Resolved):
 
 
 def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
-    """Substitute every `{field.id}` in draft's prose with its formatted value.
+    """Substitute every `{field.id}` in draft's prose with its formatted value
+    (`{field.id|abs}` with its unsigned magnitude).
 
     where_you_stand and each finding's cost become ResolvedStats (cost must be a usd
     field and shows as an unsigned magnitude). confidence_from is a group prefix
@@ -210,7 +226,7 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
 
     def sub(text: str) -> str:
         def one(m: re.Match[str]) -> str:
-            return format_value(lookup(fields, m.group(1)))
+            return format_value(lookup(fields, m.group(1)), unsigned=m.group(2) is not None)
         return REF_TOKEN.sub(one, text)
 
     return ResolvedReport(

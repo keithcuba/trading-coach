@@ -98,6 +98,11 @@ class SkipWindow(_Rule):
 
     @model_validator(mode="after")
     def _ordered(self) -> SkipWindow:
+        # the id keeps hours and minutes only (_hhmm): a window with seconds, or a
+        # time zone, would share its sim id with a different window
+        for t in (self.start, self.end):
+            if t.second or t.microsecond or t.tzinfo is not None:
+                raise ValueError("skip window times must be whole minutes with no time zone (HH:MM)")
         if self.start >= self.end:
             raise ValueError("skip window start must be before end")
         return self

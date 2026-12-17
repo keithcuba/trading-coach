@@ -6,7 +6,7 @@ turns references into display strings and the checker (Task 16) verifies them.
 
 What this schema enforces, and what it leaves to the checker:
 - Enforced here: shapes, item-id formats, malformed braces (a `{` or `}` that
-  isn't part of a ref-shaped `{a.b}`), string lengths, stray keys, and absolute
+  isn't part of a ref-shaped `{a.b}` or `{a.b|abs}`), string lengths, stray keys, and absolute
   list caps: findings 0-5, playbook 0-5, next_100 0-6, not_sure_yet 0-5,
   where_you_stand 1-12.
 - Left to the checker: digits outside references (reported as a structured
@@ -27,11 +27,14 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from coach_engine.ids import FIELD_ID
 from coach_engine.simulate import Rule, RuleSpec
 
-# A valid ref: a field id in braces. REF_TOKEN is wider: any braced dotted token
-# ("{5.0}" too), so a ref that can't be a field id still reaches the checker as an
-# unknown_ref and the resolver as an UnknownRefError, never as a bare number.
-REF_PATTERN = re.compile(r"\{(" + FIELD_ID.pattern + r")\}")
-REF_TOKEN = re.compile(r"\{([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\}")
+# A valid ref: a field id in braces, optionally with the one modifier "|abs"
+# ("{find.1.impact|abs}"): the resolver then shows the unsigned magnitude, for prose
+# whose verb already carries the direction ("cost you $674"). Group 1 is the id.
+# REF_TOKEN is wider: any braced dotted token ("{5.0}" too), so a ref that can't be a
+# field id still reaches the checker as an unknown_ref and the resolver as an
+# UnknownRefError, never as a bare number. Its group 2 is the modifier, if any.
+REF_PATTERN = re.compile(r"\{(" + FIELD_ID.pattern + r")(?:\|abs)?\}")
+REF_TOKEN = re.compile(r"\{([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)(\|abs)?\}")
 MAX_REF_TEXT = 600
 
 _FIND_ID = r"find\.[1-9][0-9]*"
@@ -53,14 +56,16 @@ def extract_refs(text: str) -> list[str]:
 
 
 def extract_ref_tokens(text: str) -> list[str]:
-    """Every braced ref token in text, valid field id or not ("5.0"), in order."""
-    return REF_TOKEN.findall(text)
+    """Every braced ref token in text, valid field id or not ("5.0"), in order,
+    without its modifier."""
+    return [m.group(1) for m in REF_TOKEN.finditer(text)]
 
 
 def _check_braces(text: str) -> str:
     rest = REF_TOKEN.sub("", text)
     if "{" in rest or "}" in rest:
-        raise ValueError("braces may only wrap a field id, as in {seg.size.1.win_rate}")
+        raise ValueError("braces may only wrap a field id, as in {seg.size.1.win_rate}, "
+                         "optionally followed by |abs, as in {find.1.impact|abs}")
     return text
 
 

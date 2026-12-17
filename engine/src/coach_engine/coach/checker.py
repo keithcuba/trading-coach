@@ -156,7 +156,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         return True
 
     def prose(path: str, text: str) -> None:
-        for ref in REF_TOKEN.findall(text):
+        for ref in (m.group(1) for m in REF_TOKEN.finditer(text)):
             if not known(ref):
                 add("unknown_ref", path, f"{{{ref}}} is not a field in the engine result")
             else:
