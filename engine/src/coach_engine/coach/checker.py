@@ -9,11 +9,20 @@ Codes:
 - unknown_ref: a `{ref}` in prose, a where_you_stand id, a finding's cost, a
   confidence_from prefix or a playbook sim that is not in the EngineResult.
   A ref-shaped token that can't be a field id, such as `{5.0}`, is one too.
-- bare_digit: a digit, or a number word ("three", "half"), outside `{}`, other
-  than inside a fixed label from banned_language.yaml ("next 100 trades", "1R").
-- rule_on_too_early: a playbook rule's based_on names a too-early finding or sim.
-- rule_on_no_effect: based_on names a sim labelled "none" (it did not help, or
-  not enough to propose), which the engine never puts forward as a rule.
+- bare_digit: a digit, any other numeral character (½ Ⅲ ₂ ²), or a number word
+  ("one", "three", "half"), outside `{}`, other than inside a fixed label from
+  banned_language.yaml ("next 100 trades", "1R", "no one"). Ordinals ("third
+  trade") are allowed.
+- rule_on_too_early: a playbook rule's based_on names a too-early finding or sim,
+  or the rule's own sim is too early (reported at playbook[i].rule when based_on
+  does not cite it).
+- rule_on_no_effect: the same for a sim labelled "none" (it did not help, or not
+  enough to propose), which the engine never puts forward as a rule.
+- rule_not_simulated: a playbook rule's spec (kind and its n, r_multiple, window
+  or minutes) is not a rule the engine simulated, so its numbers are invented.
+- rule_sim_not_cited: based_on does not cite the rule's own sim
+  (ids.sim_ref(rule)), the only evidence for that exact spec.
+- rule_sim_mismatch: based_on cites a sim of a different rule than the spec.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
 - market_language: prose that reads as a market call or trade signal.
 - finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
@@ -29,6 +38,8 @@ registry value or account data.
 from __future__ import annotations
 
 import re
+import sys
+import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
@@ -40,11 +51,13 @@ from pydantic import BaseModel, ConfigDict
 
 from coach_engine.coach.resolve import UnknownRefError, lookup, require_prefix
 from coach_engine.coach.schema import REF_TOKEN, DraftReport
+from coach_engine.ids import sim_ref
 from coach_engine.result import EngineResult
 
 Code = Literal[
     "unknown_ref", "bare_digit", "rule_on_too_early", "rule_on_no_effect", "banned_rule_kind",
     "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
+    "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch",
 ]
 
 
@@ -72,18 +85,27 @@ def _bounded(alternatives: list[str]) -> re.Pattern[str]:
     return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
 
 
+def _numeral_class() -> str:
+    """A regex class of every character with a numeric value that \\d misses
+    (not a decimal digit): fractions, super/subscripts, Roman, circled, CJK..."""
+    chars = [chr(c) for c in range(sys.maxunicode + 1)
+             if not chr(c).isdecimal() and unicodedata.numeric(chr(c), None) is not None]
+    return "[" + "".join(re.escape(ch) for ch in chars) + "]"
+
+
 @cache
 def _language() -> _Language:
     raw = yaml.safe_load(files("coach_engine.coach").joinpath("banned_language.yaml").read_text("utf-8"))
     # longest label first, so "next 100 trades" wins over "next 100"
     labels = sorted(raw["fixed_labels"], key=lambda s: (-len(s), s))
+    instruments = "|".join(raw["instruments"])
     digits = r"\d+(?:[.,:]\d+)*(?:%|[A-Za-z]+)?"
     return _Language(
         fixed_labels=re.compile(
             rf"(?<![\w.])(?:{'|'.join(re.escape(x) for x in labels)})(?![\w])", re.IGNORECASE),
-        numbers=re.compile(rf"(?<![\w.]){digits}|\d+|(?<!\w)(?:{'|'.join(raw['number_words'])})(?!\w)",
-                           re.IGNORECASE),
-        market=_bounded(raw["market_language"]),
+        numbers=re.compile(rf"(?<![\w.]){digits}|\d+|{_numeral_class()}"
+                           rf"|(?<!\w)(?:{'|'.join(raw['number_words'])})(?!\w)", re.IGNORECASE),
+        market=_bounded([m.replace("{instruments}", instruments) for m in raw["market_language"]]),
         banned_rules=_bounded(raw["banned_rule_kind"]),
     )
 
@@ -158,6 +180,17 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
 
     for i, r in enumerate(draft.playbook):
         p = f"playbook[{i}]"
+        own = sim_ref(r.rule)
+        if own not in sims:
+            add("rule_not_simulated", f"{p}.rule", f"the rule {r.rule.id} is not one the engine simulated "
+                                                    f"(no {own}); use a simulated rule's exact spec")
+        elif own not in r.based_on:
+            if sims[own] == "too_early":
+                add("rule_on_too_early", f"{p}.rule", f"{own}, the rule's own sim, is too early to say; "
+                                                       "it can't be a rule")
+            elif sims[own] == "none":
+                add("rule_on_no_effect", f"{p}.rule", f"{own}, the rule's own sim, has no effect worth "
+                                                       "proposing; it can't be a rule")
         prose(f"{p}.why", r.why)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
@@ -175,6 +208,11 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                 add("rule_on_too_early", bp, f"{ref} is too early to say; it can't support a rule")
             elif label == "none":
                 add("rule_on_no_effect", bp, f"{ref} has no effect worth proposing; it can't support a rule")
+            if ref.startswith("sim.") and ref != own:
+                add("rule_sim_mismatch", bp, f"{ref} is a different rule's sim; the rule {r.rule.id} "
+                                             f"can only cite {own}")
+        if own in sims and own not in r.based_on:
+            add("rule_sim_not_cited", f"{p}.based_on", f"based_on must cite {own}, the sim of this exact rule")
 
     for i, t in enumerate(draft.next_100):
         p = f"next_100[{i}]"

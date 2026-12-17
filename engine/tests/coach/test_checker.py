@@ -111,6 +111,7 @@ def test_unknown_ref_in_every_ref_slot(big):
         ("unknown_ref", "findings[0].cost"),
         ("unknown_ref", "findings[0].confidence_from"),
         ("unknown_ref", "playbook[0].based_on[1]"),
+        ("rule_sim_not_cited", "playbook[0].based_on"),
         ("unknown_ref", "next_100[0].why"),
         ("unknown_ref", "not_sure_yet[0].note"),
     ]
@@ -133,6 +134,13 @@ def test_bare_digit(big):
     ("Half your trades came after a loss.", ["Half"]),
     ("You double your size after a loss.", ["double"]),
     ("Twenty trades, a hundred dollars.", ["Twenty", "hundred"]),
+    # review I1: "one" and numerals that are not decimal digits
+    ("Stop after one loss and cap it at one trade.", ["one"]),  # same text: one violation
+    ("\u00bd your size after a loss.", ["\u00bd"]),
+    ("\u2162 trades a day.", ["\u2162"]),
+    ("\u2082 trades a day.", ["\u2082"]),
+    ("Use 2\u00b2 contracts.", ["2", "\u00b2"]),
+    ("\u2464 trades a day.", ["\u2464"]),
 ])
 def test_bare_digit_cases(big, text, bad):
     vs = check(_draft(headline=text), big)
@@ -148,7 +156,10 @@ def test_bare_digit_cases(big, text, bad):
     "It held in the first half and the second half of your history.",
     "One of your windows lost {find.2.net}; no one window made it back.",
     "You kept doubling down on losers.",
-    "Your third trade and your first trade differ.",
+    "Your third trade and your first trade differ.",  # ordinals are allowed (controller ruling)
+    "Each one of them lost; the one that won was your first.",
+    "Treat one another's losses the same; any one window can hurt.",
+    "Someone, anyone, everyone: no one trade decides it.",
     "{seg.time.0930-0940.net} in the opening minutes.",
 ])
 def test_fixed_labels_and_non_numbers_pass(big, text):
@@ -183,6 +194,50 @@ def test_rule_on_no_effect(big):
     d["playbook"][0] |= {"rule": {"kind": "cap_per_day", "n": 2}, "based_on": ["find.1", "sim.cap_per_day.2"]}
     assert codes(check(DraftReport.model_validate(d), big)) == [
         ("rule_on_no_effect", "playbook[0].based_on[1]")]
+
+
+def test_rule_not_simulated(big):
+    # review C1: n=7 is a number the model invented; the engine never simulated it
+    vs = check(_with("playbook", 0, rule={"kind": "cap_per_day", "n": 7}, based_on=["find.1"]), big)
+    assert codes(vs) == [("rule_not_simulated", "playbook[0].rule")]
+    assert "sim.cap_per_day.7" in vs[0].detail
+
+
+def test_rule_spec_must_match_the_sim_it_cites(big):
+    # review C1: a daily stop at 3R citing the cap sim; the spec and its evidence disagree
+    vs = check(_with("playbook", 0, rule={"kind": "daily_stop", "r_multiple": "3"},
+                     based_on=["find.1", "sim.cap_per_day.1"]), big)
+    assert codes(vs) == [("rule_not_simulated", "playbook[0].rule"),
+                         ("rule_sim_mismatch", "playbook[0].based_on[1]")]
+    # a simulated spec citing another rule's sim: its own sim is missing and the other is a mismatch
+    vs = check(_with("playbook", 0, rule={"kind": "cap_per_day", "n": 2},
+                     based_on=["find.1", "sim.cap_per_day.1"]), big)
+    assert codes(vs) == [("rule_on_no_effect", "playbook[0].rule"),
+                         ("rule_sim_mismatch", "playbook[0].based_on[1]"),
+                         ("rule_sim_not_cited", "playbook[0].based_on")]
+
+
+def test_rule_own_sim_label_applies_when_citing_a_strong_sim(big):
+    # review C1: cap_per_day n=3 is labelled none; citing the strong skip_window sim can't rescue it
+    vs = check(_with("playbook", 0, rule={"kind": "cap_per_day", "n": 3},
+                     based_on=["find.1", "sim.skip_window.1030-1100"]), big)
+    assert codes(vs) == [("rule_on_no_effect", "playbook[0].rule"),
+                         ("rule_sim_mismatch", "playbook[0].based_on[1]"),
+                         ("rule_sim_not_cited", "playbook[0].based_on")]
+    early = big.model_copy(deep=True)
+    for sim in early.sims:
+        if sim.ref == "sim.cap_per_day.1":
+            sim.confidence.label = "too_early"
+    vs = check(_with("playbook", 0, based_on=["find.1"]), early)
+    assert codes(vs) == [("rule_on_too_early", "playbook[0].rule"),
+                         ("rule_sim_not_cited", "playbook[0].based_on")]
+
+
+def test_rule_citing_its_own_sim_only_reports_once(big):
+    # the label of a cited own sim is reported at based_on, not twice
+    vs = check(_with("playbook", 0, rule={"kind": "cap_per_day", "n": 2},
+                     based_on=["find.1", "sim.cap_per_day.2"]), big)
+    assert codes(vs) == [("rule_on_no_effect", "playbook[0].based_on[1]")]
 
 
 @pytest.mark.parametrize("text,phrase", [
@@ -223,6 +278,19 @@ def test_rule_words_that_are_not_banned_rules(big, text):
     ("The market looks bearish.", "bearish"),
     ("Trade NQ instead.", "Trade NQ"),
     ("Switch to crude.", "Switch to crude"),
+    # review I2: direction + instrument, instrument + direction, price direction, fades
+    ("Short NQ at the open.", "Short NQ"),
+    ("Long ES into the close.", "Long ES"),
+    ("ES is going to rally.", "ES is going to rally"),
+    ("Expect higher prices.", "higher prices"),
+    ("Lower prices are likely.", "Lower prices"),
+    ("Fade the rally.", "Fade the rally"),
+    ("Sell NQ on the pop.", "Sell NQ"),
+    ("Buy MES at the low.", "Buy MES"),
+    ("Gold looks to break out.", "Gold looks to break out"),
+    ("The open is about to crash.", "about to crash"),
+    ("Instead, trade MES.", "trade MES"),
+    ("Trade only MES.", "Trade only MES"),
 ])
 def test_market_language(big, text, phrase):
     vs = check(_with("findings", 0, evidence=text), big)
@@ -239,6 +307,14 @@ def test_market_language(big, text, phrase):
     "The record supports this rule.",
     "You sized up after a loss.",
     "Long vs short made no difference.",
+    # review I3: ordinary coaching prose
+    "Look at how long the losers stay open.",
+    "You cut short the session after a loss.",
+    "You sold winners early.",
+    "When trading MES you lost more.",
+    "You get short-tempered after a loss.",
+    "You were selling too soon and buying back late.",
+    "Your edge fades the longer the session runs.",
 ])
 def test_market_language_false_positives(big, text):
     assert check(_with("findings", 0, evidence=text), big) == []
@@ -297,6 +373,8 @@ def test_reports_all_violations_in_document_order(big):
         ("cost_not_a_loss", "findings[1].cost"),
         ("banned_rule_kind", "playbook[1].why"),
         ("rule_on_no_effect", "playbook[1].based_on[0]"),
+        ("rule_sim_mismatch", "playbook[1].based_on[0]"),
+        ("rule_sim_not_cited", "playbook[1].based_on"),
         ("target_not_in_candidates", "next_100[0].target_id"),
     ]
     assert check(_messy(), big) == check(_messy(), big)

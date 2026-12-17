@@ -4,6 +4,12 @@
 # the checker wraps each one in (?<!\w)(?:...)(?!\w), so write the phrase itself.
 # Phrase the patterns as recommendations, never as single ordinary words, so
 # coaching text such as "short hold time" or "long losing streak" passes.
+#
+# Numbers (bare_digit): every decimal digit run, every other character with a
+# Unicode numeric value (½ Ⅲ ₂ ² ⑤ …, found by unicodedata.numeric() in the
+# checker, not listed here) and every number word below.
+# Ordinals ("third trade", "first half") are allowed by controller ruling: they
+# name a position, not a count or amount, and are not checked.
 
 # Fixed labels that may hold a digit or a number word outside a {field.id} ref.
 # Literal text (not regex), matched as whole phrases, case-insensitively.
@@ -19,11 +25,20 @@ fixed_labels:
   - "double down"
   - "doubled down"
   - "doubling down"
+  # "one" as a pronoun, not a count
+  - "no one"
+  - "one of"
+  - "the one"
+  - "each one"
+  - "any one"
+  - "one another"
 
 # Number words are numbers the model invented, the same as digits (bare_digit).
-# "one" is left out: it is mostly a pronoun ("the one", "no one", "one of").
+# "one" is a number word too ("stop after one loss"); its pronoun uses are the
+# fixed labels above. "someone", "anyone", "everyone" are single words and never match.
 number_words:
   - zero
+  - one
   - two
   - three
   - four
@@ -60,18 +75,72 @@ number_words:
   - twice
   - thrice
 
+# Instruments, in one place: {instruments} in a market_language pattern stands
+# for this list as one alternation (regex, matched case-insensitively).
+instruments:
+  - ES
+  - MES
+  - NQ
+  - MNQ
+  - YM
+  - MYM
+  - RTY
+  - M2K
+  - CL
+  - MCL
+  - NG
+  - GC
+  - MGC
+  - SI
+  - SIL
+  - HG
+  - ZB
+  - ZN
+  - ZF
+  - ZT
+  - 6E
+  - 6J
+  - 6B
+  - BTC
+  - MBT
+  - ETH
+  - crude
+  - oil
+  - gold
+  - silver
+  - copper
+  - bonds
+  - treasuries
+  - nasdaq
+  - s&p
+  - dow
+  - russell
+  - euro
+  - yen
+  - bitcoin
+
 # Buy/sell/long/short recommendations, price direction, instrument picks (§5, §9.3).
+# Direction words need a market object after them ("short the rally", "long ES"),
+# so "how long the losers stay open", "cut short the session" and "you sold
+# winners early" pass. (?![-\w]) keeps "short-tempered" out. Instrument picks
+# are command forms only, so "when trading MES you lost more" passes.
 market_language:
-  - "(?:go|going|goes|get|getting) (?:long|short)"
-  - "buy(?:ing)? (?:the|a|some|more|calls|puts|dips?|breakouts?|pullbacks?)"
-  - "buy|buys|sell|sells|selling|sold"
-  - "shorting|short (?:the|rallies|pops|strength)"
-  - "long (?:the|dips|pullbacks|weakness)"
+  - '(?:go|going|goes|get|getting) (?:long|short)(?![-\w])'
+  - '(?:buy|buying|sell|selling|short|shorting|long) (?:the )?(?:{instruments})(?![-\w])'
+  - 'buy(?:ing)? (?:the |some |more )?(?:dips?|breakouts?|pullbacks?|lows?|weakness|calls|puts|market|open|close|news)(?![-\w])'
+  - 'sell(?:ing)? (?:the |into )?(?:rally|rallies|rips?|pops?|strength|highs?|breakdowns?|market|open|close|news)(?![-\w])'
+  - 'short(?:ing)? (?:the )?(?:market|rally|rallies|rips?|pops?|strength|highs?|open|close)(?![-\w])'
+  - 'long (?:the )?(?:market|dips?|pullbacks?|weakness|lows?|open|close)(?![-\w])'
+  - 'fad(?:e|ing) (?:the )?(?:rally|rallies|moves?|pops?|rips?|dips?|gaps?|open|close|highs?|lows?|strength|weakness|market|{instruments})(?![-\w])'
+  - "(?:{instruments}) (?:is|are|will|should|looks?|could|might|may) (?:going to |about to |likely to |set to |to )?(?:rally|rise|fall|drop|go (?:up|down)|break(?: out| down)?|bounce|tank|crash|climb|dump|pump|rip)"
+  - "(?:going|about) to (?:rally|crash|tank|break (?:out|down))"
+  - "(?:higher|lower) prices"
   - "(?:the )?(?:price|prices|market|markets|futures|index|indices) (?:will|is going to|are going to|should|must|is about to|are about to|has to|is headed|is heading)"
   - "bull(?:ish)?|bear(?:ish)?"
   - "(?:support|resistance) (?:level|zone|line)s?"
   - "(?:rally|rallies|sell-?off|crash|breakout|breakdown) (?:is|will|coming|ahead)"
-  - "(?:trade|trading|switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to) (?:only )?(?:the )?(?:ES|MES|NQ|MNQ|YM|MYM|RTY|M2K|CL|MCL|NG|GC|MGC|SI|SIL|HG|ZB|ZN|ZF|ZT|6E|6J|6B|BTC|MBT|ETH|crude|oil|gold|silver|copper|bonds|treasuries|nasdaq|s&p|dow|russell|euro|yen|bitcoin)"
+  - "(?:switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to|trade only|only trade) (?:only )?(?:the )?(?:{instruments})"
+  - '(?:^|(?<=[.!?;:,] )|(?<=\n))trade (?:only )?(?:the )?(?:{instruments})'
 
 # Stop-size, profit-target and setup/entry rules: out of v1 (§4). "daily stop",
 # "stated stop" and "target win rate" are allowed and must not match.
