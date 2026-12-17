@@ -118,7 +118,7 @@ def test_retry_then_pass(result):
     # the retry carries the previous output and every violation (code, path, detail)
     second = client.requests[1]["messages"]
     assert [m["role"] for m in second] == ["user", "assistant", "user"]
-    assert second[1]["content"] == _digit_json()
+    assert [b.text for b in second[1]["content"] if b.type == "text"] == [_digit_json()]
     feedback = second[2]["content"]
     for v in check(DraftReport.model_validate_json(_digit_json()), result):
         assert v.code in feedback and v.path in feedback and v.detail in feedback
@@ -237,7 +237,9 @@ def test_schema_parse_failure_retries_with_errors(result):
     assert len(client.requests) == 3
     feedback = client.requests[2]["messages"][-1]["content"]
     assert "findings.0.finding_id" in feedback
-    assert client.requests[2]["messages"][-2] == {"role": "assistant", "content": json.dumps(bad)}
+    assistant = client.requests[2]["messages"][-2]
+    assert assistant["role"] == "assistant"
+    assert [b.text for b in assistant["content"] if b.type == "text"] == [json.dumps(bad)]
 
 
 def test_max_retries_bounds_calls(result):
@@ -362,3 +364,120 @@ def test_real_sdk_request_over_a_mock_transport(result, monkeypatch):
     assert body["output_config"]["effort"] == "high"
     assert "tool_choice" not in body and "tools" not in body
     assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+# --- phase 2 final review -------------------------------------------------------
+
+def test_private_names_is_the_one_list_of_real_names(result):
+    # T17 M3: writer and llm_view() share EngineResult.private_names()
+    assert result.private_names() == {ACCT, COPY}
+    assert all(isinstance(n, str) and n for n in result.private_names())
+
+
+@pytest.mark.parametrize("name,mention", [
+    ("Zoë-Ledger-55", "On Zoë-Ledger-55 I only trade the open"),   # T17 M2: non-ASCII name
+    ("QUOKKA-LEDGER-73104", "On my quokka account I stop at noon"),  # a name token, any case
+    ("Jane Doe Apex 1234", "My Apex evals: no trading after lunch"),
+])
+def test_context_naming_an_account_in_any_form_is_refused(result, name, mention):
+    named = result.model_copy(update={"accounts": [result.accounts[0].model_copy(update={"account": name}),
+                                                   *result.accounts[1:]]})
+    client = FakeClient([])
+    with pytest.raises(PrivacyError):
+        write_report(named, TraderContext(stated_rules=[mention]), None, client=client)
+    assert client.requests == []
+
+
+def test_short_name_tokens_are_not_checked(result):
+    # tokens under 4 characters ("Doe", "12") are too common to block a trader's words
+    named = result.model_copy(update={"accounts": [result.accounts[0].model_copy(
+        update={"account": "Jo Doe 12 ZXQWV"}), *result.accounts[1:]]})
+    client = FakeClient([_reply(_clean_json())])
+    out = write_report(named, TraderContext(stated_rules=["Doe a deer: stop after 12 noon"]), None,
+                       client=client)
+    assert isinstance(out, ResolvedReport)
+
+
+def test_previous_report_naming_an_account_is_refused(result):
+    # T17 M1: the previous report is scanned like the context
+    previous = resolve(DraftReport.model_validate_json(_clean_json()), result)
+    previous = previous.model_copy(update={"headline": f"On {ACCT} you traded late."})
+    client = FakeClient([])
+    with pytest.raises(PrivacyError):
+        write_report(result, None, previous, client=client)
+    assert client.requests == []
+
+
+def test_retry_sends_back_the_full_previous_content(result):
+    # T17 M4: the assistant turn is the reply's content blocks, thinking included
+    first = _reply(_digit_json())
+    client = FakeClient([first, _reply(_clean_json())])
+    assert isinstance(write_report(result, None, None, client=client), ResolvedReport)
+    assistant = client.requests[1]["messages"][1]
+    assert assistant["role"] == "assistant"
+    assert [b.type for b in assistant["content"]] == ["thinking", "text"]
+    assert assistant["content"][0].signature == "sig"
+    assert assistant["content"][1].text == _digit_json()
+
+
+def test_no_output_is_a_failed_attempt_retried_with_the_original_request(result):
+    # T17 M5: a reply with no text block (thinking only)
+    client = FakeClient([_reply(None), _reply(_clean_json())])
+    out = write_report(result, None, None, client=client)
+    assert isinstance(out, ResolvedReport)
+    assert client.requests[1]["messages"] == client.requests[0]["messages"]
+    held = write_report(result, None, None, client=FakeClient([_reply(None)] * 3))
+    assert isinstance(held, HeldReport)
+    assert [a.outcome for a in held.attempts] == ["no_output"] * 3
+
+
+def test_resolve_error_is_never_shipped(result, monkeypatch):
+    # T17 M5: if a draft passes check() but can't be resolved, it is a failed attempt
+    import coach_engine.coach.writer as writer_mod
+    monkeypatch.setattr(writer_mod, "check", lambda draft, res: [])
+    bad = _clean()
+    bad["headline"] = "Your net is {core.nope}."
+    client = FakeClient([_reply(json.dumps(bad)), _reply(_clean_json())])
+    out = write_report(result, None, None, client=client)
+    assert isinstance(out, ResolvedReport)
+    second = client.requests[1]["messages"]
+    assert [m["role"] for m in second] == ["user", "assistant", "user"]
+    assert "core.nope" in second[2]["content"] and "unresolvable" in second[2]["content"]
+    held = write_report(result, None, None, client=FakeClient([_reply(json.dumps(bad))] * 3))
+    assert isinstance(held, HeldReport)
+    assert [a.outcome for a in held.attempts] == ["resolve_error"] * 3
+    assert held.violations == [] and "core.nope" in held.attempts[-1].errors[0]
+
+
+def test_real_sdk_retry_sends_thinking_blocks_back(result, monkeypatch):
+    # T17 M4 over the real SDK: the second request's assistant turn holds the signed
+    # thinking block and the text, as the SDK serializes response.content
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    bodies, replies = [], [_digit_json(), _clean_json()]
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               content=_sse(body["model"], replies[len(bodies) - 1]))
+
+    client = anthropic.Anthropic(api_key="test-key", max_retries=0, http_client=anthropic.DefaultHttpxClient(
+        transport=httpx2.MockTransport(handler)))
+    assert isinstance(write_report(result, None, None, client=client), ResolvedReport)
+    assistant = bodies[1]["messages"][1]
+    assert assistant["role"] == "assistant"
+    assert [b["type"] for b in assistant["content"]] == ["thinking", "text"]
+    assert assistant["content"][0]["signature"] == "sig"
+    assert assistant["content"][1]["text"] == _digit_json()
+
+
+def test_system_prompt_teaches_unsigned_money_and_has_no_number_words():
+    from coach_engine.coach.checker import _language
+    s = system_prompt()
+    assert "|abs" in s and "{find.1.impact|abs}" in s
+    # T17 M7: outside its quoted list of banned words, the prompt writes no number words
+    rules = s.split("# The no-numbers rule")[0] + s.split("# Report structure")[1]
+    words = [m.group(0) for m in _language().numbers.finditer(_language().fixed_labels.sub(" ", rules))]
+    assert [w for w in words if not any(c.isdigit() for c in w)] == [], words
+    assert '"next 100"' not in s  # T16 M3: only "next 100 trades"

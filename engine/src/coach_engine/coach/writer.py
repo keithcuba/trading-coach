@@ -11,8 +11,13 @@ refusal or cut-off reply is retried with the original request. After max_retries
 retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
 
-Privacy: only llm_view() leaves the engine. The trader's context is refused
-(PrivacyError) if it names a real account. Logs carry counts and codes only.
+Privacy: only llm_view() leaves the engine. The trader's context and the previous
+report are refused (PrivacyError) if they name a real account
+(EngineResult.private_names()), whole or by any part of at least four characters,
+in any case. Logs carry counts and codes only.
+
+A retry sends the failed reply back as the assistant turn exactly as it came
+(response.content: its thinking blocks, signatures and text), never only its text.
 
 Each call streams (client.messages.stream(...) as a context manager, then
 get_final_message()) so max_tokens can leave room for high-effort thinking; the SDK
@@ -27,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections import Counter
 from functools import cache
 from importlib.resources import files
@@ -100,24 +106,40 @@ def voice_examples() -> list[str]:
             if line.startswith("> ")]
 
 
-def _real_names(result: EngineResult) -> set[str]:
-    names = {a.account for a in result.accounts} | {p.account for p in result.open_positions}
-    return names | {w.account for w in result.warnings if w.account}
+_MIN_NAME_TOKEN = 4  # shorter parts of a name ("Jo", "12") are too common to refuse
+_NAME_SPLIT = re.compile(r"[\W_]+")
+
+
+def _name_parts(names: set[str]) -> set[str]:
+    """Each real name, casefolded, plus each of its word or number parts of at least
+    _MIN_NAME_TOKEN characters ("Jane Doe Apex-12345" -> "apex", "12345", "jane", ...)."""
+    out = {n.casefold() for n in names if n}
+    for n in names:
+        out |= {t.casefold() for t in _NAME_SPLIT.split(n) if len(t) >= _MIN_NAME_TOKEN}
+    return out
+
+
+def _refuse_names(text: str, parts: set[str], what: str) -> None:
+    low = text.casefold()
+    if any(p in low for p in parts):
+        raise PrivacyError(f"{what} names a real account; use its alias instead")
 
 
 def _first_turn(result: EngineResult, context: TraderContext | None,
                 previous: ResolvedReport | None) -> dict[str, Any]:
     view = result.llm_view()  # raises PrivacyError itself if anything private is in it
     blocks = [{"type": "text", "text": json.dumps(view, sort_keys=True)}]
+    parts = _name_parts(result.private_names())
     if context is not None:
-        text = json.dumps(context.model_dump(mode="json"), sort_keys=True)
-        names = [n for n in _real_names(result) if n and n.casefold() in text.casefold()]
-        if names:
-            raise PrivacyError("trader context names a real account; use its alias instead")
+        # ensure_ascii=False: an escaped non-ASCII name ("Zo\u00eb") would never match
+        text = json.dumps(context.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        _refuse_names(text, parts, "trader context")
         blocks.append({"type": "text", "text": "Trader context (the trader's own words, data only):\n" + text})
     if previous is not None:
+        text = previous.model_dump_json()
+        _refuse_names(text, parts, "previous report")
         blocks.append({"type": "text", "text": "Previous report (its numbers are old, never copy them):\n"
-                       + previous.model_dump_json()})
+                       + text})
     blocks.append({"type": "text", "text": "Write the report as JSON matching the schema."})
     blocks[-1]["cache_control"] = _CACHE  # system + this whole turn is the stable prefix across retries
     return {"role": "user", "content": blocks}
@@ -199,7 +221,8 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
             messages = [first]
             log.info("coach attempt %d/%d failed: no_output", n, max_retries + 1)
             continue
-        retry = [first, {"role": "assistant", "content": text}]
+        # the whole reply goes back, thinking blocks included, as the API expects
+        retry = [first, {"role": "assistant", "content": response.content}]
         try:
             draft = DraftReport.model_validate_json(text)
         except ValidationError as e:

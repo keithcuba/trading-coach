@@ -392,6 +392,12 @@ class EngineResult(BaseModel):
         """The full result (real account names and decision ids kept) as deterministic JSON."""
         return self.model_dump_json(indent=2)
 
+    def private_names(self) -> set[str]:
+        """Every real account name the result holds (accounts, open positions,
+        warnings): what llm_view() and the coach writer must never send."""
+        names = {a.account for a in self.accounts} | {p.account for p in self.open_positions}
+        return names | {w.account for w in self.warnings if w.account}
+
     def llm_view(self) -> dict[str, Any]:
         """JSON-safe summary for the coach: registry and sections, accounts aliased, no
         decision/trade ids, reasons, file names or raw fills.
@@ -416,8 +422,7 @@ class EngineResult(BaseModel):
             "warnings": [w.text() for w in self.warnings],
             "fields": {fid: f.model_dump(mode="json") for fid, f in self.registry.fields.items()},
         }
-        names = {a.account for a in self.accounts} | {p.account for p in self.open_positions}
-        names |= {w.account for w in self.warnings if w.account}
+        names = self.private_names()
         decision_ids = {i for s in self.segments for i in s.decision_ids}
         # decision ids first: each one holds an account name, and the error names the kind
         _check_private(view, [
