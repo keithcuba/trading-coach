@@ -157,8 +157,8 @@ def test_bare_digit_cases(big, text, bad):
     "One of your windows lost {find.2.net}; no one window made it back.",
     "You kept doubling down on losers.",
     "Your third trade and your first trade differ.",  # ordinals are allowed (controller ruling)
-    "Each one of them lost; the one that won was your first.",
-    "Treat one another's losses the same; any one window can hurt.",
+    "Each one of them lost; the one you won was your first.",
+    "Treat one another's losses the same.",
     "Someone, anyone, everyone: no one trade decides it.",
     "{seg.time.0930-0940.net} in the opening minutes.",
     # fix round 2: pronoun and idiom uses of "one"
@@ -171,6 +171,21 @@ def test_bare_digit_cases(big, text, bad):
     "Respect one's own limit.",
     "Review them one by one.",
     "Try a one-on-one review of {find.2.net}.",
+    # fix round 3: "one" after this/that/which/the/each/any is exempt only before the end,
+    # punctuation or an allowlisted verb; "One day" only at a sentence start
+    "One day you will see it.",
+    "You lost {core.net}. One day you will see it.",
+    "Which one was it? One day, you will know.",
+    "This one is the worst.",
+    "That one costs the most.",
+    "The one I mean is {find.2.net}.",
+    "Each one hurts.",
+    "Any one would do.",
+    "This one, not that one.",
+    "That one stood out; this one helped.",
+    "One by one, they added up.",
+    "It was a one-off.",
+    "No one window made it back.",
 ])
 def test_fixed_labels_and_non_numbers_pass(big, text):
     assert check(_draft(headline=text), big) == []
@@ -180,10 +195,30 @@ def test_fixed_labels_and_non_numbers_pass(big, text):
     ("Pick one thing.", ["one"]),
     ("Stop after one loss.", ["one"]),
     ("Try one day a week.", ["one"]),
+    # fix round 3: a pronoun label must not swallow a real count after it
+    ("Do this one trade only.", ["one"]),
+    ("Take that one more trade.", ["one"]),
+    ("This one day a week, rest.", ["one"]),
+    ("Skip this one loss.", ["one"]),
+    ("Tell me which one trade hurt.", ["one"]),
+    ("Stop after one day, not a week.", ["one"]),
+    ("Limit it to one day, then stop.", ["one"]),
+    ("No more than one day, per week.", ["one"]),
+    ("Go one by one trade.", ["one"]),
+    ("Review them one by one each morning.", ["one"]),
+    ("Any one window can hurt.", ["one"]),
+    ("The one that won was your first.", ["one"]),
+    ("One day a week, rest.", ["One"]),
+    ("One day per week is enough.", ["One"]),
+    ("One day each week is enough.", ["One"]),
+    ("One day of rest helps.", ["One"]),
+    ("Rest. One day a week.", ["One"]),
+    ("Do this one-trade drill.", ["one"]),
 ])
 def test_count_uses_of_one_still_flag(big, text, bad):
     vs = check(_draft(headline=text), big)
     assert [v.code for v in vs] == ["bare_digit"]
+    assert f"'{bad[0]}'" in vs[0].detail
 
 
 def test_fixed_label_matches_whole_phrase_only(big):

@@ -11,8 +11,9 @@ Codes:
   A ref-shaped token that can't be a field id, such as `{5.0}`, is one too.
 - bare_digit: a digit, any other numeral character (½ Ⅲ ₂ ²), or a number word
   ("one", "three", "half"), outside `{}`, other than inside a fixed label from
-  banned_language.yaml ("next 100 trades", "1R", "no one"). Ordinals ("third
-  trade") are allowed.
+  banned_language.yaml ("next 100 trades", "1R", "no one", and the one_labels
+  that exempt "this one" or "One day" only when no count can follow). Ordinals
+  ("third trade") are allowed.
 - rule_on_too_early: a playbook rule's based_on names a too-early finding or sim,
   or the rule's own sim is too early (reported at playbook[i].rule when based_on
   does not cite it).
@@ -98,11 +99,16 @@ def _language() -> _Language:
     raw = yaml.safe_load(files("coach_engine.coach").joinpath("banned_language.yaml").read_text("utf-8"))
     # longest label first, so "next 100 trades" wins over "next 100"
     labels = sorted(raw["fixed_labels"], key=lambda s: (-len(s), s))
+    # "one" labels that look ahead at the next word: see one_labels in the YAML
+    one_end = r"\s*(?:$|[^\w\s-])"
+    one_labels = [x.replace("{end}", one_end).replace("{followers}", "|".join(raw["one_followers"]))
+                  for x in raw["one_labels"]]
     instruments = "|".join(raw["instruments"])
     digits = r"\d+(?:[.,:]\d+)*(?:%|[A-Za-z]+)?"
     return _Language(
         fixed_labels=re.compile(
-            rf"(?<![\w.])(?:{'|'.join(re.escape(x) for x in labels)})(?![\w])", re.IGNORECASE),
+            rf"(?<![\w.])(?:{'|'.join([*(re.escape(x) for x in labels), *one_labels])})(?![\w])",
+            re.IGNORECASE),
         numbers=re.compile(rf"(?<![\w.]){digits}|\d+|{_numeral_class()}"
                            rf"|(?<!\w)(?:{'|'.join(raw['number_words'])})(?!\w)", re.IGNORECASE),
         market=_bounded([m.replace("{instruments}", instruments) for m in raw["market_language"]]),

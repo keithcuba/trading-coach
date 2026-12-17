@@ -25,23 +25,38 @@ fixed_labels:
   - "double down"
   - "doubled down"
   - "doubling down"
-  # "one" as a pronoun, not a count
+  # "one" as a pronoun or idiom, not a count. Whole phrases only; anything with a
+  # noun after it that must still flag ("this one trade") is in one_labels below.
   - "no one"
   - "one of"
-  - "the one"
-  - "each one"
-  - "any one"
   - "one another"
-  - "this one"
-  - "that one"
-  - "which one"
   - "at one point"
-  - "one by one"
   - "one-off"
   - "one-on-one"
   - "one's"
-  # sentence-initial only: "One day, ..." (a count like "one day a week" still flags)
-  - "One day,"
+
+# Labels for "one" that depend on what comes after it: Python regexes, matched
+# case-insensitively like fixed_labels (not preceded by a word character or ".",
+# not followed by a word character). Controller ruling: fail closed. A false
+# positive only makes the writer rephrase; a false negative shows the trader an
+# invented number. So a label holds only when the words after it can't be a count:
+#   {end}       end of text, or punctuation other than "-" ("this one-trade" flags)
+#   {followers} one of one_followers, a verb or subject that ends the noun phrase
+one_labels:
+  # "This one cost you", "Which one?"; not "this one trade", "that one more trade",
+  # "any one window"
+  - '(?:this|that|which|the|each|any) one(?={end}|\s+(?:{followers})\b)'
+  # "One day you will", "It was. One day, ..." at a sentence start only, and not
+  # "One day a week / per week / each week / of rest" (counts); mid-sentence
+  # "stop after one day, not a week" flags
+  - '(?:(?<![\s\S])|(?<=[.!?] )|(?<=[.!?]\n))one day(?!,?\s+(?:a|an|per|each|every|of)\b)(?=,|\s+\w)'
+  # "Review them one by one." but not "one by one trade" or "one by one each morning"
+  - 'one by one(?={end})'
+
+# Words after "this/that/which/the/each/any one" that keep it a pronoun.
+one_followers: [is, was, cost, costs, hurt, hurts, matters, mattered, did, does, stands, stood,
+                helped, helps, worked, works, made, makes, had, has, will, would, can, could,
+                should, you, I, we]
 
 # Number words are numbers the model invented, the same as digits (bare_digit).
 # "one" is a number word too ("stop after one loss"); its pronoun uses are the
