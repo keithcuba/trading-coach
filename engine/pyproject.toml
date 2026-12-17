@@ -1,0 +1,26 @@
+[project]
+name = "coach-engine"
+version = "0.1.0"
+description = "Deterministic stats engine for the futures trading coach"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "pydantic>=2.7",
+    "tzdata>=2024.1",
+]
+
+[project.scripts]
+coach-engine = "coach_engine.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/coach_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
