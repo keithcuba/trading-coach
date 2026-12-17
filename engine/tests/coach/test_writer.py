@@ -54,17 +54,45 @@ def _reply(text: str | None, stop_reason: str = "end_turn"):
                            if stop_reason == "refusal" else None)
 
 
+class _FakeStream:
+    """What `with client.messages.stream(...) as stream` yields: get_final_message() only."""
+
+    def __init__(self, message):
+        self._message = message
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+        return False
+
+    def get_final_message(self):
+        assert not self.closed, "get_final_message() called outside the stream's context"
+        return self._message
+
+
 class FakeClient:
-    """Stands in for anthropic.Anthropic(): client.messages.create(**kw) records kw."""
+    """Stands in for anthropic.Anthropic(): client.messages.stream(**kw) records kw.
+
+    create() fails the test: the writer must take the streaming path.
+    """
 
     def __init__(self, replies):
         self.replies = list(replies)
         self.requests: list[dict] = []
+        self.streams: list[_FakeStream] = []
         self.messages = self
 
-    def create(self, **kwargs):
+    def stream(self, **kwargs):
         self.requests.append(deepcopy(kwargs))
-        return self.replies.pop(0)
+        s = _FakeStream(self.replies.pop(0))
+        self.streams.append(s)
+        return s
+
+    def create(self, **kwargs):
+        raise AssertionError("non-streaming messages.create() used; the writer must stream")
 
 
 @pytest.fixture(autouse=True)
@@ -155,8 +183,10 @@ def test_request_uses_structured_outputs_not_a_forced_tool(result):
     assert req["output_config"] == {"effort": "high",
                                     "format": {"type": "json_schema", "schema": draft_report_json_schema()}}
     assert req["thinking"] == {"type": "adaptive"}
-    assert 8000 <= req["max_tokens"] <= 32000
-    assert "stream" not in req
+    assert req["max_tokens"] >= 64000  # thinking counts toward it at effort high
+    assert "stream" not in req  # messages.stream() sets it itself
+    # streamed through the context-manager helper, which was closed after the final message
+    assert len(client.streams) == 1 and client.streams[0].closed
     # stable system prompt first, marked for prompt caching
     assert req["system"] == [{"type": "text", "text": system_prompt(),
                               "cache_control": {"type": "ephemeral"}}]
@@ -266,6 +296,32 @@ def test_sdk_not_needed_with_an_injected_client(result, monkeypatch):
                       ResolvedReport)
 
 
+def _sse(model: str, text: str) -> bytes:
+    """A streamed Messages reply (thinking block, then the text in two deltas), as SSE."""
+    half = len(text) // 2
+    events = [
+        ("message_start", {"type": "message_start", "message": {
+            "id": "msg_test", "type": "message", "role": "assistant", "model": model, "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+                                 "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                 "delta": {"type": "signature_delta", "signature": "sig"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("content_block_start", {"type": "content_block_start", "index": 1,
+                                 "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                 "delta": {"type": "text_delta", "text": text[:half]}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                 "delta": {"type": "text_delta", "text": text[half:]}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                           "usage": {"output_tokens": 2}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
 def test_real_sdk_request_over_a_mock_transport(result, monkeypatch):
     # The actual anthropic SDK builds and sends the request; a mock transport answers.
     # No network: checks the kwargs are ones the SDK accepts and that its reply parses.
@@ -276,12 +332,8 @@ def test_real_sdk_request_over_a_mock_transport(result, monkeypatch):
     def handler(request):
         body = json.loads(request.content)
         bodies.append(body)
-        return httpx2.Response(200, json={
-            "id": "msg_test", "type": "message", "role": "assistant", "model": body["model"],
-            "content": [{"type": "thinking", "thinking": "", "signature": "sig"},
-                        {"type": "text", "text": _clean_json()}],
-            "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": {"input_tokens": 1, "output_tokens": 1}})
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               content=_sse(body["model"], _clean_json()))
 
     real = anthropic.Anthropic
 
@@ -296,6 +348,9 @@ def test_real_sdk_request_over_a_mock_transport(result, monkeypatch):
     assert len(bodies) == 1
     body = bodies[0]
     assert body["model"] == "claude-opus-5-5"
+    assert body["stream"] is True
+    assert body["max_tokens"] >= 64000
+    assert body["thinking"] == {"type": "adaptive"}
     assert body["output_config"]["format"]["type"] == "json_schema"
     assert body["output_config"]["effort"] == "high"
     assert "tool_choice" not in body and "tools" not in body

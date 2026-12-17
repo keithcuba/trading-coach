@@ -14,6 +14,10 @@ returns a draft that check() hasn't passed.
 Privacy: only llm_view() leaves the engine. The trader's context is refused
 (PrivacyError) if it names a real account. Logs carry counts and codes only.
 
+Each call streams (client.messages.stream(...) as a context manager, then
+get_final_message()) so max_tokens can leave room for high-effort thinking; the SDK
+refuses a non-streaming request that large.
+
 Errors from the API itself (network, rate limit, a 400) are not attempts: the SDK
 retries what can be retried and the rest propagate to the caller.
 """
@@ -39,7 +43,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-opus-5-5"
 MODEL_ENV = "COACH_MODEL"
-MAX_TOKENS = 16000  # thinking counts toward it; sized for a non-streaming call
+MAX_TOKENS = 64000  # thinking counts toward it at effort high; streamed, so the SDK allows it
 EFFORT = "high"
 _CACHE = {"type": "ephemeral"}
 
@@ -168,7 +172,8 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
     """Write, check and resolve a report; HeldReport if no attempt passes.
 
     model: explicit, else env COACH_MODEL, else DEFAULT_MODEL. client: anything with
-    messages.create(**kwargs) like anthropic.Anthropic(); created lazily if None.
+    messages.stream(**kwargs) -> context manager with get_final_message(), like
+    anthropic.Anthropic(); created lazily if None.
     """
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
@@ -179,7 +184,8 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
     messages: list[dict[str, Any]] = [first]
     attempts: list[Attempt] = []
     for n in range(1, max_retries + 2):
-        response = client.messages.create(**_request(model, messages))
+        with client.messages.stream(**_request(model, messages)) as stream:
+            response = stream.get_final_message()
         stop = getattr(response, "stop_reason", None)
         if stop in ("refusal", "max_tokens"):
             # a refused or cut-off reply is never parsed; retry the original request
