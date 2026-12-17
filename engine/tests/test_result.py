@@ -622,7 +622,11 @@ def test_no_decisions_is_a_clear_error():
         analyze(fills, infos(ACCT, kind="sim"))
 
 
-def test_multi_root_core_has_no_points_but_root_segments_do():
+def test_multi_root_core_has_no_points_but_root_segments_do(monkeypatch):
+    # 12 decisions is level new, which shows strong segments only; this test is about
+    # the root cuts themselves, so it runs at the full (experienced) level
+    import coach_engine.result as result_mod
+    monkeypatch.setattr(result_mod, "NEW_TRADER_N", 0)
     mes = make_fills([[4, -2, -3, 1]] * 2)
     mnq = make_fills([[-4, 5]] * 2, symbol="MNQ 03-26")
     for f in mnq:

@@ -37,7 +37,13 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field as PydField, model_validator
 
-from coach_engine.coach.starter import STARTER_METRIC, finding_labels, starter_rules, starter_target
+from coach_engine.coach.starter import (
+    STARTER_METRIC,
+    hidden_labels,
+    shown_labels,
+    starter_rules,
+    starter_target,
+)
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.decisions import group_decisions
 from coach_engine.drawdown import account_drawdown
@@ -379,7 +385,7 @@ class EngineResult(BaseModel):
     open_positions: list[OpenPositionOut]
     warnings: list[WarningItem]
     registry: FieldRegistry
-    starter: list[StarterRuleOut] = PydField(default_factory=list)  # level new with a stated stop only
+    starter: list[StarterRuleOut] = PydField(default_factory=list)  # level new only
     fill_ids: list[str] = PydField(default_factory=list)  # for the app and llm_view()'s check only
 
     def to_json(self) -> str:
@@ -637,21 +643,29 @@ def analyze(
     n_cuts = sum(eligible)
     # n_cuts is at least 1 whenever any cut has two comparable keys; a tiny history
     # can have none, and confidence() still needs a positive count
-    segments = [_seg_out(s, ds, max(n_cuts, 1)) for s in raw_segments]
-    sims_raw = simulate_rules(ds, r_map, raw_segments)
-    sims = [_sim_out(s) for s in sims_raw]
+    all_segments = [_seg_out(s, ds, max(n_cuts, 1)) for s in raw_segments]
     level = _level(len(ds), level_hint)
+    # Level new shows strong evidence only (spec 9.6): sims and segments with a label
+    # this level hides are dropped, so neither the registry nor llm_view() holds them
+    # and targets are not built from them. Too-early segments stay: not_sure_yet cites
+    # them. Other levels hide nothing and keep everything.
+    shown = shown_labels(level)
+    strict = bool(hidden_labels(level))
+    sims_raw = [s for s in simulate_rules(ds, r_map, raw_segments)
+                if not strict or s.confidence.label in shown]
+    sims = [_sim_out(s) for s in sims_raw]
+    segments = [s for s in all_segments
+                if not strict or s.confidence.label in shown or s.confidence.label == "too_early"]
     stated_primary = (stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None
-    # the starter plan (level new) needs the trader's own stop on the primary root
-    starter = starter_rules(stated_primary) if level == "new" and stated_primary is not None else []
+    # the starter plan (level new); its daily stop needs the trader's own stop on the primary root
+    starter = starter_rules(stated_primary) if level == "new" else []
     candidates = target_candidates(core, sims_raw) + ([starter_target(starter)] if starter else [])
     targets = [
         TargetOut(ref=f"target.{safe_token(t.metric_id)}", metric_id=t.metric_id, baseline=t.baseline,
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
         for t in candidates
     ]
-    pool = [s for s, ok in zip(segments, eligible, strict=True) if ok]
-    shown = finding_labels(level)  # level new: strong only (spec 9.6)
+    pool = [s for s, ok in zip(all_segments, eligible, strict=True) if ok]
     findings = _ranked([s for s in pool if s.confidence.label in shown], "find", len(ds), core.net)
     unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure", len(ds), core.net)
 
@@ -689,10 +703,10 @@ def analyze(
             "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
         for root, x in r_info.items() if x.source == "none"
     ]
-    if level == "new" and not starter:
+    if level == "new" and stated_primary is None:
         warnings.append(WarningItem(message=(
-            f"no stated stop on {primary}, so there is no starter plan: the starter rules' daily "
-            "stop is set in R from the trader's own stop, and the engine never sets one.")))
+            f"no stated stop on {primary}, so the starter plan has no daily stop: it is set in R "
+            "from the trader's own stop, and the engine never sets one. State a stop to add it.")))
     warnings += [
         WarningItem(account=a, message="sim account: left out of trader-level stats; "
                                        "its own figures are still listed per account.")

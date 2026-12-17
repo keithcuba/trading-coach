@@ -26,9 +26,15 @@ Codes:
   (ids.sim_ref(rule)), the only evidence for that exact spec.
 - rule_sim_mismatch: based_on cites a sim, or a starter rule, of a different rule
   than the spec.
-- finding_not_strong: at level new, a finding or based_on finding whose label is
-  not one coach.starter.finding_labels allows ("strong" only, §9.6). analyze()
-  already keeps only those; this catches a result that holds others anyway.
+- finding_not_strong: at level new, a finding, based_on finding or cited find.*
+  field whose label coach.starter.shown_labels hides there ("strong" only, §9.6).
+- evidence_not_strong: at level new, a sim or segment the draft relies on whose
+  label is not "strong": a playbook rule on such a sim, a based_on sim, any ref
+  (prose, where_you_stand, cost, confidence_from) into such a sim or segment, or a
+  next_100 target whose inputs come from one. Too-early segments are exempt (they
+  are not_sure_yet material at every level); a too-early or "none" sim in a rule
+  keeps its own code. analyze() already drops all of these at level new; this
+  catches a result that holds them anyway.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
 - market_language: prose that reads as a market call or trade signal.
 - finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
@@ -63,7 +69,7 @@ from pydantic import BaseModel, ConfigDict
 
 from coach_engine.coach.resolve import UnknownRefError, lookup, require_prefix
 from coach_engine.coach.schema import REF_TOKEN, DraftReport
-from coach_engine.coach.starter import finding_labels
+from coach_engine.coach.starter import hidden_labels, shown_labels
 from coach_engine.ids import sim_ref, starter_ref
 from coach_engine.result import EngineResult
 
@@ -71,6 +77,7 @@ Code = Literal[
     "unknown_ref", "bare_digit", "rule_on_too_early", "rule_on_no_effect", "banned_rule_kind",
     "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
     "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch", "finding_not_strong",
+    "evidence_not_strong",
 ]
 
 
@@ -152,6 +159,8 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         for ref in REF_TOKEN.findall(text):
             if not known(ref):
                 add("unknown_ref", path, f"{{{ref}}} is not a field in the engine result")
+            else:
+                strength(path, ref)
         plain = REF_TOKEN.sub(" ", text)
         unlabelled = lang.fixed_labels.sub(" ", plain)
         for m in lang.numbers.finditer(unlabelled):
@@ -165,11 +174,44 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                                           "which the coach never gives")
 
     findings = {f.ref: f.confidence.label for f in result.findings}
-    # labels a finding may have at any level but not at this one (worth_testing at level
+    # labels a finding may have at some level but not at this one (worth_testing at level
     # new); too_early and none have codes of their own
-    hidden = finding_labels("experienced") - finding_labels(result.meta.level)
+    hidden = hidden_labels(result.meta.level)
+    shown = shown_labels(result.meta.level)
+    strict = bool(hidden)  # level new: strong evidence only
     starters = {s.ref for s in result.starter}
     sims = {s.ref: s.confidence.label for s in result.sims}
+    # the evidence each ref prefix belongs to: (kind, label)
+    owners: dict[str, tuple[str, str]] = {
+        **{s.ref: ("seg", s.confidence.label) for s in result.segments},
+        **{r: ("sim", lab) for r, lab in sims.items()},
+        **{r: ("find", lab) for r, lab in findings.items()},
+    }
+
+    def owner(ref: str) -> tuple[str, str, str] | None:
+        """The finding, sim or segment ref belongs to (longest matching prefix)."""
+        parts = ref.split(".")
+        for k in range(len(parts), 1, -1):
+            pre = ".".join(parts[:k])
+            if pre in owners:
+                return (pre, *owners[pre])
+        return None
+
+    def strength(path: str, ref: str) -> None:
+        """At level new, flag a ref into a finding, sim or segment that is not strong."""
+        if not strict:
+            return
+        o = owner(ref)
+        if o is None:
+            return
+        pre, kind, label = o
+        if kind == "find":
+            if label in hidden:
+                add("finding_not_strong", path, f"{{{ref}}} is from {pre}, which is not strong; a new "
+                                                "trader's report shows strong findings only")
+        elif label not in shown and not (kind == "seg" and label == "too_early"):
+            add("evidence_not_strong", path, f"{{{ref}}} is from {pre}, which is not strong; a new "
+                                             "trader's report cites strong evidence only")
     unsure = {u.ref for u in result.not_sure_yet}
     targets = {t.ref for t in result.targets}
 
@@ -177,6 +219,8 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     for i, ref in enumerate(draft.where_you_stand):
         if not known(ref):
             add("unknown_ref", f"where_you_stand[{i}]", f"{ref} is not a field in the engine result")
+        else:
+            strength(f"where_you_stand[{i}]", ref)
 
     for i, f in enumerate(draft.findings):
         p = f"findings[{i}]"
@@ -190,6 +234,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         if not known(f.cost):
             add("unknown_ref", f"{p}.cost", f"{f.cost} is not a field in the engine result")
         else:
+            strength(f"{p}.cost", f.cost)
             fld = lookup(fields, f.cost)
             if fld.kind != "usd":
                 add("cost_not_a_loss", f"{p}.cost", f"{f.cost} is a {fld.kind} field; cost must be a usd "
@@ -202,6 +247,8 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         except UnknownRefError:
             add("unknown_ref", f"{p}.confidence_from", f"{f.confidence_from} is not a group of fields "
                                                         "in the engine result")
+        else:
+            strength(f"{p}.confidence_from", f.confidence_from)
 
     for i, r in enumerate(draft.playbook):
         p = f"playbook[{i}]"
@@ -220,6 +267,9 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             elif sims[own] == "none":
                 add("rule_on_no_effect", f"{p}.rule", f"{own}, the rule's own sim, has no effect worth "
                                                        "proposing; it can't be a rule")
+            elif strict and sims[own] not in shown:
+                add("evidence_not_strong", f"{p}.rule", f"{own}, the rule's own sim, is not strong; a "
+                                                         "new trader's playbook uses strong sims only")
         prose(f"{p}.why", r.why)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
@@ -247,6 +297,9 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                 add("rule_on_too_early", bp, f"{ref} is too early to say; it can't support a rule")
             elif label == "none":
                 add("rule_on_no_effect", bp, f"{ref} has no effect worth proposing; it can't support a rule")
+            elif strict and ref.startswith("sim.") and label not in shown:
+                add("evidence_not_strong", bp, f"{ref} is not strong; a new trader's playbook "
+                                               "uses strong sims only")
             if ref.startswith("sim.") and ref != own:
                 add("rule_sim_mismatch", bp, f"{ref} is a different rule's sim; the rule {r.rule.id} "
                                              f"can only cite {own}")
@@ -258,6 +311,10 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         if t.target_id not in targets:
             add("target_not_in_candidates", f"{p}.target_id",
                 f"{t.target_id} is not one of the engine's target candidates")
+        else:
+            tgt = next(x for x in result.targets if x.ref == t.target_id)
+            for fid in tgt.inputs.values():
+                strength(f"{p}.target_id", fid)
         prose(f"{p}.why", t.why)
 
     for i, u in enumerate(draft.not_sure_yet):

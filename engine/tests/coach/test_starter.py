@@ -1,6 +1,7 @@
 """New-trader starter plan (§9.6): fixed starter rules, a "first 50 trades" goal,
 and only strong findings at level "new". Synthetic fixtures only."""
 
+import json
 from decimal import Decimal as D
 
 import pytest
@@ -9,27 +10,56 @@ from test_result import ACCT, COPY, infos, make_fills, pattern_days
 import coach_engine.result as result_mod
 from coach_engine.coach.checker import check
 from coach_engine.coach.schema import DraftReport
-from coach_engine.coach.starter import STARTER_TRADES, finding_labels, starter_rules
+from coach_engine.coach.starter import (
+    STARTER_TRADES,
+    hidden_labels,
+    shown_labels,
+    starter_rules,
+)
+from coach_engine.ids import sim_ref
 from coach_engine.result import EngineResult, analyze
 from coach_engine.simulate import CapPerDay, DailyStop, MaxSize
 
 STOP = {"MES": D(4)}
 
 
+WEAK_SIM = "sim.cap_per_day.1"  # strong in the fixture; downgraded to worth_testing
+
+
+_REAL_CONFIDENCE = result_mod.confidence
+_REAL_SIMULATE = result_mod.simulate_rules
+
+
+def _downgraded(seg, ds, n_cuts):
+    c = _REAL_CONFIDENCE(seg, ds, n_cuts)
+    if seg.cut == "time" and c.label == "strong":
+        return c.model_copy(update={"label": "worth_testing"})
+    return c
+
+
+def _sims_downgraded(*a, **kw):
+    out = []
+    for s in _REAL_SIMULATE(*a, **kw):
+        if sim_ref(s.rule) == WEAK_SIM:
+            assert s.confidence.label == "strong", "fixture expects a strong cap_per_day.1"
+            s = s.model_copy(update={"confidence": s.confidence.model_copy(update={"label": "worth_testing"})})
+        out.append(s)
+    return out
+
+
+def _downgrade(mp: pytest.MonkeyPatch) -> None:
+    """Time-of-day segments and WEAK_SIM become worth_testing."""
+    mp.setattr(result_mod, "confidence", _downgraded)
+    mp.setattr(result_mod, "simulate_rules", _sims_downgraded)
+
+
 @pytest.fixture(scope="module")
 def mixed_labels():
-    """Run analyze with the time-of-day segments downgraded to worth_testing, so the
-    fixture has both strong (nth, ...) and worth_testing (time) findings."""
-    real = result_mod.confidence
-
-    def downgraded(seg, ds, n_cuts):
-        c = real(seg, ds, n_cuts)
-        if seg.cut == "time" and c.label == "strong":
-            return c.model_copy(update={"label": "worth_testing"})
-        return c
-
+    """Run analyze with the time-of-day segments and WEAK_SIM downgraded to
+    worth_testing, so the fixture has both strong (nth, ...) and worth_testing (time)
+    findings and segments, and strong and worth_testing sims."""
     mp = pytest.MonkeyPatch()
-    mp.setattr(result_mod, "confidence", downgraded)
+    _downgrade(mp)
     try:
         def run(**kw) -> EngineResult:
             return analyze(make_fills(pattern_days(), accounts=(ACCT, COPY)), infos(ACCT, COPY), **kw)
@@ -56,8 +86,9 @@ def test_new_level_report_only_strong_findings(mixed_labels):
     find_labels = {k: v["value"] for k, v in view["fields"].items()
                    if k.startswith("find.") and k.endswith(".confidence.label")}
     assert find_labels and set(find_labels.values()) == {"strong"}
-    assert finding_labels("new") == {"strong"}
-    assert finding_labels("experienced") == {"strong", "worth_testing"}
+    assert shown_labels("new") == {"strong"}
+    assert shown_labels("experienced") == {"strong", "worth_testing"}
+    assert hidden_labels("new") == {"worth_testing"} and hidden_labels("experienced") == set()
 
 
 def test_starter_rules_present(mixed_labels):
@@ -90,28 +121,105 @@ def test_first_50_target_present(mixed_labels):
 
 # --- controller's extra tests -------------------------------------------------
 
-@pytest.mark.parametrize("bad", [None, D(0), D(-1), D("-0.25")])
+@pytest.mark.parametrize("bad", [D(0), D(-1), D("-0.25"), D("NaN"), D("Infinity"), 4, 4.0])
 def test_starter_rules_need_a_positive_stated_stop(bad):
     with pytest.raises(ValueError, match="stated stop"):
         starter_rules(bad)
 
 
-def test_non_new_levels_unchanged(mixed_labels):
+def test_starter_rules_without_a_stated_stop_leave_out_the_daily_stop_only():
+    assert starter_rules(None) == [MaxSize(n=1), CapPerDay(n=2)]
+
+
+def _hidden_at_new(exp: EngineResult) -> list[str]:
+    """Refs of the sims and segments level new must not show: not strong (too-early
+    segments stay, for not_sure_yet)."""
+    return ([s.ref for s in exp.sims if s.confidence.label != "strong"]
+            + [s.ref for s in exp.segments if s.confidence.label not in ("strong", "too_early")])
+
+
+def test_new_level_shows_only_strong_sims_and_segments(mixed_labels):
+    new, exp = mixed_labels["new"], mixed_labels["exp"]
+    assert {s.confidence.label for s in exp.sims} >= {"strong", "worth_testing", "none"}
+    assert {s.confidence.label for s in exp.segments} >= {"strong", "worth_testing", "none"}
+    # the engine data: strong sims only; strong segments, plus too-early ones for not_sure_yet
+    assert new.sims and {s.confidence.label for s in new.sims} == {"strong"}
+    assert [s.ref for s in new.sims] == [s.ref for s in exp.sims if s.confidence.label == "strong"]
+    assert WEAK_SIM not in {s.ref for s in new.sims}
+    assert {s.confidence.label for s in new.segments} <= {"strong", "too_early"}
+    assert [s.ref for s in new.segments] == [s.ref for s in exp.segments
+                                             if s.confidence.label in ("strong", "too_early")]
+    # every finding's and not-sure-yet item's segment is still there
+    seg_refs = {s.ref for s in new.segments}
+    assert {f.seg for f in (*new.findings, *new.not_sure_yet)} <= seg_refs
+    # no target built from a hidden sim: the daily-cap target came from WEAK_SIM
+    assert "target.trades_per_day" in {t.ref for t in exp.targets}
+    assert "target.trades_per_day" not in {t.ref for t in new.targets}
+    for t in new.targets:
+        for fid in t.inputs.values():
+            assert fid in new.registry.fields, fid
+    # neither the registry nor llm_view holds any ref to a hidden sim or segment
+    hidden = _hidden_at_new(exp)
+    assert WEAK_SIM in hidden and any(h.startswith("seg.time.") for h in hidden)
+    view = new.llm_view()
+    text = json.dumps(view)
+    for ref in hidden:
+        assert not any(k == ref or k.startswith(ref + ".") for k in new.registry.fields), ref
+        assert f'"{ref}"' not in text and f'"{ref}.' not in text, ref
+    assert {s["confidence"]["label"] for s in view["sims"]} == {"strong"}
+    assert {s["confidence"]["label"] for s in view["segments"]} <= {"strong", "too_early"}
+
+
+def test_non_new_levels_unchanged(mixed_labels, monkeypatch):
     exp = mixed_labels["exp"]
     assert exp.starter == []
     assert "target.starter_trades" not in {t.ref for t in exp.targets}
     assert not any(k.startswith("starter.") for k in exp.registry.fields)
     assert exp.llm_view()["starter"] == []
     assert any(f.confidence.label == "worth_testing" for f in exp.findings)
+    # every sim and segment is kept, whatever its label, and reaches llm_view
+    view = exp.llm_view()
+    assert {s["confidence"]["label"] for s in view["sims"]} >= {"strong", "worth_testing", "none"}
+    assert {s["confidence"]["label"] for s in view["segments"]} >= {"strong", "worth_testing", "none"}
+    assert any(k.startswith(WEAK_SIM + ".") for k in exp.registry.fields)
+    # the level filter is a no-op at experienced level: with it switched off, the
+    # result is identical
+    monkeypatch.setattr(result_mod, "hidden_labels", lambda level: frozenset())
+    monkeypatch.setattr(result_mod, "shown_labels",
+                        lambda level: frozenset({"strong", "worth_testing"}))
+    _downgrade(monkeypatch)  # the fixture's labels, so both runs see the same ones
+    unfiltered = analyze(make_fills(pattern_days(), accounts=(ACCT, COPY)), infos(ACCT, COPY),
+                         stated_stop_pts=STOP)
+    assert unfiltered.to_json() == exp.to_json()
 
 
-def test_new_level_without_stated_stop_has_no_starter_plan(mixed_labels):
+def test_new_level_without_stated_stop_has_a_stop_free_starter_plan(mixed_labels):
     r = mixed_labels["new_no_stop"]
     assert r.meta.level == "new" and r.meta.r_source == "median_loss"
-    assert r.starter == []
-    assert "target.starter_trades" not in {t.ref for t in r.targets}
-    assert any("starter plan" in w.message for w in r.warnings)
+    assert r.meta.stated_stop_pts is None
+    # MaxSize(1), CapPerDay(2) and the first-50 goal; no daily stop
+    assert [s.rule for s in r.starter] == [MaxSize(n=1), CapPerDay(n=2)]
+    assert [s.ref for s in r.starter] == ["starter.max_size.1", "starter.cap_per_day.2"]
+    assert not any(k.startswith("starter.daily_stop") for k in r.registry.fields)
+    t = next(t for t in r.targets if t.ref == "target.starter_trades")
+    assert t.target == D(STARTER_TRADES)
+    assert set(t.inputs) == {"max_size", "cap_per_day"}
+    for fid in t.inputs.values():
+        assert fid in r.registry.fields, fid
+    # the warning still asks for the stop
+    stop_warnings = [w.message for w in r.warnings if "no stated stop" in w.message]
+    assert len(stop_warnings) == 1 and "daily stop" in stop_warnings[0]
+    assert "State a stop" in stop_warnings[0]
     assert {f.confidence.label for f in r.findings} == {"strong"}  # still strong only
+    assert {s.confidence.label for s in r.sims} <= {"strong"}
+
+
+def test_new_level_with_stated_stop_has_the_full_starter_plan_and_no_stop_warning(mixed_labels):
+    r = mixed_labels["new"]
+    assert [s.rule for s in r.starter] == [MaxSize(n=1), CapPerDay(n=2), DailyStop(r_multiple=D(2))]
+    t = next(t for t in r.targets if t.ref == "target.starter_trades")
+    assert set(t.inputs) == {"max_size", "cap_per_day", "daily_stop"}
+    assert not any("no stated stop" in w.message for w in r.warnings)
 
 
 def _starter_draft(**over) -> DraftReport:
@@ -146,6 +254,52 @@ def test_checker_accepts_starter_plan_at_level_new(mixed_labels):
     new = mixed_labels["new"]
     assert new.findings[0].confidence.label == "strong"
     assert check(_starter_draft(), new) == []
+
+
+def test_checker_accepts_stop_free_starter_plan_at_level_new(mixed_labels):
+    r = mixed_labels["new_no_stop"]
+    d = _starter_draft()
+    d.playbook = d.playbook[:2]
+    d.next_100[0].why = "Your first 50 trades goal: {target.starter_trades.target} trades."
+    assert check(d, r) == []
+    # the daily stop is not a starter rule here
+    codes = {(v.code, v.path) for v in check(_starter_draft(), r)}
+    assert ("unknown_ref", "playbook[2].based_on[0]") in codes
+
+
+def test_checker_flags_non_strong_sims_and_segments_at_level_new(mixed_labels):
+    exp = mixed_labels["exp"]
+    weak_seg = next(s.ref for s in exp.segments if s.confidence.label == "worth_testing")
+    none_seg = next(s.ref for s in exp.segments if s.confidence.label == "none")
+    early_seg = next(s.ref for s in exp.segments if s.confidence.label == "too_early")
+    strong_sim = next(s.ref for s in exp.sims if s.confidence.label == "strong")
+    strong_rule = next(s.rule for s in exp.sims if s.ref == strong_sim)
+    # an EngineResult at level new that still holds non-strong sims and segments
+    as_new = exp.model_copy(update={"meta": exp.meta.model_copy(update={"level": "new"})})
+    draft = DraftReport.model_validate({
+        "headline": "Your " + "{" + weak_seg + ".label} trades made {" + weak_seg + ".net}.",
+        "where_you_stand": ["core.net", f"{none_seg}.win_rate"],
+        "findings": [],
+        "playbook": [
+            {"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {" + WEAK_SIM + ".delta}.",
+             "based_on": [WEAK_SIM]},
+            {"rule": strong_rule.model_dump(mode="json"), "why": "It added {" + strong_sim + ".delta}.",
+             "based_on": [strong_sim]},
+        ],
+        "next_100": [{"target_id": "target.trades_per_day",
+                      "why": "Aim for {target.trades_per_day.target}."}],
+        "not_sure_yet": [{"segment_id": "unsure.1",
+                          "note": "Needs {unsure.1.confidence.trades_needed} more; so far {"
+                                  + early_seg + ".n}."}],
+    })
+    got = [(v.code, v.path) for v in check(draft, as_new)]
+    flagged = {p for c, p in got if c == "evidence_not_strong"}
+    assert flagged == {"headline", "where_you_stand[1]", "playbook[0].why",
+                       "playbook[0].based_on[0]", "next_100[0].target_id"}, got
+    # the strong sim's rule and the too-early segment in not_sure_yet are fine
+    assert not any(p.startswith(("playbook[1]", "not_sure_yet")) for _, p in got), got
+    # the same draft at level experienced has no such violation
+    assert not any(v.code == "evidence_not_strong" for v in check(draft, exp))
 
 
 def test_checker_rejects_starter_refs_without_a_starter_plan(mixed_labels):
