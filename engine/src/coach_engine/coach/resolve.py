@@ -9,14 +9,20 @@ Display rules (rounding is ROUND_HALF_UP on Decimal; negatives use U+2212 "−")
   ("−$1,510", "+$290"), cents below ("−$45.20", "+$7.05"); zero is "$0".
 - pct: the value is a fraction, shown x100 to one decimal ("29.9%").
 - pts: two decimals and " pt" ("3.50 pt"). ratio: two decimals and ":1" ("2.31:1").
+- num: two decimals, no unit ("3.20"). r: two decimals and "R" ("−1.00R").
 - count: integer with thousands commas.
 - time: the value is seconds (metrics.median_hold_s); "42s", "12m 34s", "1h 2m".
 - date: ISO; text: unchanged.
 A value that rounds to zero is shown without a sign.
+
+where_you_stand and each finding's cost are field ids whose numbers the trader sees:
+resolve() turns each into a ResolvedStat (id + display). A cost is shown as an
+unsigned dollar magnitude ("$1,849"), since its label already says cost.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -58,13 +64,19 @@ def _signed(r: Decimal, body: str) -> str:
     return f"{MINUS}{body}" if r < 0 else body
 
 
+def _usd_mag(v: Decimal) -> str:
+    """|v| as "$1,510" ($100 or more), "$45.20" (below) or "$0" (rounds to zero)."""
+    mag = abs(_round(v, _CENT))
+    if mag == 0:
+        return "$0"
+    return f"${_round(mag, _ONE):,.0f}" if mag >= 100 else f"${mag:,.2f}"
+
+
 def _usd(v: Decimal) -> str:
     r = _round(v, _CENT)
     if r == 0:
         return "$0"
-    mag = abs(r)
-    body = f"${_round(mag, _ONE):,.0f}" if mag >= 100 else f"${mag:,.2f}"
-    return f"{MINUS if r < 0 else '+'}{body}"
+    return f"{MINUS if r < 0 else '+'}{_usd_mag(v)}"
 
 
 def _time(v: Decimal) -> str:
@@ -97,6 +109,12 @@ def format_value(field: Field) -> str:
     if kind == "ratio":
         r = _round(d, _CENT)
         return _signed(r, f"{abs(r)}:1")
+    if kind == "num":
+        r = _round(d, _CENT)
+        return _signed(r, f"{abs(r)}")
+    if kind == "r":
+        r = _round(d, _CENT)
+        return _signed(r, f"{abs(r)}R")
     if kind == "count":
         r = _round(d, _ONE)
         return _signed(r, f"{abs(r):,.0f}")
@@ -111,11 +129,17 @@ class _Resolved(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ResolvedStat(_Resolved):
+    """A field id the trader sees as a number, with its display string."""
+    field_id: str
+    display: str
+
+
 class ResolvedFinding(_Resolved):
     finding_id: str
     title: str
     evidence: str
-    cost: str
+    cost: ResolvedStat  # display is an unsigned dollar magnitude
     confidence_from: str
 
 
@@ -138,7 +162,7 @@ class ResolvedUnsure(_Resolved):
 class ResolvedReport(_Resolved):
     """DraftReport with every prose field's refs replaced by display strings."""
     headline: str
-    where_you_stand: list[str]
+    where_you_stand: list[ResolvedStat]
     findings: list[ResolvedFinding]
     playbook: list[ResolvedRule]
     next_100: list[ResolvedTarget]
@@ -149,24 +173,44 @@ class ResolvedReport(_Resolved):
 def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     """Substitute every `{field.id}` in draft's prose with its formatted value.
 
-    Raises UnknownRefError for a ref not in result.registry. Field-id lists and ids
-    (where_you_stand, cost, confidence_from, based_on, item ids) are kept as they are.
+    where_you_stand and each finding's cost become ResolvedStats (cost must be a usd
+    field and shows as an unsigned magnitude). confidence_from is a group prefix
+    (e.g. "find.1.confidence") and is kept as an id once some registry key starts
+    with it plus ".". Raises UnknownRefError for any ref, stat, cost or prefix not in
+    result.registry. based_on and item ids are kept as they are.
     """
     fields = result.registry.fields
 
+    def lookup(ref: str) -> Field:
+        if ref not in fields:
+            raise UnknownRefError(ref)
+        return fields[ref]
+
+    def stat(ref: str) -> ResolvedStat:
+        return ResolvedStat(field_id=ref, display=format_value(lookup(ref)))
+
+    def cost(ref: str) -> ResolvedStat:
+        fld = lookup(ref)
+        if fld.kind != "usd":
+            raise ValueError(f"finding cost {ref!r} must be a usd field, not {fld.kind!r}")
+        return ResolvedStat(field_id=ref, display=_usd_mag(_dec(fld.value)))
+
+    def prefix(ref: str) -> str:
+        start = f"{ref}."
+        if not any(k.startswith(start) for k in fields):
+            raise UnknownRefError(ref)
+        return ref
+
     def sub(text: str) -> str:
-        def one(m) -> str:
-            ref = m.group(1)
-            if ref not in fields:
-                raise UnknownRefError(ref)
-            return format_value(fields[ref])
+        def one(m: re.Match[str]) -> str:
+            return format_value(lookup(m.group(1)))
         return REF_PATTERN.sub(one, text)
 
     return ResolvedReport(
         headline=sub(draft.headline),
-        where_you_stand=list(draft.where_you_stand),
+        where_you_stand=[stat(x) for x in draft.where_you_stand],
         findings=[ResolvedFinding(finding_id=x.finding_id, title=sub(x.title), evidence=sub(x.evidence),
-                                  cost=x.cost, confidence_from=x.confidence_from)
+                                  cost=cost(x.cost), confidence_from=prefix(x.confidence_from))
                   for x in draft.findings],
         playbook=[ResolvedRule(rule=x.rule, why=sub(x.why), based_on=list(x.based_on))
                   for x in draft.playbook],

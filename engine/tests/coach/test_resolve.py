@@ -5,6 +5,7 @@ import pytest
 
 from coach_engine.coach.resolve import (
     ResolvedReport,
+    ResolvedStat,
     UnknownRefError,
     format_value,
     resolve,
@@ -156,9 +157,13 @@ def test_resolve_full_report():
     fd = out.findings[0]
     assert fd.title == "Big size cost you +$290"
     assert fd.evidence == "Reward to risk 2.31:1, average loss 3.50 pt, held 12m 34s; confidence strong."
-    # ids and non-ref fields kept as they are
-    assert (fd.finding_id, fd.cost, fd.confidence_from) == ("find.1", "find.1.impact", "find.1.confidence")
-    assert out.where_you_stand == ["core.net", "core.win_rate"]
+    # ids kept; cost is resolved to an unsigned dollar magnitude (the label says cost)
+    assert (fd.finding_id, fd.confidence_from) == ("find.1", "find.1.confidence")
+    assert fd.cost == ResolvedStat(field_id="find.1.impact", display="$290")
+    assert out.where_you_stand == [
+        ResolvedStat(field_id="core.net", display=f"{M}$1,510"),
+        ResolvedStat(field_id="core.win_rate", display="29.9%"),
+    ]
     assert out.playbook[0].rule == draft.playbook[0].rule
     assert out.playbook[0].based_on == ["find.1", "sim.cap_per_day.2"]
     assert out.playbook[0].why == "Capping would have added +$45.20."
@@ -177,6 +182,108 @@ def test_text_without_refs_passes_through():
         "findings": [], "playbook": [], "next_100": [],
         "not_sure_yet": [{"segment_id": "unsure.1", "note": ""}],
     })
-    out = resolve(draft, _result({}))
+    out = resolve(draft, _result({"core.net": f(Decimal("10"), "usd")}))
     assert out.headline == "A plain headline with no numbers."
     assert out.not_sure_yet[0].note == ""
+
+
+# --- fix round 1: num and R kinds, resolved stats and cost ---------------------
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("3.2"), "3.20"),
+    (Decimal("1.954954954954954954954954955"), "1.95"),
+    (Decimal("0.7551842424"), "0.76"),
+    (Decimal("1.005"), "1.01"),  # half up
+    (Decimal("-0.5"), f"{M}0.50"),
+    (Decimal("-0.004"), "0.00"),  # rounds to zero: no sign
+    (2, "2.00"),
+])
+def test_num(value, expected):
+    assert format_value(f(value, "num")) == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("-1"), f"{M}1.00R"),
+    (Decimal("2"), "2.00R"),
+    (Decimal("1.5"), "1.50R"),
+    (Decimal("0.125"), "0.13R"),
+    (Decimal("-0.001"), "0.00R"),
+])
+def test_r(value, expected):
+    assert format_value(f(value, "r")) == expected
+
+
+@pytest.mark.parametrize("kind", ["num", "r"])
+def test_new_kinds_json_round_trip_as_decimal(kind):
+    fld = f(Decimal("1.954954954954954954954954955"), kind)
+    back = Field.model_validate_json(fld.model_dump_json())
+    assert back == fld
+    assert isinstance(back.value, Decimal)
+
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("-1849.4"), "$1,849"),
+    (Decimal("1849.4"), "$1,849"),
+    (Decimal("-45.2"), "$45.20"),
+    (Decimal("99.996"), "$100"),
+    (Decimal("0.001"), "$0"),
+])
+def test_cost_is_unsigned_dollar_magnitude(value, expected):
+    draft = _draft(cost="find.1.impact")
+    out = resolve(draft, _result({**_BASE, "find.1.impact": f(value, "usd")}))
+    assert out.findings[0].cost == ResolvedStat(field_id="find.1.impact", display=expected)
+
+
+_BASE = {
+    "core.net": f(Decimal("-1510.40"), "usd"),
+    "core.trades_per_day": f(Decimal("3.2"), "num"),
+    "find.1.impact": f(Decimal("1849"), "usd"),
+    "find.1.confidence.label": f("strong", "text"),
+    "find.1.confidence.trades_needed": f(40, "count"),
+}
+
+
+def _draft(*, stand=("core.net",), cost="find.1.impact", conf="find.1.confidence") -> DraftReport:
+    return DraftReport.model_validate({
+        "headline": "Plain.",
+        "where_you_stand": list(stand),
+        "findings": [{"finding_id": "find.1", "title": "t", "evidence": "e",
+                      "cost": cost, "confidence_from": conf}],
+        "playbook": [], "next_100": [], "not_sure_yet": [],
+    })
+
+
+def test_where_you_stand_resolves_each_stat():
+    out = resolve(_draft(stand=("core.net", "core.trades_per_day")), _result(_BASE))
+    assert out.where_you_stand == [
+        ResolvedStat(field_id="core.net", display=f"{M}$1,510"),
+        ResolvedStat(field_id="core.trades_per_day", display="3.20"),
+    ]
+
+
+def test_unknown_where_you_stand_raises():
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(_draft(stand=("core.net", "core.nett")), _result(_BASE))
+    assert exc.value.ref == "core.nett"
+
+
+def test_unknown_cost_raises():
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(_draft(cost="find.1.impactt"), _result(_BASE))
+    assert exc.value.ref == "find.1.impactt"
+
+
+def test_cost_must_be_usd():
+    with pytest.raises(ValueError, match="usd"):
+        resolve(_draft(cost="core.trades_per_day"), _result(_BASE))
+
+
+@pytest.mark.parametrize("conf", [
+    "find.2.confidence",  # no such group
+    "find.1.confidence.label",  # a leaf, not a group prefix: nothing starts with it + "."
+    "find.1.conf",  # a partial component is not a prefix
+])
+def test_unknown_confidence_from_raises(conf):
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(_draft(conf=conf), _result(_BASE))
+    assert exc.value.ref == conf

@@ -52,8 +52,9 @@ from coach_engine.targets import target_candidates
 NEW_TRADER_N = 30  # spec 9.6: "new" under about 30 decisions
 WEIGHTS = {"strong": Decimal(1), "worth_testing": Decimal("0.5")}
 
-Kind = Literal["pct", "usd", "pts", "count", "ratio", "time", "date", "text"]
-NUMERIC_KINDS = frozenset({"pct", "usd", "pts", "count", "ratio", "time"})
+# num: a plain number (trades_per_day, profit_factor); r: a multiple of 1R; ratio: reward to risk "x:1"
+Kind = Literal["pct", "usd", "pts", "count", "ratio", "num", "r", "time", "date", "text"]
+NUMERIC_KINDS = frozenset({"pct", "usd", "pts", "count", "ratio", "num", "r", "time"})
 Level = Literal["new", "experienced"]
 
 
@@ -104,13 +105,15 @@ _KINDS: dict[str, Kind] = {
     ), "usd"),
     **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
                      "stated_stop_pts"), "pts"),
-    # whole counts only; an average of counts (trades_per_day) can be fractional, so it is a ratio
+    # whole counts only; an average of counts (trades_per_day) can be fractional, so it is a num
     **dict.fromkeys((
         "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
         "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss",
     ), "count"),
-    **dict.fromkeys(("rr_achieved", "profit_factor", "r_multiple", "trades_per_day"), "ratio"),
+    "rr_achieved": "ratio",
+    **dict.fromkeys(("profit_factor", "trades_per_day"), "num"),
+    "r_multiple": "r",
     "median_hold_s": "time",
     **dict.fromkeys(("date_from", "date_to"), "date"),
     **dict.fromkeys((
@@ -556,7 +559,7 @@ def _sim_out(sim: SimResult) -> SimOut:
     )
 
 
-_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "ratio", "expectancy": "usd"}
+_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "num", "expectancy": "usd"}
 
 
 def _build_registry(r: EngineResult) -> FieldRegistry:

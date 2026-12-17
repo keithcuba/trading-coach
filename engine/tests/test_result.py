@@ -225,23 +225,27 @@ def test_kinds(big):
     assert k["core.net"] == k["core.avg_loss"] == k["meta.r_usd"] == k["find.1.impact"] == "usd"
     assert k["core.avg_win_pts"] == "pts"
     assert k["core.n"] == k["seg.nth.1.n"] == k["sim.cap_per_day.2.n_affected"] == "count"
-    assert k["core.rr_achieved"] == k["core.profit_factor"] == "ratio"
+    assert k["core.rr_achieved"] == "ratio"
+    assert k["core.profit_factor"] == "num"  # a plain multiple, not "x:1"
     assert k["core.median_hold_s"] == "time"
     assert k["meta.date_from"] == "date"
     assert k["meta.r_source"] == k["seg.nth.1.label"] == k["sim.cap_per_day.2.rule.kind"] == "text"
     assert k["target.win_rate.target"] == "pct"
-    # trades_per_day is an average of counts, so it can be fractional: a ratio, not a count
-    assert k["core.trades_per_day"] == k["seg.nth.1.trades_per_day"] == "ratio"
+    # trades_per_day is an average of counts, so it can be fractional: a plain number, not a count
+    assert k["core.trades_per_day"] == k["seg.nth.1.trades_per_day"] == "num"
     assert big.core.trades_per_day != big.core.trades_per_day.to_integral_value()
     if "target.trades_per_day.target" in k:
-        assert k["target.trades_per_day.target"] == k["target.trades_per_day.baseline"] == "ratio"
+        assert k["target.trades_per_day.target"] == k["target.trades_per_day.baseline"] == "num"
+    # a daily stop's threshold is in R
+    r_ids = [f for f in k if f.startswith("sim.daily_stop.") and f.endswith(".rule.r_multiple")]
+    assert r_ids and all(k[f] == "r" for f in r_ids)
 
 
-def test_trades_per_day_target_kind_is_ratio(big):
+def test_trades_per_day_target_kind_is_num(big):
     t = next((t for t in big.targets if t.metric_id == "trades_per_day"), None)
     assert t is not None, "fixture should produce a trades_per_day target"
-    assert big.registry.fields["target.trades_per_day.baseline"].kind == "ratio"
-    assert big.registry.fields["target.trades_per_day.target"].kind == "ratio"
+    assert big.registry.fields["target.trades_per_day.baseline"].kind == "num"
+    assert big.registry.fields["target.trades_per_day.target"].kind == "num"
 
 
 def test_every_target_input_resolves(big):
