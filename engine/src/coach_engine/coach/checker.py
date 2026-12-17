@@ -14,7 +14,8 @@ Codes:
   banned_language.yaml ("next 100 trades", "1R", "one of", and the one_labels
   that exempt "this one" or "no one" only when no count can follow; "one day"
   always flags). Ordinals
-  ("third trade") are allowed.
+  ("third trade") are allowed. Fractions and multipliers count as numbers ("a third
+  of", "doubled", "tenfold", "percent"); "double-check" does not.
 - rule_on_too_early: a playbook rule's based_on names a too-early finding or sim,
   or the rule's own sim is too early (reported at playbook[i].rule when based_on
   does not cite it).
@@ -31,9 +32,9 @@ Codes:
 - evidence_not_strong: at level new, a sim or segment the draft relies on whose
   label is not "strong": a playbook rule on such a sim, a based_on sim, any ref
   (prose, where_you_stand, cost, confidence_from) into such a sim or segment, or a
-  next_100 target whose inputs come from one. Too-early segments are exempt (they
-  are not_sure_yet material at every level); a too-early or "none" sim in a rule
-  keeps its own code. analyze() already drops all of these at level new; this
+  next_100 target whose inputs come from one. Too-early segments are exempt only
+  under not_sure_yet (its material at every level); a too-early or "none" sim in a
+  rule keeps its own code. analyze() already drops all of these at level new; this
   catches a result that holds them anyway.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
 - market_language: prose that reads as a market call or trade signal.
@@ -42,6 +43,32 @@ Codes:
 - target_not_in_candidates: a next_100 target that is not an engine candidate.
 - cost_not_a_loss: a finding's cost is not a usd field holding a loss (> 0, as
   find.N.impact is when the segment hurt): the report shows cost unsigned.
+- cost_not_own_impact: a finding's cost is not exactly its own `find.N.impact`
+  (another finding's impact, a sim's delta, core.costs...: a right number on the
+  wrong claim).
+- confidence_not_own: a finding's confidence_from is not exactly its own
+  `find.N.confidence`.
+- rule_spec_differs: a playbook rule maps to an engine sim or starter rule but its
+  spec is not that rule's, field by field (as JSON: "2.0" is not "2"), so the
+  trader would see numbers the engine never simulated.
+- signed_after_verb: a signed usd ref right after a direction word ("cost you
+  {find.1.impact}", "lost {find.2.net}"); the word says the direction, so the ref
+  must be unsigned, `{id|abs}`. direction_words / direction_fillers in the YAML.
+- verb_contradicts_sign: a usd ref (signed or not) after a loss word whose money
+  went up, or after a gain word whose money went down. A field's direction is its
+  value, except for cost-like fields (impact, costs, drawdowns, 1R in dollars, and
+  a finding's or segment's impact baseline), where a positive value is money lost.
+- abs_not_numeric: `{id|abs}` on a text or date field.
+- too_few_findings: an experienced report with no finding while the engine has at
+  least one finding that cost money (impact > 0).
+- too_many_findings: more findings than the level allows (NEW_MAX_FINDINGS at level
+  new; the schema caps every level at 5).
+- duplicate_item: the same finding, rule (by rule id), target or not-sure-yet item
+  listed twice.
+- starter_rule_missing: the engine has starter rules (level new) and the playbook
+  leaves one out (each must be there, citing its own starter ref).
+- starter_target_missing: the engine has starter rules and next_100 does not start
+  with target.starter_trades.
 
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
 starter rules (EngineResult.starter) and whose based_on cites its own starter ref
@@ -69,7 +96,7 @@ from pydantic import BaseModel, ConfigDict
 
 from coach_engine.coach.resolve import UnknownRefError, lookup, require_prefix
 from coach_engine.coach.schema import REF_TOKEN, DraftReport
-from coach_engine.coach.starter import hidden_labels, shown_labels
+from coach_engine.coach.starter import STARTER_METRIC, hidden_labels, shown_labels
 from coach_engine.ids import sim_ref, starter_ref
 from coach_engine.result import EngineResult
 
@@ -77,8 +104,18 @@ Code = Literal[
     "unknown_ref", "bare_digit", "rule_on_too_early", "rule_on_no_effect", "banned_rule_kind",
     "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
     "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch", "finding_not_strong",
-    "evidence_not_strong",
+    "evidence_not_strong", "cost_not_own_impact", "confidence_not_own", "rule_spec_differs",
+    "signed_after_verb", "verb_contradicts_sign", "abs_not_numeric", "too_few_findings",
+    "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
 ]
+
+STARTER_TARGET = f"target.{STARTER_METRIC}"
+NEW_MAX_FINDINGS = 3  # a new trader's report shows at most this many findings (plan Task 14, §9.6)
+
+# usd fields whose positive value is money lost or spent, not a gain: by last id
+# component, plus the chance baseline of a finding's or segment's impact
+_COST_LIKE = frozenset({"impact", "costs", "max_drawdown", "max_dd_eod", "max_dd_realized", "r_usd", "usd"})
+_IMPACT_OWNERS = ("find.", "seg.", "unsure.")
 
 
 class Violation(BaseModel):
@@ -98,6 +135,7 @@ class _Language:
     numbers: re.Pattern[str]  # digit runs and number words
     market: re.Pattern[str]
     banned_rules: re.Pattern[str]
+    direction: re.Pattern[str]  # a direction word, then fillers, at the end of the text before a ref
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -132,7 +170,26 @@ def _language() -> _Language:
                            rf"|(?<!\w)(?:{'|'.join(raw['number_words'])})(?!\w)", re.IGNORECASE),
         market=_bounded([m.replace("{instruments}", instruments) for m in raw["market_language"]]),
         banned_rules=_bounded(raw["banned_rule_kind"]),
+        direction=_direction(raw["direction_words"], raw["direction_fillers"]),
     )
+
+
+def _direction(words: dict[str, list[str]], fillers: list[str]) -> re.Pattern[str]:
+    def alt(xs: list[str]) -> str:  # longest first, so "gave back" wins over shorter words
+        return "|".join(sorted(xs, key=lambda x: (-len(x), x)))
+    loss = alt([w.replace(" ", r"\s+") for w in words["loss"]])
+    gain = alt([w.replace(" ", r"\s+") for w in words["gain"]])
+    return re.compile(rf"(?<!\w)(?:(?P<loss>{loss})|(?P<gain>{gain}))(?:\s+(?:{alt(fillers)}))*\s+$",
+                      re.IGNORECASE)
+
+
+def _money_direction(ref: str, value: Decimal) -> int:
+    """+1 if the usd field's value is money gained, -1 if lost, 0 if zero."""
+    parts = ref.split(".")
+    cost_like = parts[-1] in _COST_LIKE or (
+        ref.startswith(_IMPACT_OWNERS) and ".confidence.baseline." in ref)
+    sign = (value > 0) - (value < 0)
+    return -sign if cost_like else sign
 
 
 # --- the check --------------------------------------------------------------
@@ -156,11 +213,17 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         return True
 
     def prose(path: str, text: str) -> None:
-        for ref in (m.group(1) for m in REF_TOKEN.finditer(text)):
+        for m in REF_TOKEN.finditer(text):
+            ref, unsigned = m.group(1), m.group(2) is not None
             if not known(ref):
                 add("unknown_ref", path, f"{{{ref}}} is not a field in the engine result")
-            else:
-                strength(path, ref)
+                continue
+            strength(path, ref)
+            fld = lookup(fields, ref)
+            if unsigned and fld.kind in ("text", "date"):
+                add("abs_not_numeric", path, f"{{{ref}|abs}} is a {fld.kind} field; |abs is for numbers only")
+            if fld.kind == "usd":
+                money_words(path, text[:m.start()], ref, unsigned, Decimal(fld.value))  # type: ignore[arg-type]
         plain = REF_TOKEN.sub(" ", text)
         unlabelled = lang.fixed_labels.sub(" ", plain)
         for m in lang.numbers.finditer(unlabelled):
@@ -173,14 +236,30 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
                                           "which the coach never gives")
 
+    def money_words(path: str, before: str, ref: str, unsigned: bool, value: Decimal) -> None:
+        """A usd ref after a direction word: unsigned, and the word must match the money."""
+        w = lang.direction.search(before)
+        if w is None:
+            return
+        word = " ".join((w.group("loss") or w.group("gain")).split())
+        if not unsigned:
+            add("signed_after_verb", path, f"{{{ref}}} follows {word!r}, which already says the "
+                                           f"direction; write {{{ref}|abs}}, or cite the signed value "
+                                           f"on its own (\"net {{{ref}}}\")")
+        direction = _money_direction(ref, value)
+        if (w.group("loss") and direction > 0) or (w.group("gain") and direction < 0):
+            add("verb_contradicts_sign", path, f"{{{ref}}} follows {word!r}, but that money went the "
+                                               "other way; use a verb that matches its sign")
+
     findings = {f.ref: f.confidence.label for f in result.findings}
     # labels a finding may have at some level but not at this one (worth_testing at level
     # new); too_early and none have codes of their own
     hidden = hidden_labels(result.meta.level)
     shown = shown_labels(result.meta.level)
     strict = bool(hidden)  # level new: strong evidence only
-    starters = {s.ref for s in result.starter}
+    starters = {s.ref: s.rule for s in result.starter}
     sims = {s.ref: s.confidence.label for s in result.sims}
+    sim_rules = {s.ref: s.rule for s in result.sims}
     # the evidence each ref prefix belongs to: (kind, label)
     owners: dict[str, tuple[str, str]] = {
         **{s.ref: ("seg", s.confidence.label) for s in result.segments},
@@ -209,7 +288,8 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             if label in hidden:
                 add("finding_not_strong", path, f"{{{ref}}} is from {pre}, which is not strong; a new "
                                                 "trader's report shows strong findings only")
-        elif label not in shown and not (kind == "seg" and label == "too_early"):
+        elif label not in shown and not (kind == "seg" and label == "too_early"
+                                         and path.startswith("not_sure_yet[")):
             add("evidence_not_strong", path, f"{{{ref}}} is from {pre}, which is not strong; a new "
                                              "trader's report cites strong evidence only")
     unsure = {u.ref for u in result.not_sure_yet}
@@ -222,17 +302,34 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         else:
             strength(f"where_you_stand[{i}]", ref)
 
+    hurtful = [f.ref for f in result.findings
+               if known(f"{f.ref}.impact") and Decimal(fields[f"{f.ref}.impact"].value) > 0]  # type: ignore[arg-type]
+    if not strict and not draft.findings and hurtful:
+        add("too_few_findings", "findings", "an experienced trader's report needs at least one "
+                                            "finding, and the engine has findings that cost money")
+    if strict and len(draft.findings) > NEW_MAX_FINDINGS:
+        add("too_many_findings", "findings", f"{len(draft.findings)} findings; a new trader's report "
+                                             f"shows at most {NEW_MAX_FINDINGS}")
+    seen_findings: set[str] = set()
     for i, f in enumerate(draft.findings):
         p = f"findings[{i}]"
-        if f.finding_id not in findings:
+        if f.finding_id in seen_findings:
+            add("duplicate_item", f"{p}.finding_id", f"{f.finding_id} is listed more than once")
+        seen_findings.add(f.finding_id)
+        in_engine = f.finding_id in findings
+        if not in_engine:
             add("finding_not_in_engine", f"{p}.finding_id", f"{f.finding_id} is not one of the engine's findings")
         elif findings[f.finding_id] in hidden:
             add("finding_not_strong", f"{p}.finding_id", f"{f.finding_id} is not strong; a new trader's "
                                                           "report shows strong findings only")
         prose(f"{p}.title", f.title)
         prose(f"{p}.evidence", f.evidence)
+        own_cost, own_conf = f"{f.finding_id}.impact", f"{f.finding_id}.confidence"
         if not known(f.cost):
             add("unknown_ref", f"{p}.cost", f"{f.cost} is not a field in the engine result")
+        elif in_engine and f.cost != own_cost:
+            add("cost_not_own_impact", f"{p}.cost", f"{f.cost} is not this finding's impact; "
+                                                    f"cost must be exactly {own_cost}")
         else:
             strength(f"{p}.cost", f.cost)
             fld = lookup(fields, f.cost)
@@ -248,13 +345,24 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             add("unknown_ref", f"{p}.confidence_from", f"{f.confidence_from} is not a group of fields "
                                                         "in the engine result")
         else:
+            if in_engine and f.confidence_from != own_conf:
+                add("confidence_not_own", f"{p}.confidence_from", f"{f.confidence_from} is not this "
+                    f"finding's confidence; confidence_from must be exactly {own_conf}")
             strength(f"{p}.confidence_from", f.confidence_from)
 
+    seen_rules: set[str] = set()
     for i, r in enumerate(draft.playbook):
         p = f"playbook[{i}]"
         own = sim_ref(r.rule)
         own_starter = starter_ref(r.rule)
+        if r.rule.id in seen_rules:
+            add("duplicate_item", f"{p}.rule", f"the rule {r.rule.id} is listed more than once")
+        seen_rules.add(r.rule.id)
         is_starter = own_starter in starters and own_starter in r.based_on
+        engine_rule = starters[own_starter] if is_starter else sim_rules.get(own)
+        if engine_rule is not None and r.rule.model_dump(mode="json") != engine_rule.model_dump(mode="json"):
+            add("rule_spec_differs", f"{p}.rule", f"the rule's spec is not the engine's "
+                f"{own_starter if is_starter else own} spec; copy that rule exactly, every field as written")
         if is_starter:
             pass  # a fixed starter default: no sim behind it, and none needed
         elif own not in sims:
@@ -306,8 +414,22 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         if not is_starter and own in sims and own not in r.based_on:
             add("rule_sim_not_cited", f"{p}.based_on", f"based_on must cite {own}, the sim of this exact rule")
 
+    if starters:
+        cited = {starter_ref(r.rule) for r in draft.playbook if starter_ref(r.rule) in r.based_on}
+        for ref in starters:
+            if ref not in cited:
+                add("starter_rule_missing", "playbook", f"the playbook must include the starter rule "
+                                                        f"{ref}, citing {ref} in based_on")
+        if not draft.next_100 or draft.next_100[0].target_id != STARTER_TARGET:
+            add("starter_target_missing", "next_100", f"a new trader's next_100 starts with "
+                                                      f"{STARTER_TARGET}, the first 50 trades goal")
+
+    seen_targets: set[str] = set()
     for i, t in enumerate(draft.next_100):
         p = f"next_100[{i}]"
+        if t.target_id in seen_targets:
+            add("duplicate_item", f"{p}.target_id", f"{t.target_id} is listed more than once")
+        seen_targets.add(t.target_id)
         if t.target_id not in targets:
             add("target_not_in_candidates", f"{p}.target_id",
                 f"{t.target_id} is not one of the engine's target candidates")
@@ -317,8 +439,12 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                 strength(f"{p}.target_id", fid)
         prose(f"{p}.why", t.why)
 
+    seen_unsure: set[str] = set()
     for i, u in enumerate(draft.not_sure_yet):
         p = f"not_sure_yet[{i}]"
+        if u.segment_id in seen_unsure:
+            add("duplicate_item", f"{p}.segment_id", f"{u.segment_id} is listed more than once")
+        seen_unsure.add(u.segment_id)
         if u.segment_id not in unsure:
             add("finding_not_in_engine", f"{p}.segment_id",
                 f"{u.segment_id} is not one of the engine's not-sure-yet segments")

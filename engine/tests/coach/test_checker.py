@@ -19,8 +19,8 @@ def big() -> EngineResult:
 
 def _clean() -> dict:
     return {
-        "headline": "Your third trade of the day and later cost you {find.1.impact}; "
-                    "overall you made {core.net}.",
+        "headline": "Your third trade of the day and later cost you {find.1.impact|abs}; "
+                    "overall your net is {core.net}.",
         "where_you_stand": ["core.net", "core.win_rate", "core.rr_achieved", "core.breakeven_wr"],
         "findings": [
             {
@@ -34,7 +34,7 @@ def _clean() -> dict:
             {
                 "finding_id": "find.2",
                 "title": "The {find.2.label} window",
-                "evidence": "It lost {find.2.net} over {find.2.n} trades; a short hold time is not the "
+                "evidence": "It lost {find.2.net|abs} over {find.2.n} trades; a short hold time is not the "
                             "issue, your short trades and long trades both lost there.",
                 "cost": "find.2.impact",
                 "confidence_from": "find.2.confidence",
@@ -43,13 +43,13 @@ def _clean() -> dict:
         "playbook": [
             {
                 "rule": {"kind": "cap_per_day", "n": 1},
-                "why": "Stopping after your first trade would have added {sim.cap_per_day.1.delta}, "
+                "why": "Stopping after your first trade would have added {sim.cap_per_day.1.delta|abs}, "
                        "and it held in the later half of your history.",
                 "based_on": ["find.1", "sim.cap_per_day.1"],
             },
             {
                 "rule": {"kind": "skip_window", "start": "10:30:00", "end": "11:00:00"},
-                "why": "Sitting out {find.2.label} would have added {sim.skip_window.1030-1100.delta}; "
+                "why": "Sitting out {find.2.label} would have added {sim.skip_window.1030-1100.delta|abs}; "
                        "keep your daily stop at 1R as stated.",
                 "based_on": ["find.2", "sim.skip_window.1030-1100"],
             },
@@ -124,13 +124,13 @@ def test_bare_digit(big):
 
 
 @pytest.mark.parametrize("text,bad", [
-    ("Your 3rd trade lost {find.1.net}.", ["3rd"]),
-    ("From 9:30 to 9:40 you made {core.net}.", ["9:30", "9:40"]),
+    ("Your 3rd trade lost {find.1.net|abs}.", ["3rd"]),
+    ("From 9:30 to 9:40 your net was {core.net}.", ["9:30", "9:40"]),
     ("Keep the daily stop at 2R.", ["2R"]),
     ("You won 29.9% of the time.", ["29.9%"]),
     ("Over the next 50 trades, hold {core.win_rate}.", ["50"]),
     # spelled-out numbers are invented numbers too
-    ("Your last three trades lost {core.net}.", ["three"]),
+    ("Your last three trades lost {core.net|abs}.", ["three"]),
     ("Half your trades came after a loss.", ["Half"]),
     ("You double your size after a loss.", ["double"]),
     ("Twenty trades, a hundred dollars.", ["Twenty", "hundred"]),
@@ -163,7 +163,7 @@ def test_bare_digit_cases(big, text, bad):
     "This one cost you most.",
     "That one hurt.",
     "Which one matters?",
-    "At one point you gave back {core.net}.",
+    "At one point you gave back {core.net|abs}.",
     "A one-off loss is not a pattern.",
     "Respect one's own limit.",
     "Review them one by one.",
@@ -180,7 +180,7 @@ def test_bare_digit_cases(big, text, bad):
     "One by one, they added up.",
     "It was a one-off.",
     # fix round 4: "no one" is exempt only before the end, punctuation or an allowlisted verb
-    "One of your windows lost {find.2.net}; no one is perfect.",
+    "One of your windows lost {find.2.net|abs}; no one is perfect.",
     "No one is perfect.",
     "Someone, anyone, everyone: no one.",
     "No one, not even you, wins every trade.",
@@ -214,7 +214,7 @@ def test_fixed_labels_and_non_numbers_pass(big, text):
     ("Do this one-trade drill.", ["one"]),
     # fix round 4 (controller ruling): "one day" never exempt; "no one" before a noun flags
     ("One day you will see it.", ["One"]),
-    ("You lost {core.net}. One day you will see it.", ["One"]),
+    ("You lost {core.net|abs}. One day you will see it.", ["One"]),
     ("Which one was it? One day, you will know.", ["One"]),
     ("One day, the pattern showed up.", ["One"]),
     ("Rest. One day off per week.", ["One"]),
@@ -417,7 +417,8 @@ def test_target_not_in_candidates(big):
 
 def test_cost_not_a_loss(big):
     # find.3 did better than the rest: its impact is negative, a gain, not a cost
-    vs = check(_with("findings", 0, cost="find.3.impact"), big)
+    vs = check(_with("findings", 0, finding_id="find.3", cost="find.3.impact",
+                     confidence_from="find.3.confidence"), big)
     assert codes(vs) == [("cost_not_a_loss", "findings[0].cost")]
     assert "520" not in vs[0].detail  # names the field, never its value
     zero = big.model_copy(deep=True)
@@ -426,7 +427,10 @@ def test_cost_not_a_loss(big):
 
 
 def test_cost_must_be_usd(big):
-    vs = check(_with("findings", 0, cost="find.1.n"), big)
+    odd = big.model_copy(deep=True)
+    odd.registry.fields["find.1.impact"] = odd.registry.fields["find.1.impact"].model_copy(
+        update={"kind": "count"})
+    vs = check(_draft(), odd)
     assert codes(vs) == [("cost_not_a_loss", "findings[0].cost")]
     assert "usd" in vs[0].detail
 
@@ -465,3 +469,244 @@ def test_violation_is_frozen_and_details_hold_no_account_names(big):
         vs[0].code = "bare_digit"
     for v in vs:
         assert ACCT not in v.detail and COPY not in v.detail
+
+
+# --- phase 2 final review C1: money signs agree with the verbs --------------------
+
+M = "\u2212"
+
+
+def test_clean_draft_resolves_to_copy_whose_signs_match_its_verbs(big):
+    from coach_engine.coach.resolve import resolve
+    out = resolve(_draft(), big)
+    assert out.headline == ("Your third trade of the day and later cost you $674; "
+                            f"overall your net is {M}$204.")
+    assert out.findings[1].evidence.startswith("It lost $550 over ")
+    assert out.playbook[0].why.startswith("Stopping after your first trade would have added $724,")
+    assert "+$" not in out.model_dump_json() and f"{M}$" not in out.headline.split("net is")[0]
+
+
+@pytest.mark.parametrize("text", [
+    "Your third trade and later cost you {find.1.impact}.",
+    "It lost {find.2.net} over {find.2.n} trades.",
+    "Capping would have added {sim.cap_per_day.1.delta}.",
+    "You gave back about {core.max_drawdown} at worst.",
+    "Overall you made {core.net}.",
+    "The cost of {find.1.impact} came from late trades.",
+    "Your average loss {core.avg_loss} hurt.",  # "loss" as a noun says the direction too
+])
+def test_signed_after_verb(big, text):
+    vs = check(_draft(headline=text), big)
+    assert "signed_after_verb" in [v.code for v in vs], text
+    assert all(v.path == "headline" for v in vs)
+
+
+@pytest.mark.parametrize("text", [
+    "Your net is {core.net}.",
+    "Net {core.net} over {core.n} decisions.",
+    "{core.net} overall.",
+    "You won {core.win_rate} of your trades.",  # not money: the sign rule is for usd
+    "It cost you {find.1.impact|abs}; it lost {find.2.net|abs}.",
+    "Capping would have added {sim.cap_per_day.1.delta|abs}.",
+    "You gave back {core.max_drawdown|abs} at worst.",
+    "The opening window made {find.3.net|abs}.",
+    "Your costs came to {core.costs}.",
+])
+def test_signed_and_unsigned_money_that_agrees(big, text):
+    assert check(_draft(headline=text), big) == []
+
+
+@pytest.mark.parametrize("text", [
+    "Overall you made {core.net|abs}.",                   # net is a loss
+    "The opening window lost {find.3.net|abs}.",          # its net is a gain
+    "Capping would have cost you {sim.cap_per_day.1.delta|abs}.",  # the delta is a gain
+    "The opening window cost you {find.3.impact|abs}.",   # impact < 0: it helped
+    "Late trades made you {find.1.impact|abs}.",          # impact > 0: it hurt
+    "You saved {core.max_drawdown|abs}.",                 # a drawdown is money lost
+])
+def test_verb_contradicts_sign(big, text):
+    vs = check(_draft(headline=text), big)
+    assert codes(vs) == [("verb_contradicts_sign", "headline")], text
+
+
+def test_signed_and_contradicting_reports_both(big):
+    vs = check(_draft(headline="Capping lost you {sim.cap_per_day.1.delta}."), big)
+    assert codes(vs) == [("signed_after_verb", "headline"), ("verb_contradicts_sign", "headline")]
+
+
+def test_abs_on_a_non_number(big):
+    vs = check(_draft(headline="The {find.2.label|abs} window."), big)
+    assert codes(vs) == [("abs_not_numeric", "headline")]
+
+
+# --- phase 2 final review I1: a finding's cost and confidence are its own ----------
+
+@pytest.mark.parametrize("cost", ["find.2.impact", "sim.cap_per_day.1.delta", "core.costs", "find.1.n"])
+def test_cost_not_own_impact(big, cost):
+    vs = check(_with("findings", 0, cost=cost), big)
+    assert codes(vs) == [("cost_not_own_impact", "findings[0].cost")]
+    assert "find.1.impact" in vs[0].detail
+
+
+@pytest.mark.parametrize("conf", ["find.2.confidence", "sim.cap_per_day.2.confidence"])
+def test_confidence_not_own(big, conf):
+    vs = check(_with("findings", 0, confidence_from=conf), big)
+    assert codes(vs) == [("confidence_not_own", "findings[0].confidence_from")]
+    assert "find.1.confidence" in vs[0].detail
+
+
+# --- phase 2 final review I2: a rule's spec is the engine's, field by field --------
+
+def test_rule_spec_must_equal_the_simulated_rule(big):
+    from datetime import time
+
+    from coach_engine.simulate import SkipWindow
+    d = _draft()
+    # a window with seconds can't be validated any more; one built around the
+    # validator still maps to sim.skip_window.1030-1100 and must not pass
+    d.playbook[1].rule = SkipWindow.model_construct(start=time(10, 30, 59), end=time(11, 0, 59))
+    assert d.playbook[1].rule.id == "skip_window.1030-1100"
+    assert codes(check(d, big)) == [("rule_spec_differs", "playbook[1].rule")]
+    # the same parameter written differently ("2.0" for 2) is not the engine's spec
+    strong = big.model_copy(deep=True)
+    for s in strong.sims:
+        if s.ref == "sim.daily_stop.2":
+            s.confidence.label = "strong"
+    ok = _with("playbook", 0, rule={"kind": "daily_stop", "r_multiple": "2"},
+               based_on=["sim.daily_stop.2"], why="It would have added {sim.daily_stop.2.delta|abs}.")
+    assert [v for v in check(ok, strong) if v.code == "rule_spec_differs"] == []
+    bad = _with("playbook", 0, rule={"kind": "daily_stop", "r_multiple": "2.0"},
+                based_on=["sim.daily_stop.2"], why="It would have added {sim.daily_stop.2.delta|abs}.")
+    assert ("rule_spec_differs", "playbook[0].rule") in codes(check(bad, strong))
+
+
+# --- phase 2 final review I3: report structure --------------------------------------
+
+def test_experienced_report_needs_a_finding(big):
+    vs = check(_draft(findings=[]), big)
+    assert codes(vs) == [("too_few_findings", "findings")]
+
+
+def test_no_finding_needed_when_the_engine_has_no_costly_one(big):
+    calm = big.model_copy(deep=True)
+    for f in calm.findings:
+        calm.registry.fields[f"{f.ref}.impact"].value = -abs(calm.registry.fields[f"{f.ref}.impact"].value)
+    d = _draft(findings=[], headline="Your net is {core.net}.")
+    assert codes(check(d, calm)) == []
+
+
+def test_duplicates_are_rejected(big):
+    d = _clean()
+    d["findings"].append(d["findings"][0])
+    d["playbook"].append(d["playbook"][0])
+    d["next_100"].append(d["next_100"][0])
+    d["not_sure_yet"].append(d["not_sure_yet"][0])
+    assert codes(check(DraftReport.model_validate(d), big)) == [
+        ("duplicate_item", "findings[2].finding_id"),
+        ("duplicate_item", "playbook[2].rule"),
+        ("duplicate_item", "next_100[1].target_id"),
+        ("duplicate_item", "not_sure_yet[1].segment_id"),
+    ]
+
+
+def test_level_new_finding_cap(big):
+    as_new = big.model_copy(update={"meta": big.meta.model_copy(update={"level": "new"})})
+    d = _clean()
+    d["findings"] = [{"finding_id": f"find.{i}", "title": "{find." + str(i) + ".label}",
+                      "evidence": "{find." + str(i) + ".n} trades.", "cost": f"find.{i}.impact",
+                      "confidence_from": f"find.{i}.confidence"} for i in (1, 2, 5, 1)]
+    got = codes(check(DraftReport.model_validate(d), as_new))
+    assert ("too_many_findings", "findings") in got
+    d["findings"] = d["findings"][:3]
+    assert ("too_many_findings", "findings") not in codes(check(DraftReport.model_validate(d), as_new))
+    # experienced traders may have five
+    d["findings"] = [{"finding_id": f"find.{i}", "title": "{find." + str(i) + ".label}",
+                      "evidence": "{find." + str(i) + ".n} trades.", "cost": f"find.{i}.impact",
+                      "confidence_from": f"find.{i}.confidence"} for i in (1, 2, 5)]
+    assert "too_many_findings" not in {v.code for v in check(DraftReport.model_validate(d), big)}
+
+
+# --- phase 2 final review I4: fraction and multiplier words -------------------------
+
+@pytest.mark.parametrize("text,bad", [
+    ("A third of your trades lost.", "A third of"),
+    ("A quarter of your days lost.", "A quarter of"),
+    ("Thirds of your days lost.", "Thirds"),
+    ("Half of your trades came late.", "Half"),
+    ("You doubled your size after a loss.", "doubled"),
+    ("Doubles your risk.", "Doubles"),
+    ("Doubling your size hurt.", "Doubling"),
+    ("You tripled your size.", "tripled"),
+    ("You halved your size.", "halved"),
+    ("Your losses grew tenfold.", "tenfold"),
+    ("A fourfold jump in size.", "fourfold"),
+    ("A twofold jump in size.", "twofold"),
+    ("A ten-fold jump in size.", "ten"),  # "ten" flags first
+    ("You quadrupled your size.", "quadrupled"),
+    ("You traded twice as often.", "twice"),
+    ("You traded thrice as often.", "thrice"),
+    ("Most of a percent.", "percent"),
+    ("Most of a per cent.", "per cent"),
+])
+def test_fraction_and_multiplier_words(big, text, bad):
+    vs = check(_draft(headline=text), big)
+    assert [v.code for v in vs] == ["bare_digit"], (text, vs)
+    assert f"'{bad}'" in vs[0].detail
+
+
+@pytest.mark.parametrize("text", [
+    "Double-check your log after each session.",
+    "Double check your log.",
+    "You double-checked every fill.",
+    "Your third trade lost the most.",
+    "It held in both halves of your history.",
+    "You kept doubling down on losers.",
+])
+def test_fraction_words_that_are_not_numbers(big, text):
+    assert check(_draft(headline=text), big) == []
+
+
+# --- phase 2 final review I5: stop placement, entries and price signals -------------
+
+@pytest.mark.parametrize("text,code", [
+    ("Use a stop under the swing low.", "banned_rule_kind"),
+    ("Hold your stop at the low.", "banned_rule_kind"),
+    ("Take your profit at the high.", "banned_rule_kind"),
+    ("Exit at the high.", "banned_rule_kind"),
+    ("Enter on the pullback.", "banned_rule_kind"),
+    ("Wait for a breakout before entering.", "banned_rule_kind"),
+    ("Sell when price hits resistance.", "market_language"),
+    ("Buy above VWAP.", "market_language"),
+    ("Try taking profits sooner.", "banned_rule_kind"),
+    ("Profit-taking came too early.", "banned_rule_kind"),
+    ("Use a scale-out plan.", "banned_rule_kind"),
+    ("Try scaling out.", "banned_rule_kind"),
+])
+def test_stop_entry_and_signal_phrasing(big, text, code):
+    vs = check(_with("playbook", 0, why=text), big)
+    assert code in {v.code for v in vs}, (text, vs)
+    assert {v.code for v in vs} <= {"banned_rule_kind", "market_language"}
+
+
+@pytest.mark.parametrize("text", [
+    "Take a hard stop for the day after your second loss.",
+    "Stop at the end of your window.",
+    "Stop trading after your first loss.",
+    "You were selling too soon and buying back late.",
+    "Your daily stop at 1R held.",
+])
+def test_rule_and_market_phrasing_that_passes(big, text):
+    assert check(_with("playbook", 0, why=text), big) == []
+
+
+# --- T16 M3: "next 100" only as "next 100 trades" -----------------------------------
+
+@pytest.mark.parametrize("text,bad", [
+    ("Over the next 100 days, hold {core.win_rate}.", "100"),
+    ("Next 100 dollars.", "100"),
+    ("Over the next 100, hold {core.win_rate}.", "100"),
+])
+def test_next_100_needs_trades(big, text, bad):
+    vs = check(_draft(headline=text), big)
+    assert [v.code for v in vs] == ["bare_digit"]
+    assert f"'{bad}'" in vs[0].detail

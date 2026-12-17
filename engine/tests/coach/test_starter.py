@@ -225,7 +225,7 @@ def test_new_level_with_stated_stop_has_the_full_starter_plan_and_no_stop_warnin
 def _starter_draft(**over) -> DraftReport:
     d = {
         "headline": "For the first 50 trades, follow the starter rules and log every trade; "
-                    "you made {core.net} so far.",
+                    "your net so far is {core.net}.",
         "where_you_stand": ["core.net", "core.win_rate"],
         "findings": [{"finding_id": "find.1", "title": "{find.1.label}",
                       "evidence": "{find.1.n} trades won {find.1.win_rate}.",
@@ -277,13 +277,13 @@ def test_checker_flags_non_strong_sims_and_segments_at_level_new(mixed_labels):
     # an EngineResult at level new that still holds non-strong sims and segments
     as_new = exp.model_copy(update={"meta": exp.meta.model_copy(update={"level": "new"})})
     draft = DraftReport.model_validate({
-        "headline": "Your " + "{" + weak_seg + ".label} trades made {" + weak_seg + ".net}.",
+        "headline": "Your " + "{" + weak_seg + ".label} trades made {" + weak_seg + ".net|abs}.",
         "where_you_stand": ["core.net", f"{none_seg}.win_rate"],
         "findings": [],
         "playbook": [
-            {"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {" + WEAK_SIM + ".delta}.",
+            {"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {" + WEAK_SIM + ".delta|abs}.",
              "based_on": [WEAK_SIM]},
-            {"rule": strong_rule.model_dump(mode="json"), "why": "It added {" + strong_sim + ".delta}.",
+            {"rule": strong_rule.model_dump(mode="json"), "why": "It added {" + strong_sim + ".delta|abs}.",
              "based_on": [strong_sim]},
         ],
         "next_100": [{"target_id": "target.trades_per_day",
@@ -327,7 +327,7 @@ def test_checker_flags_non_strong_finding_at_level_new(mixed_labels):
         "where_you_stand": ["core.net"],
         "findings": [{"finding_id": weak, "title": "{" + weak + ".label}", "evidence": "{" + weak + ".n} trades.",
                       "cost": f"{weak}.impact", "confidence_from": f"{weak}.confidence"}],
-        "playbook": [{"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {sim.cap_per_day.1.delta}.",
+        "playbook": [{"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {sim.cap_per_day.1.delta|abs}.",
                       "based_on": [weak, "sim.cap_per_day.1"]}],
         "next_100": [], "not_sure_yet": [],
     })
@@ -350,3 +350,47 @@ def test_new_level_targets_are_the_first_50_goal_only(mixed_labels):
                        for k in r.registry.fields), key
     # experienced traders keep the core-based targets
     assert {"target.win_rate", "target.expectancy"} <= {t.ref for t in mixed_labels["exp"].targets}
+
+
+# --- phase 2 final review I3 (ruling): the starter plan must be in a new trader's report
+
+def test_level_new_report_must_hold_every_starter_rule(mixed_labels):
+    new = mixed_labels["new"]
+    d = _starter_draft()
+    d.playbook = d.playbook[:1]
+    got = [(v.code, v.path) for v in check(d, new)]
+    assert got.count(("starter_rule_missing", "playbook")) == 2, got
+    details = " ".join(v.detail for v in check(d, new))
+    assert "starter.cap_per_day.2" in details and "starter.daily_stop.2" in details
+    # without a stated stop there is no daily stop to require
+    r = mixed_labels["new_no_stop"]
+    d = _starter_draft()
+    d.playbook = d.playbook[:2]
+    d.next_100[0].why = "Your first 50 trades goal: {target.starter_trades.target} trades."
+    assert check(d, r) == []
+
+
+def test_level_new_report_must_start_next_100_with_the_first_50_goal(mixed_labels):
+    new = mixed_labels["new"]
+    got = [(v.code, v.path) for v in check(_starter_draft(next_100=[]), new)]
+    assert got == [("starter_target_missing", "next_100")]
+
+
+def test_starter_rule_spec_must_be_the_engines(mixed_labels):
+    d = _starter_draft()
+    d.playbook[2].rule = DailyStop(r_multiple=D("2.0"))  # same id, not the engine's spec
+    got = [(v.code, v.path) for v in check(d, mixed_labels["new"])]
+    assert got == [("rule_spec_differs", "playbook[2].rule")]
+
+
+# --- phase 2 final review T18 A: too-early segments only under not_sure_yet at level new
+
+def test_too_early_segment_cited_outside_not_sure_yet_at_level_new(mixed_labels):
+    new = mixed_labels["new"]
+    early = next(s.ref for s in new.segments if s.confidence.label == "too_early")
+    d = _starter_draft(headline="So far {" + early + ".n} trades there; your net is {core.net}.")
+    assert [(v.code, v.path) for v in check(d, new)] == [("evidence_not_strong", "headline")]
+    d = _starter_draft(not_sure_yet=[{"segment_id": "unsure.1",
+                                      "note": "Only {" + early + ".n} trades so far."}])
+    assert "unsure.1" in {u.ref for u in new.not_sure_yet}
+    assert check(d, new) == []

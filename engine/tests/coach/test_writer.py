@@ -41,7 +41,7 @@ def _clean_json() -> str:
 
 def _digit_json() -> str:
     d = _clean()
-    d["headline"] = "Your 3rd trade and later cost you 412 dollars; overall you made {core.net}."
+    d["headline"] = "Your 3rd trade and later cost you 412 dollars; overall your net is {core.net}."
     return json.dumps(d)
 
 
@@ -275,11 +275,18 @@ def test_voice_examples_pass_the_language_checks(result):
     from coach_engine.coach.writer import voice_examples
     lines = voice_examples()
     assert len(lines) == 5
-    d = _clean()
-    d["playbook"] = []
-    d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line} for line in lines]
-    vs = check(DraftReport.model_validate(d), result)
-    assert [v for v in vs if v.code != "unknown_ref"] == []
+    for line in lines:
+        d = _clean()
+        d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line}]
+        vs = check(DraftReport.model_validate(d), result)
+        assert [v for v in vs if v.code != "unknown_ref"] == [], line
+    # final review C1: money after a direction word is unsigned in every example
+    from coach_engine.coach.checker import _language
+    from coach_engine.coach.schema import REF_TOKEN
+    after_verb = [(m.group(1), m.group(2)) for line in lines for m in REF_TOKEN.finditer(line)
+                  if m.group(1).endswith((".net", ".delta"))  # the money refs in the examples
+                  and _language().direction.search(line[:m.start()])]
+    assert len(after_verb) >= 4 and all(mod == "|abs" for _, mod in after_verb), after_verb
 
 
 def test_sdk_not_needed_with_an_injected_client(result, monkeypatch):
