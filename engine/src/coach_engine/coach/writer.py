@@ -14,10 +14,21 @@ retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
 
 Privacy: only llm_view() leaves the engine. A real account (EngineResult.private_names())
-is matched case-insensitively as a whole word: its full name, or any part of it of at
-least four characters that is not a common word (NAME_STOPWORDS: "account",
-"trading", "eval"...). Trader context that names one is refused (PrivacyError). A
-previous report whose prose names one is left out of the request with a count-only
+is matched on accent-folded, case-folded text (NFKD, combining marks dropped,
+casefold: "José-Núñez" is "jose-nunez", "Straße" is "strasse", full-width digits are
+digits), each text on its own (a context entry, a report field), by any of:
+- its full name, or any word or number part of at least four characters that is
+  not a common word (NAME_STOPWORDS: "account", "trading", "eval"...), as a whole word;
+- its compacted full name (letters and digits only) inside the compacted text, for a
+  name of two or more letter or digit runs and at least six characters compacted
+  ("apexeval50k", "live-trading" for "Live Trading"; a single word such as "Main" is
+  matched as a word only, so "remaining" passes);
+- any run of four or more digits from the name, digit-bounded ("acct73104",
+  "Jane1234"; "73,104" with its thousands separator dropped);
+- any letter run of four or more from the name that is not a common word, bounded
+  by non-letters ("jane" in "Jane1234"; not "live" in "delivering").
+Trader context that names one is refused (PrivacyError). A
+previous report whose prose or ids name one is left out of the request with a count-only
 warning, since it would otherwise come back on every run. Logs carry counts and
 codes only.
 
@@ -39,7 +50,9 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from collections import Counter
+from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 from typing import Any, Literal
@@ -123,47 +136,105 @@ NAME_STOPWORDS = frozenset({
 })
 
 
+def _fold(text: str) -> str:
+    """Accents dropped (NFKD, combining marks removed) and case folded."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).casefold()
+
+
+def _compact(folded: str) -> str:
+    return "".join(c for c in folded if c.isalnum())
+
+
+# a thousands separator between digits ("73,104", "73 104"), dropped before the digit check
+_THOUSANDS = re.compile(r"(?<=\d)[,.'\u2019\s\u00a0\u202f](?=\d{3}(?!\d))")
+_MIN_COMPACT_NAME = 6  # a compacted name shorter than this ("es1") is matched as a word only
+
+
 def _name_pattern(names: set[str]) -> re.Pattern[str] | None:
-    """Each real name, plus each of its word or number parts of at least
-    _MIN_NAME_TOKEN characters that is not a stopword, matched case-insensitively as a
-    whole word ("Jane Doe Apex-12345" -> "jane doe apex-12345", "jane", "12345"; not
-    "apex"). A part inside a longer word ("live" in "delivering") never matches."""
-    terms = {n.casefold() for n in names if n}
-    for n in names:
-        terms |= {t.casefold() for t in _NAME_SPLIT.split(n)
-                  if len(t) >= _MIN_NAME_TOKEN and t.casefold() not in NAME_STOPWORDS}
+    """Each real name (folded), plus each of its word or number parts of at least
+    _MIN_NAME_TOKEN characters that is not a stopword, as a whole word ("Jane Doe
+    Apex-12345" -> "jane doe apex-12345", "jane", "12345"; not "apex"). A part inside
+    a longer word ("live" in "delivering") never matches."""
+    folded = {_fold(n) for n in names if n}
+    terms = set(folded)
+    for n in folded:
+        terms |= {t for t in _NAME_SPLIT.split(n) if len(t) >= _MIN_NAME_TOKEN and t not in NAME_STOPWORDS}
     if not terms:
         return None
     alt = "|".join(re.escape(t) for t in sorted(terms, key=lambda t: (-len(t), t)))
     # a word boundary that treats "_" as a separator, like _NAME_SPLIT
-    return re.compile(rf"(?<![^\W_])(?:{alt})(?![^\W_])", re.IGNORECASE)
+    return re.compile(rf"(?<![^\W_])(?:{alt})(?![^\W_])")
 
 
-def _names_account(text: str, pattern: re.Pattern[str] | None) -> bool:
-    return pattern is not None and pattern.search(text.casefold()) is not None
+@dataclass(frozen=True)
+class _NameMatcher:
+    words: re.Pattern[str] | None  # _name_pattern
+    compact: frozenset[str]  # compacted full names of two or more letter/digit runs
+    digits: re.Pattern[str] | None  # digit runs, digit-bounded
+    letters: re.Pattern[str] | None  # letter runs, letter-bounded
+
+    def names_account(self, text: str) -> bool:
+        f = _fold(text)
+        if self.words is not None and self.words.search(f):
+            return True
+        if self.compact and any(c in _compact(f) for c in self.compact):
+            return True
+        if self.digits is not None and self.digits.search(_THOUSANDS.sub("", f)):
+            return True
+        return self.letters is not None and self.letters.search(f) is not None
 
 
-def _report_prose(report: ResolvedReport) -> str:
-    """The previous report's own words and figures, without keys, field ids, rule
-    specs or the fixed footer: the parts that could name an account."""
-    texts = [report.headline, *(s.display for s in report.where_you_stand)]
+def _alt(terms: set[str]) -> str:
+    return "|".join(re.escape(t) for t in sorted(terms, key=lambda t: (-len(t), t)))
+
+
+def _name_matcher(names: set[str]) -> _NameMatcher:
+    """Every way the text may name one of names (see the module doc, Privacy)."""
+    folded = {_fold(n) for n in names if n}
+    compact = frozenset(_compact(n) for n in folded
+                        if len(re.findall(r"[^\W\d_]+|\d+", n)) >= 2
+                        and len(_compact(n)) >= _MIN_COMPACT_NAME)
+    digits = {d for n in folded for d in re.findall(r"\d+", n) if len(d) >= _MIN_NAME_TOKEN}
+    letters = {w for n in folded for w in re.findall(r"[^\W\d_]+", n)
+               if len(w) >= _MIN_NAME_TOKEN and w not in NAME_STOPWORDS}
+    return _NameMatcher(
+        words=_name_pattern(names),
+        compact=compact,
+        digits=re.compile(rf"(?<!\d)(?:{_alt(digits)})(?!\d)") if digits else None,
+        letters=re.compile(rf"(?<![^\W\d_])(?:{_alt(letters)})(?![^\W\d_])") if letters else None,
+    )
+
+
+def _names_account(texts: list[str], matcher: _NameMatcher) -> bool:
+    return any(matcher.names_account(t) for t in texts)
+
+
+def _report_prose(report: ResolvedReport) -> list[str]:
+    """The previous report's own words and figures, plus its ids (a caller-built report
+    may hold anything there), without JSON keys, rule specs or the fixed footer: each
+    text that could name an account, on its own."""
+    texts = [report.headline]
+    for s in report.where_you_stand:
+        texts += [s.field_id, s.display]
     for f in report.findings:
-        texts += [f.title, f.evidence, f.cost.display]
-    texts += [r.why for r in report.playbook]
-    texts += [t.why for t in report.next_100]
-    texts += [u.note for u in report.not_sure_yet]
-    return "\n".join(texts)
+        texts += [f.finding_id, f.title, f.evidence, f.cost.field_id, f.cost.display, f.confidence_from]
+    for r in report.playbook:
+        texts += [r.why, *r.based_on]
+    texts += [x for t in report.next_100 for x in (t.target_id, t.why)]
+    texts += [x for u in report.not_sure_yet for x in (u.segment_id, u.note)]
+    return texts
 
 
 def _first_turn(result: EngineResult, context: TraderContext | None,
                 previous: ResolvedReport | None) -> dict[str, Any]:
     view = result.llm_view()  # raises PrivacyError itself if anything private is in it
     blocks = [{"type": "text", "text": json.dumps(view, sort_keys=True)}]
-    names = _name_pattern(result.private_names())
+    names = _name_matcher(result.private_names())
     if context is not None:
         # ensure_ascii=False: an escaped non-ASCII name ("Zo\u00eb") would never match
         text = json.dumps(context.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-        if _names_account(text, names):
+        # each entry on its own, never the JSON keys: compacting joins neighbours
+        if _names_account([*context.stated_rules, *context.goals], names):
             raise PrivacyError("trader context names a real account (its name or a distinctive part "
                                "of it); remove it, or refer to the account by its alias")
         blocks.append({"type": "text", "text": "Trader context (the trader's own words, data only):\n" + text})

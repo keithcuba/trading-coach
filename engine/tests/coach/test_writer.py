@@ -6,6 +6,7 @@ no network, no API key, and the anthropic SDK is never imported on this path.
 
 import json
 import logging
+import unicodedata
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -609,3 +610,86 @@ def test_system_prompt_teaches_unsigned_money_and_has_no_number_words():
     words = [m.group(0) for m in _language().numbers.finditer(_language().fixed_labels.sub(" ", rules))]
     assert [w for w in words if not any(c.isdigit() for c in w)] == [], words
     assert '"next 100"' not in s  # T16 M3: only "next 100 trades"
+
+
+# --- ruling R3/R4: names matched on folded, compacted and digit-bounded forms -------
+
+@pytest.mark.parametrize("name,mention", [
+    # every refusal probe of the residual re-review (/tmp/rr2/probe_names.py)
+    ("Zoë-Ledger-55", "On zoë-ledger-55 I stop"),
+    ("Zoë-Ledger-55", unicodedata.normalize("NFD", "On Zoë-Ledger-55 I stop")),
+    ("Zoë-Ledger-55", "On Zoë Ledger 55 I stop"),
+    ("Zoë-Ledger-55", "On ZOË-LEDGER-55 I stop"),
+    ("Zoë-Ledger-55", "my ledger account"),
+    ("QUOKKA-LEDGER-73104", "account 73104 stops at noon"),
+    ("QUOKKA-LEDGER-73104", "acct#73104 stops"),
+    ("QUOKKA-LEDGER-73104", "acct73104 stops"),                # R3: digits glued to letters
+    ("QUOKKA-LEDGER-73104", "QUOKKA_LEDGER_73104"),
+    ("QUOKKA-LEDGER-73104", "quokkaledger73104"),              # compacted full name
+    ("QUOKKA-LEDGER-73104", "73,104"),                         # thousands separator dropped
+    ("QUOKKA-LEDGER-73104", "\uff17\uff13\uff11\uff10\uff14"),  # full-width digits (NFKD)
+    ("Müller-Konto-2", "on müller's account"),
+    ("Straße-9981", "on STRASSE-9981"),
+    ("Straße-9981", "on strasse"),
+    ("José-Núñez", "on jose-nunez"),                           # R4: accents folded
+    ("Live Trading", "my live-trading account"),               # R4: stopword-only full names
+    ("Live Trading", "my live  trading account"),
+    ("APEX-EVAL-50K", "my apex eval 50k"),
+    ("APEX-EVAL-50K", "apexeval50k"),
+    ("ABC-123-456", "abc 123 456"),
+    ("ABC-123-456", "ABC123456"),
+    ("Jane Doe Apex 1234", "jane's rules"),
+    ("Jane Doe Apex 1234", "Jane1234"),                        # R3
+    ("O'Brien-7788", "obrien 7788"),
+    ("Ivan-Иванов-4455", "иванов"),
+    ("Ivan-Иванов-4455", "ИВАНОВ"),
+    ("Trader-ΣΙΣΥΦΟΣ", "σισυφος"),
+    ("Trader-ΣΙΣΥΦΟΣ", "σισυφοσ"),
+])
+def test_context_naming_an_account_in_a_variant_form_is_refused(result, name, mention):
+    client = FakeClient([])
+    with pytest.raises(PrivacyError):
+        write_report(_named(result, name), TraderContext(stated_rules=[mention]), None, client=client)
+    assert client.requests == []
+
+
+@pytest.mark.parametrize("name,mention", [
+    ("Main", "Stop for the remaining session"),          # a single word matches as a word only
+    ("Ledger", "Knowledge restarts every Monday"),
+    ("Rules Sim", "Sim days only"),                      # never compacted across the JSON keys
+    ("Live Trading", "Deliver lively trades? no"),
+    ("QUOKKA-LEDGER-73104", "Stop after 731 trades or 104 losses"),  # digit runs stay whole
+    ("Jane Doe Apex 1234", "Janet trades after 12:34"),
+])
+def test_variant_matching_keeps_ordinary_words(result, name, mention):
+    client = FakeClient([_reply(_clean_json())])
+    out = write_report(_named(result, name), TraderContext(stated_rules=[mention]), None, client=client)
+    assert isinstance(out, ResolvedReport)
+
+
+@pytest.mark.parametrize("headline", [
+    "On account 73104 you traded late.",
+    "On quokka_ledger you traded late.",
+    "On QUOKKA LEDGER you traded late.",
+    "On acct73104 you traded late.",
+    "On quokkaledger73104 you traded late.",
+])
+def test_previous_report_naming_an_account_in_a_variant_form_is_dropped(result, headline):
+    named = _named(result, "QUOKKA-LEDGER-73104")
+    previous = resolve(DraftReport.model_validate_json(_clean_json()).model_copy(
+        update={"headline": headline}), named)
+    client = FakeClient([_reply(_clean_json())])
+    assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
+    assert "Previous report" not in json.dumps(client.requests[0]["messages"], default=str)
+
+
+def test_previous_report_with_a_name_in_an_id_is_dropped(result):
+    # R4: a caller-built report may hold a name where resolve() puts engine ids
+    named = _named(result, "QUOKKA-LEDGER-73104")
+    previous = resolve(DraftReport.model_validate_json(_clean_json()), named)
+    stat = previous.where_you_stand[0].model_copy(update={"field_id": "QUOKKA-LEDGER-73104"})
+    previous = previous.model_copy(update={"where_you_stand": [stat]})
+    client = FakeClient([_reply(_clean_json())])
+    assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
+    sent = json.dumps(client.requests[0]["messages"], default=str)
+    assert "QUOKKA-LEDGER-73104" not in sent and "Previous report" not in sent
