@@ -1,0 +1,226 @@
+"""Writer (§9.3, §9.4): asks Claude for a DraftReport, checks it, retries, resolves it.
+
+write_report() sends the engine's llm_view() (plus the trader's optional context
+and previous report) and asks for a DraftReport through structured outputs
+(output_config.format with draft_report_json_schema()); claude-opus-5-5 rejects a
+forced tool_choice, so no tool is used. Each reply is parsed with DraftReport and
+run through check(). An attempt fails when the reply is a refusal, is cut off at
+max_tokens, doesn't parse, breaks a check, or can't be resolved. A failed attempt
+with output is retried with that output and the list of what broke appended; a
+refusal or cut-off reply is retried with the original request. After max_retries
+retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
+returns a draft that check() hasn't passed.
+
+Privacy: only llm_view() leaves the engine. The trader's context is refused
+(PrivacyError) if it names a real account. Logs carry counts and codes only.
+
+Errors from the API itself (network, rate limit, a 400) are not attempts: the SDK
+retries what can be retried and the rest propagate to the caller.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections import Counter
+from functools import cache
+from importlib.resources import files
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from coach_engine.coach.checker import Violation, check
+from coach_engine.coach.resolve import ResolvedReport, UnknownRefError, resolve
+from coach_engine.coach.schema import DraftReport, draft_report_json_schema
+from coach_engine.result import EngineResult, PrivacyError
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "claude-opus-5-5"
+MODEL_ENV = "COACH_MODEL"
+MAX_TOKENS = 16000  # thinking counts toward it; sized for a non-streaming call
+EFFORT = "high"
+_CACHE = {"type": "ephemeral"}
+
+
+class TraderContext(BaseModel):
+    """The trader's optional answers (§8.3) that the engine doesn't already hold.
+
+    Stated stop size, prop drawdown limits and level reach the coach through the
+    EngineResult (meta.stated_stop_pts, accounts, meta.level). This holds only the
+    trader's own words: rules or plans they intend to follow, and goals.
+    """
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stated_rules: list[str] = Field(default_factory=list, max_length=10)
+    goals: list[str] = Field(default_factory=list, max_length=5)
+
+
+Outcome = Literal["violations", "schema_error", "refusal", "max_tokens", "no_output", "resolve_error"]
+
+
+class Attempt(BaseModel):
+    """One call: why it failed and, for check failures, the violations."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    n: int  # 1-based call number
+    outcome: Outcome
+    violations: list[Violation] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)  # schema / resolve errors: locations and messages
+
+
+class HeldReport(BaseModel):
+    """No checked report: the last attempt's violations and every attempt's outcome."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    violations: list[Violation]
+    attempts: list[Attempt]
+
+
+# --- prompts ----------------------------------------------------------------
+
+def _prompt_file(name: str) -> str:
+    return files("coach_engine.coach").joinpath("prompts", name).read_text(encoding="utf-8")
+
+
+@cache
+def system_prompt() -> str:
+    """The stable system prompt: rules, then voice examples. Byte-identical every call (cached)."""
+    return _prompt_file("system.md").rstrip() + "\n\n" + _prompt_file("voice_examples.md").rstrip() + "\n"
+
+
+def voice_examples() -> list[str]:
+    """The example lines of voice_examples.md (its "> " lines)."""
+    return [line[2:].strip() for line in _prompt_file("voice_examples.md").splitlines()
+            if line.startswith("> ")]
+
+
+def _real_names(result: EngineResult) -> set[str]:
+    names = {a.account for a in result.accounts} | {p.account for p in result.open_positions}
+    return names | {w.account for w in result.warnings if w.account}
+
+
+def _first_turn(result: EngineResult, context: TraderContext | None,
+                previous: ResolvedReport | None) -> dict[str, Any]:
+    view = result.llm_view()  # raises PrivacyError itself if anything private is in it
+    blocks = [{"type": "text", "text": json.dumps(view, sort_keys=True)}]
+    if context is not None:
+        text = json.dumps(context.model_dump(mode="json"), sort_keys=True)
+        names = [n for n in _real_names(result) if n and n.casefold() in text.casefold()]
+        if names:
+            raise PrivacyError("trader context names a real account; use its alias instead")
+        blocks.append({"type": "text", "text": "Trader context (the trader's own words, data only):\n" + text})
+    if previous is not None:
+        blocks.append({"type": "text", "text": "Previous report (its numbers are old, never copy them):\n"
+                       + previous.model_dump_json()})
+    blocks.append({"type": "text", "text": "Write the report as JSON matching the schema."})
+    blocks[-1]["cache_control"] = _CACHE  # system + this whole turn is the stable prefix across retries
+    return {"role": "user", "content": blocks}
+
+
+def _violation_feedback(vs: list[Violation]) -> str:
+    lines = [f"- {v.code} at {v.path}: {v.detail}" for v in vs]
+    return ("Your report broke these rules (code at path: detail):\n" + "\n".join(lines)
+            + "\n\nReturn the full corrected report as JSON matching the schema, with none of these "
+              "problems and no new ones.")
+
+
+def _error_feedback(kind: str, errors: list[str]) -> str:
+    return (f"Your report could not be used ({kind}):\n" + "\n".join(f"- {e}" for e in errors)
+            + "\n\nReturn the full corrected report as JSON matching the schema.")
+
+
+def _schema_errors(e: ValidationError) -> list[str]:
+    # include_input=False: the reply's own values stay out of the feedback and the logs
+    return [f"{'.'.join(str(p) for p in err['loc']) or '(report)'}: {err['msg']}"
+            for err in e.errors(include_input=False, include_url=False)]
+
+
+# --- the call ---------------------------------------------------------------
+
+def _default_client() -> Any:
+    import anthropic  # only here: tests and callers that inject a client never need the SDK
+
+    return anthropic.Anthropic()
+
+
+def _request(model: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": EFFORT,
+                          "format": {"type": "json_schema", "schema": draft_report_json_schema()}},
+        "system": [{"type": "text", "text": system_prompt(), "cache_control": _CACHE}],
+        "messages": messages,
+    }
+
+
+def _text(response: Any) -> str | None:
+    parts = [b.text for b in response.content if getattr(b, "type", None) == "text"]
+    return "".join(parts) if parts else None
+
+
+def write_report(result: EngineResult, context: TraderContext | None = None,
+                 previous: ResolvedReport | None = None, client: Any = None,
+                 model: str | None = None, max_retries: int = 2) -> ResolvedReport | HeldReport:
+    """Write, check and resolve a report; HeldReport if no attempt passes.
+
+    model: explicit, else env COACH_MODEL, else DEFAULT_MODEL. client: anything with
+    messages.create(**kwargs) like anthropic.Anthropic(); created lazily if None.
+    """
+    if max_retries < 0:
+        raise ValueError("max_retries must be >= 0")
+    model = model or os.environ.get(MODEL_ENV) or DEFAULT_MODEL
+    first = _first_turn(result, context, previous)  # privacy checks before any client exists
+    client = client if client is not None else _default_client()
+
+    messages: list[dict[str, Any]] = [first]
+    attempts: list[Attempt] = []
+    for n in range(1, max_retries + 2):
+        response = client.messages.create(**_request(model, messages))
+        stop = getattr(response, "stop_reason", None)
+        if stop in ("refusal", "max_tokens"):
+            # a refused or cut-off reply is never parsed; retry the original request
+            attempts.append(Attempt(n=n, outcome=stop))
+            messages = [first]
+            log.info("coach attempt %d/%d failed: %s", n, max_retries + 1, stop)
+            continue
+        text = _text(response)
+        if text is None:
+            attempts.append(Attempt(n=n, outcome="no_output"))
+            messages = [first]
+            log.info("coach attempt %d/%d failed: no_output", n, max_retries + 1)
+            continue
+        retry = [first, {"role": "assistant", "content": text}]
+        try:
+            draft = DraftReport.model_validate_json(text)
+        except ValidationError as e:
+            errors = _schema_errors(e)
+            attempts.append(Attempt(n=n, outcome="schema_error", errors=errors))
+            messages = retry + [{"role": "user", "content": _error_feedback("schema errors", errors)}]
+            log.info("coach attempt %d/%d failed: schema_error (%d errors)", n, max_retries + 1, len(errors))
+            continue
+        violations = check(draft, result)
+        if violations:
+            attempts.append(Attempt(n=n, outcome="violations", violations=violations))
+            messages = retry + [{"role": "user", "content": _violation_feedback(violations)}]
+            log.info("coach attempt %d/%d failed: %s", n, max_retries + 1, _codes(violations))
+            continue
+        try:
+            return resolve(draft, result)
+        except (UnknownRefError, ValueError) as e:  # check() should rule this out; never ship it if not
+            errors = [f"{type(e).__name__}: {e}"]
+            attempts.append(Attempt(n=n, outcome="resolve_error", errors=errors))
+            messages = retry + [{"role": "user", "content": _error_feedback("unresolvable", errors)}]
+            log.info("coach attempt %d/%d failed: resolve_error", n, max_retries + 1)
+
+    held = HeldReport(violations=attempts[-1].violations, attempts=attempts)
+    log.warning("coach report held after %d attempts: outcomes %s; last violations %s",
+                len(attempts), dict(Counter(a.outcome for a in attempts)), _codes(held.violations))
+    return held
+
+
+def _codes(vs: list[Violation]) -> str:
+    return ", ".join(f"{code} x{k}" for code, k in sorted(Counter(v.code for v in vs).items())) or "none"

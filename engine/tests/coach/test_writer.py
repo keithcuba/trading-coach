@@ -1,0 +1,302 @@
+"""Writer (§9.3, §9.4): ask Claude for a DraftReport, check it, retry, never return it unchecked.
+
+Every test uses a fake client that records each request and returns canned replies:
+no network, no API key, and the anthropic SDK is never imported on this path.
+"""
+
+import json
+import logging
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from coach_engine.coach.checker import check
+from coach_engine.coach.resolve import ResolvedReport, resolve
+from coach_engine.coach.schema import DraftReport, draft_report_json_schema
+from coach_engine.coach.writer import (
+    DEFAULT_MODEL,
+    HeldReport,
+    TraderContext,
+    system_prompt,
+    write_report,
+)
+from coach_engine.result import EngineResult, PrivacyError, analyze
+from test_checker import _clean  # the Task 16 clean draft
+from test_result import infos, make_fills, pattern_days  # the Task 12 fixture
+
+# Synthetic, distinctive account names: neither may ever reach a request.
+ACCT = "QUOKKA-LEDGER-73104"
+COPY = "WOMBAT-LEDGER-58269"
+
+
+@pytest.fixture(scope="module")
+def result() -> EngineResult:
+    return analyze(make_fills(pattern_days(), accounts=(ACCT, COPY)), infos(ACCT, COPY))
+
+
+def _clean_json() -> str:
+    return json.dumps(_clean())
+
+
+def _digit_json() -> str:
+    d = _clean()
+    d["headline"] = "Your 3rd trade and later cost you 412 dollars; overall you made {core.net}."
+    return json.dumps(d)
+
+
+def _reply(text: str | None, stop_reason: str = "end_turn"):
+    content = [SimpleNamespace(type="thinking", thinking="", signature="sig")]
+    if text is not None:
+        content.append(SimpleNamespace(type="text", text=text))
+    return SimpleNamespace(stop_reason=stop_reason, content=content,
+                           stop_details=SimpleNamespace(category="general_harms", explanation=None)
+                           if stop_reason == "refusal" else None)
+
+
+class FakeClient:
+    """Stands in for anthropic.Anthropic(): client.messages.create(**kw) records kw."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests: list[dict] = []
+        self.messages = self
+
+    def create(self, **kwargs):
+        self.requests.append(deepcopy(kwargs))
+        return self.replies.pop(0)
+
+
+@pytest.fixture(autouse=True)
+def _no_model_env(monkeypatch):
+    monkeypatch.delenv("COACH_MODEL", raising=False)
+
+
+def test_fixture_drafts(result):
+    # guard the canned replies: the clean one passes, the digit one fails on bare_digit only
+    assert check(DraftReport.model_validate_json(_clean_json()), result) == []
+    vs = check(DraftReport.model_validate_json(_digit_json()), result)
+    assert vs and {v.code for v in vs} == {"bare_digit"}
+
+
+# --- the brief's tests -------------------------------------------------------
+
+def test_retry_then_pass(result):
+    client = FakeClient([_reply(_digit_json()), _reply(_clean_json())])
+    out = write_report(result, None, None, client=client)
+    assert len(client.requests) == 2
+    assert isinstance(out, ResolvedReport)
+    assert out == resolve(DraftReport.model_validate_json(_clean_json()), result)
+    # the retry carries the previous output and every violation (code, path, detail)
+    second = client.requests[1]["messages"]
+    assert [m["role"] for m in second] == ["user", "assistant", "user"]
+    assert second[1]["content"] == _digit_json()
+    feedback = second[2]["content"]
+    for v in check(DraftReport.model_validate_json(_digit_json()), result):
+        assert v.code in feedback and v.path in feedback and v.detail in feedback
+    assert "full" in feedback.lower()
+    # the first turn is unchanged, so the cached prefix holds
+    assert second[0] == client.requests[0]["messages"][0]
+
+
+def test_held_after_three_failures(result, caplog):
+    client = FakeClient([_reply(_digit_json())] * 3)
+    with caplog.at_level(logging.INFO, logger="coach_engine.coach.writer"):
+        out = write_report(result, None, None, client=client)
+    assert len(client.requests) == 3
+    assert isinstance(out, HeldReport)
+    assert len(out.attempts) == 3
+    assert [a.outcome for a in out.attempts] == ["violations"] * 3
+    assert out.violations and {v.code for v in out.violations} == {"bare_digit"}
+    assert out.violations == out.attempts[-1].violations
+    # logged: counts and codes only, never the draft text or trader data
+    held = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert held and "held" in held[-1].getMessage() and "bare_digit" in held[-1].getMessage()
+    logs = caplog.text
+    assert "412" not in logs and "dollars" not in logs and ACCT not in logs and "core.net" not in logs
+
+
+def test_payload_has_no_raw_fills(result):
+    client = FakeClient([_reply(_clean_json())])
+    write_report(result, None, None, client=client)
+    sent = json.dumps(client.requests, default=str)
+    assert result.fill_ids and not any(fid in sent for fid in result.fill_ids)
+    for seg in result.segments:
+        assert not any(did in sent for did in seg.decision_ids)
+    # the engine data sent is exactly llm_view(), nothing else from the result
+    user = client.requests[0]["messages"][0]["content"]
+    assert user[0]["text"] == json.dumps(result.llm_view(), sort_keys=True)
+
+
+# --- controller extras -------------------------------------------------------
+
+def test_payload_has_no_account_names(result):
+    client = FakeClient([_reply(_digit_json()), _reply(_clean_json())])
+    write_report(result, TraderContext(stated_rules=["No trades after lunch"]), None, client=client)
+    sent = json.dumps(client.requests, default=str)
+    for name in (ACCT, COPY, "QUOKKA", "WOMBAT"):
+        assert name not in sent
+    assert "ACC1" in sent  # aliases do go
+
+
+def test_context_naming_an_account_is_refused(result):
+    client = FakeClient([])
+    ctx = TraderContext(stated_rules=[f"On {ACCT} I only trade the open"])
+    with pytest.raises(PrivacyError):
+        write_report(result, ctx, None, client=client)
+    assert client.requests == []
+
+
+def test_request_uses_structured_outputs_not_a_forced_tool(result):
+    client = FakeClient([_reply(_clean_json())])
+    write_report(result, None, None, client=client)
+    req = client.requests[0]
+    assert "tool_choice" not in req and "tools" not in req
+    assert req["output_config"] == {"effort": "high",
+                                    "format": {"type": "json_schema", "schema": draft_report_json_schema()}}
+    assert req["thinking"] == {"type": "adaptive"}
+    assert 8000 <= req["max_tokens"] <= 32000
+    assert "stream" not in req
+    # stable system prompt first, marked for prompt caching
+    assert req["system"] == [{"type": "text", "text": system_prompt(),
+                              "cache_control": {"type": "ephemeral"}}]
+    # the engine block (stable across retries) ends the cached prefix
+    assert req["messages"][0]["content"][-1].get("cache_control") == {"type": "ephemeral"}
+
+
+def test_model_defaults_and_env_override(result, monkeypatch):
+    client = FakeClient([_reply(_clean_json())] * 3)
+    write_report(result, None, None, client=client)
+    assert client.requests[-1]["model"] == DEFAULT_MODEL == "claude-opus-5-5"
+    monkeypatch.setenv("COACH_MODEL", "claude-sonnet-5-5")
+    write_report(result, None, None, client=client)
+    assert client.requests[-1]["model"] == "claude-sonnet-5-5"
+    write_report(result, None, None, client=client, model="claude-fable-5-2")
+    assert client.requests[-1]["model"] == "claude-fable-5-2"
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+def test_refusal_and_max_tokens_count_as_failed_attempts(result, stop_reason):
+    client = FakeClient([_reply(None if stop_reason == "refusal" else _clean_json()[:200], stop_reason),
+                         _reply(_clean_json())])
+    out = write_report(result, None, None, client=client)
+    assert isinstance(out, ResolvedReport)
+    assert len(client.requests) == 2
+    # nothing from the failed reply is replayed: the retry is the original request
+    assert client.requests[1]["messages"] == client.requests[0]["messages"]
+
+    held = write_report(result, None, None, client=FakeClient([_reply(None, stop_reason)] * 3))
+    assert isinstance(held, HeldReport)
+    assert [a.outcome for a in held.attempts] == [stop_reason] * 3
+    assert held.violations == []
+
+
+def test_refusal_even_with_text_is_never_used(result):
+    # a refused reply may carry partial text; it is discarded, not parsed
+    client = FakeClient([_reply(_clean_json(), "refusal")] * 3)
+    out = write_report(result, None, None, client=client)
+    assert isinstance(out, HeldReport)
+
+
+def test_schema_parse_failure_retries_with_errors(result):
+    bad = _clean()
+    bad["findings"][0]["finding_id"] = "finding.one"
+    client = FakeClient([_reply("not json at all"), _reply(json.dumps(bad)), _reply(_clean_json())])
+    out = write_report(result, None, None, client=client)
+    assert isinstance(out, ResolvedReport)
+    assert len(client.requests) == 3
+    feedback = client.requests[2]["messages"][-1]["content"]
+    assert "findings.0.finding_id" in feedback
+    assert client.requests[2]["messages"][-2] == {"role": "assistant", "content": json.dumps(bad)}
+
+
+def test_max_retries_bounds_calls(result):
+    client = FakeClient([_reply(_digit_json())] * 5)
+    out = write_report(result, None, None, client=client, max_retries=0)
+    assert isinstance(out, HeldReport) and len(client.requests) == 1
+    with pytest.raises(ValueError):
+        write_report(result, None, None, client=client, max_retries=-1)
+
+
+def test_context_and_previous_report_are_sent_after_the_engine_block(result):
+    previous = resolve(DraftReport.model_validate_json(_clean_json()), result)
+    ctx = TraderContext(stated_rules=["Only the first hour"], goals=["Follow my cap every day"])
+    client = FakeClient([_reply(_clean_json())])
+    write_report(result, ctx, previous, client=client)
+    blocks = client.requests[0]["messages"][0]["content"]
+    text = "\n".join(b["text"] for b in blocks)
+    assert "Only the first hour" in text and "Follow my cap every day" in text
+    assert previous.headline in text
+    assert blocks[0]["text"] == json.dumps(result.llm_view(), sort_keys=True)
+
+
+def test_system_prompt_states_the_rules():
+    s = system_prompt()
+    for must in ["{", "find.", ".impact", "sim", "registry", "Not investment advice",
+                 "strong", "worth_testing", "too_early"]:
+        assert must in s, must
+    low = s.lower()
+    assert "digit" in low and "market" in low and "stop-size" in low
+    assert "why, from your record" in low  # the voice examples are part of it
+
+
+def test_voice_examples_pass_the_language_checks(result):
+    # The examples are written in refs; whatever the refs, no digit, banned rule or market call.
+    from coach_engine.coach.writer import voice_examples
+    lines = voice_examples()
+    assert len(lines) == 5
+    d = _clean()
+    d["playbook"] = []
+    d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line} for line in lines]
+    vs = check(DraftReport.model_validate(d), result)
+    assert [v for v in vs if v.code != "unknown_ref"] == []
+
+
+def test_sdk_not_needed_with_an_injected_client(result, monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def guard(name, *a, **kw):
+        if name == "anthropic" or name.startswith("anthropic."):
+            raise AssertionError("anthropic imported on the fake-client path")
+        return real(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", guard)
+    assert isinstance(write_report(result, None, None, client=FakeClient([_reply(_clean_json())])),
+                      ResolvedReport)
+
+
+def test_real_sdk_request_over_a_mock_transport(result, monkeypatch):
+    # The actual anthropic SDK builds and sends the request; a mock transport answers.
+    # No network: checks the kwargs are ones the SDK accepts and that its reply parses.
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    bodies = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx2.Response(200, json={
+            "id": "msg_test", "type": "message", "role": "assistant", "model": body["model"],
+            "content": [{"type": "thinking", "thinking": "", "signature": "sig"},
+                        {"type": "text", "text": _clean_json()}],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+    real = anthropic.Anthropic
+
+    def fake_client(**kw):
+        return real(api_key="test-key", max_retries=0,
+                                   http_client=anthropic.DefaultHttpxClient(
+                                       transport=httpx2.MockTransport(handler)))
+
+    monkeypatch.setattr(anthropic, "Anthropic", fake_client)  # the default-client path, client=None
+    out = write_report(result, None, None)
+    assert isinstance(out, ResolvedReport)
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert body["model"] == "claude-opus-5-5"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert body["output_config"]["effort"] == "high"
+    assert "tool_choice" not in body and "tools" not in body
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}

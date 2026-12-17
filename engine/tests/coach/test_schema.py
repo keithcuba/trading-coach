@@ -215,3 +215,88 @@ def test_full_report_round_trips_through_json():
     again = DraftReport.model_validate_json(r.model_dump_json())
     assert again == r
     assert DraftReport.model_validate_json(json.dumps(_report())) == r
+
+
+# --- structured outputs (Task 17, routed from the Task 14 review) -------------
+
+# Keywords the API's structured outputs accept (claude-api skill, "JSON Schema
+# Limitations"); everything else must be gone from the schema sent to the API.
+_SO_KEYWORDS = {"$defs", "$ref", "type", "properties", "required", "additionalProperties", "items",
+                "anyOf", "allOf", "enum", "const", "format", "minItems", "description", "title"}
+
+
+def _walk(node, path="#"):
+    if isinstance(node, dict):
+        yield path, node
+        for k, v in node.items():
+            if k in ("properties", "$defs"):
+                for name, sub in v.items():
+                    yield from _walk(sub, f"{path}/{k}/{name}")
+            else:
+                yield from _walk(v, f"{path}/{k}")
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _walk(v, f"{path}/{i}")
+
+
+def _schema_nodes(schema):
+    """Schema nodes only: skips the property-name maps themselves."""
+    for path, node in _walk(schema):
+        if path.endswith("/properties") or path.endswith("/$defs"):
+            continue
+        yield path, node
+
+
+def test_json_schema_is_structured_outputs_compatible():
+    schema = draft_report_json_schema()
+    text = json.dumps(schema)
+    assert '"oneOf"' not in text and '"discriminator"' not in text and '"mapping"' not in text
+    objects = 0
+    for path, node in _schema_nodes(schema):
+        assert set(node) <= _SO_KEYWORDS, (path, set(node) - _SO_KEYWORDS)
+        if node.get("type") == "object" or "properties" in node:
+            objects += 1
+            assert node.get("additionalProperties") is False, path
+            assert set(node.get("required", [])) == set(node.get("properties", {})), path
+        if "minItems" in node:
+            assert node["minItems"] in (0, 1), path
+        if "format" in node:
+            assert node["format"] in {"date-time", "time", "date", "duration", "email", "hostname",
+                                      "uri", "ipv4", "ipv6", "uuid"}, path
+    # DraftReport, its four item models and all six rule kinds
+    assert objects >= 11
+    # every rule kind is an anyOf branch whose kind is a required const
+    rule = schema["$defs"]["DraftRule"]["properties"]["rule"]
+    kinds = set()
+    for branch in rule["anyOf"]:
+        target = schema["$defs"][branch["$ref"].split("/")[-1]]
+        assert "kind" in target["required"]
+        kinds.add(target["properties"]["kind"]["const"])
+    assert kinds == {"cap_per_day", "daily_stop", "skip_window", "no_size_up_after_loss",
+                     "cooldown", "max_size"}
+
+
+def test_json_schema_keeps_dropped_constraints_as_description():
+    # Constraints the API can't enforce stay visible to the model; DraftReport still enforces them.
+    schema = draft_report_json_schema()
+    finding = schema["$defs"]["DraftFinding"]["properties"]
+    assert "find" in finding["finding_id"]["description"] and "pattern" in finding["finding_id"]["description"]
+    assert "600" in finding["title"]["description"]
+    assert "12" in schema["properties"]["where_you_stand"]["description"]
+    assert schema["properties"]["where_you_stand"]["minItems"] == 1
+
+
+def test_model_output_shape_validates_with_every_key_present():
+    # every property required: the model always writes kind, which DraftReport accepts
+    r = _report()
+    r["playbook"][0]["rule"] = {"kind": "cap_per_day", "n": 2}
+    r["playbook"].append({"rule": {"kind": "no_size_up_after_loss"}, "why": "x",
+                          "based_on": ["sim.no_size_up_after_loss"]})
+    assert DraftReport.model_validate_json(json.dumps(r)).playbook[2].rule.kind == "no_size_up_after_loss"
+
+
+def test_json_schema_is_a_fixed_point_of_the_sdk_transform():
+    # The SDK's own structured-outputs transform changes nothing: nothing in it is unsupported.
+    anthropic = pytest.importorskip("anthropic")
+    schema = draft_report_json_schema()
+    assert anthropic.transform_schema(schema) == schema

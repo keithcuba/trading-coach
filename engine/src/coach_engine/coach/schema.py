@@ -109,6 +109,63 @@ class DraftReport(_Draft):
     not_sure_yet: Annotated[list[DraftUnsure], Field(max_length=5)]
 
 
+# What structured outputs (output_config.format) accepts: every object closed and
+# fully required, anyOf (not oneOf), string formats from a fixed list, minItems 0 or 1.
+# Other constraints (pattern, lengths, maxItems, exclusiveMinimum) are not enforced
+# by the API; they move into the description so the model still sees them, and
+# DraftReport.model_validate_json enforces them on the reply.
+_SO_FORMATS = {"date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"}
+_SO_DROP = {"discriminator", "default"}  # structural only: the API rejects them, the model needs neither
+
+
+def _structured(node: dict) -> dict:
+    node = dict(node)
+    out: dict = {}
+    if "$defs" in node:
+        out["$defs"] = {k: _structured(v) for k, v in node.pop("$defs").items()}
+    if "$ref" in node:
+        out["$ref"] = node.pop("$ref")
+    for key in ("anyOf", "oneOf", "allOf"):
+        if key in node:
+            out["allOf" if key == "allOf" else "anyOf"] = [_structured(v) for v in node.pop(key)]
+    for key in ("type", "const", "enum", "title"):
+        if key in node:
+            out[key] = node.pop(key)
+    if "const" in out or "enum" in out:
+        out.pop("type", None)  # the literal is the type, as the SDK's own transform_schema has it
+    if "properties" in node:
+        props = node.pop("properties")
+        out["properties"] = {k: _structured(v) for k, v in props.items()}
+        out["required"] = list(props)
+        out["additionalProperties"] = False
+        node.pop("required", None)
+        node.pop("additionalProperties", None)
+    elif out.get("type") == "object":
+        out["additionalProperties"] = False
+        node.pop("additionalProperties", None)
+    if "items" in node:
+        out["items"] = _structured(node.pop("items"))
+    if node.get("minItems") in (0, 1):
+        out["minItems"] = node.pop("minItems")
+    if node.get("format") in _SO_FORMATS:
+        out["format"] = node.pop("format")
+    for key in _SO_DROP:
+        node.pop(key, None)
+    description = node.pop("description", None)
+    if node:  # what's left can't be enforced by the API: tell the model instead
+        extra = "{" + ", ".join(f"{k}: {v}" for k, v in node.items()) + "}"
+        description = f"{description}\n\n{extra}" if description else extra
+    if description:
+        out["description"] = description
+    return out
+
+
 def draft_report_json_schema() -> dict:
-    """JSON Schema of DraftReport, for use as the coach tool's input_schema."""
-    return DraftReport.model_json_schema()
+    """JSON Schema of DraftReport for structured outputs (output_config.format).
+
+    Derived from DraftReport.model_json_schema(): oneOf becomes anyOf, the
+    discriminator and defaults go, every object gets additionalProperties false and
+    every property required, and constraints the API doesn't enforce become
+    description text. The writer still validates each reply with DraftReport.
+    """
+    return _structured(DraftReport.model_json_schema())
