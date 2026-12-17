@@ -377,7 +377,10 @@ def test_private_names_is_the_one_list_of_real_names(result):
 @pytest.mark.parametrize("name,mention", [
     ("Zoë-Ledger-55", "On Zoë-Ledger-55 I only trade the open"),   # T17 M2: non-ASCII name
     ("QUOKKA-LEDGER-73104", "On my quokka account I stop at noon"),  # a name token, any case
-    ("Jane Doe Apex 1234", "My Apex evals: no trading after lunch"),
+    ("Jane Doe Apex 1234", "Jane says: no trading after lunch"),
+    ("Live Trading", "On live trading I stop at noon"),       # the full name, even of common words
+    ("APEX-EVAL-50K", "My apex-eval-50k rules"),
+    ("Rule Breaker", "The rule breaker account stops at noon"),
 ])
 def test_context_naming_an_account_in_any_form_is_refused(result, name, mention):
     named = result.model_copy(update={"accounts": [result.accounts[0].model_copy(update={"account": name}),
@@ -398,14 +401,56 @@ def test_short_name_tokens_are_not_checked(result):
     assert isinstance(out, ResolvedReport)
 
 
-def test_previous_report_naming_an_account_is_refused(result):
-    # T17 M1: the previous report is scanned like the context
+def test_previous_report_naming_an_account_is_dropped_not_sent(result, caplog):
+    # residual N2: a previous report that names an account is left out of the request
+    # (count-only warning), so one bad report can't block the trader for good
     previous = resolve(DraftReport.model_validate_json(_clean_json()), result)
     previous = previous.model_copy(update={"headline": f"On {ACCT} you traded late."})
-    client = FakeClient([])
-    with pytest.raises(PrivacyError):
-        write_report(result, None, previous, client=client)
-    assert client.requests == []
+    client = FakeClient([_reply(_clean_json())])
+    with caplog.at_level(logging.WARNING, logger="coach_engine.coach.writer"):
+        out = write_report(result, None, previous, client=client)
+    assert isinstance(out, ResolvedReport)
+    sent = json.dumps(client.requests[0]["messages"], default=str)
+    assert ACCT not in sent and "Previous report" not in sent
+    assert "previous report" in caplog.text.lower() and ACCT not in caplog.text
+
+
+def _named(result, name):
+    return result.model_copy(update={"accounts": [result.accounts[0].model_copy(update={"account": name}),
+                                                  *result.accounts[1:]]})
+
+
+@pytest.mark.parametrize("name,mention", [
+    ("Live Trading", "Stop delivering excuses; no trading after lunch"),   # "live" in "delivering"
+    ("APEX-EVAL-50K", "Finish my evaluation before sizing up"),             # "eval" in "evaluation"
+    ("Main Account 1", "One account only, the main one"),                    # stoplist tokens
+    ("QUOKKA-LEDGER-73104", "Quokkas and ledgers are not my accounts"),     # tokens, whole words only
+])
+def test_common_words_and_substrings_of_account_names_are_not_refused(result, name, mention):
+    client = FakeClient([_reply(_clean_json())])
+    out = write_report(_named(result, name), TraderContext(stated_rules=[mention]), None, client=client)
+    assert isinstance(out, ResolvedReport)
+    assert mention in json.dumps(client.requests[0]["messages"], default=str, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("name,headline", [
+    ("Main Account 1", "Your account lost {core.net|abs} in the main session."),
+    ("Rule Breaker", "Your rule held."),  # its JSON keys hold "rule"; only prose is scanned
+    ("Live Trading", "You stopped delivering late trades."),
+])
+def test_previous_report_with_common_words_is_sent(result, name, headline):
+    named = _named(result, name)
+    draft = DraftReport.model_validate_json(_clean_json())
+    previous = resolve(draft.model_copy(update={"headline": headline}), named)
+    client = FakeClient([_reply(_clean_json())])
+    assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
+    sent = json.dumps(client.requests[0]["messages"], default=str, ensure_ascii=False)
+    assert "Previous report" in sent and previous.headline in sent
+
+
+def test_context_refusal_says_what_to_do(result):
+    with pytest.raises(PrivacyError, match="trader context.*alias"):
+        write_report(result, TraderContext(goals=[f"Grow {ACCT}"]), None, client=FakeClient([]))
 
 
 def test_retry_sends_back_the_full_previous_content(result):

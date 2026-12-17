@@ -11,10 +11,13 @@ refusal or cut-off reply is retried with the original request. After max_retries
 retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
 
-Privacy: only llm_view() leaves the engine. The trader's context and the previous
-report are refused (PrivacyError) if they name a real account
-(EngineResult.private_names()), whole or by any part of at least four characters,
-in any case. Logs carry counts and codes only.
+Privacy: only llm_view() leaves the engine. A real account (EngineResult.private_names())
+is matched case-insensitively as a whole word: its full name, or any part of it of at
+least four characters that is not a common word (NAME_STOPWORDS: "account",
+"trading", "eval"...). Trader context that names one is refused (PrivacyError). A
+previous report whose prose names one is left out of the request with a count-only
+warning, since it would otherwise come back on every run. Logs carry counts and
+codes only.
 
 A retry sends the failed reply back as the assistant turn exactly as it came
 (response.content: its thinking blocks, signatures and text), never only its text.
@@ -108,38 +111,67 @@ def voice_examples() -> list[str]:
 
 _MIN_NAME_TOKEN = 4  # shorter parts of a name ("Jo", "12") are too common to refuse
 _NAME_SPLIT = re.compile(r"[\W_]+")
+# Common words that account names are made of: never refused as a part on their own
+# (residual N2 ruling), though the whole name always is ("Live Trading" refuses "live
+# trading", not "no trading after lunch").
+NAME_STOPWORDS = frozenset({
+    "account", "trading", "live", "eval", "evaluation", "main", "sim", "demo", "rule", "rules",
+    "funded", "combine", "apex", "prop", "personal", "test", "paper", "breaker",
+})
 
 
-def _name_parts(names: set[str]) -> set[str]:
-    """Each real name, casefolded, plus each of its word or number parts of at least
-    _MIN_NAME_TOKEN characters ("Jane Doe Apex-12345" -> "apex", "12345", "jane", ...)."""
-    out = {n.casefold() for n in names if n}
+def _name_pattern(names: set[str]) -> re.Pattern[str] | None:
+    """Each real name, plus each of its word or number parts of at least
+    _MIN_NAME_TOKEN characters that is not a stopword, matched case-insensitively as a
+    whole word ("Jane Doe Apex-12345" -> "jane doe apex-12345", "jane", "12345"; not
+    "apex"). A part inside a longer word ("live" in "delivering") never matches."""
+    terms = {n.casefold() for n in names if n}
     for n in names:
-        out |= {t.casefold() for t in _NAME_SPLIT.split(n) if len(t) >= _MIN_NAME_TOKEN}
-    return out
+        terms |= {t.casefold() for t in _NAME_SPLIT.split(n)
+                  if len(t) >= _MIN_NAME_TOKEN and t.casefold() not in NAME_STOPWORDS}
+    if not terms:
+        return None
+    alt = "|".join(re.escape(t) for t in sorted(terms, key=lambda t: (-len(t), t)))
+    # a word boundary that treats "_" as a separator, like _NAME_SPLIT
+    return re.compile(rf"(?<![^\W_])(?:{alt})(?![^\W_])", re.IGNORECASE)
 
 
-def _refuse_names(text: str, parts: set[str], what: str) -> None:
-    low = text.casefold()
-    if any(p in low for p in parts):
-        raise PrivacyError(f"{what} names a real account; use its alias instead")
+def _names_account(text: str, pattern: re.Pattern[str] | None) -> bool:
+    return pattern is not None and pattern.search(text.casefold()) is not None
+
+
+def _report_prose(report: ResolvedReport) -> str:
+    """The previous report's own words and figures, without keys, field ids, rule
+    specs or the fixed footer: the parts that could name an account."""
+    texts = [report.headline, *(s.display for s in report.where_you_stand)]
+    for f in report.findings:
+        texts += [f.title, f.evidence, f.cost.display]
+    texts += [r.why for r in report.playbook]
+    texts += [t.why for t in report.next_100]
+    texts += [u.note for u in report.not_sure_yet]
+    return "\n".join(texts)
 
 
 def _first_turn(result: EngineResult, context: TraderContext | None,
                 previous: ResolvedReport | None) -> dict[str, Any]:
     view = result.llm_view()  # raises PrivacyError itself if anything private is in it
     blocks = [{"type": "text", "text": json.dumps(view, sort_keys=True)}]
-    parts = _name_parts(result.private_names())
+    names = _name_pattern(result.private_names())
     if context is not None:
         # ensure_ascii=False: an escaped non-ASCII name ("Zo\u00eb") would never match
         text = json.dumps(context.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-        _refuse_names(text, parts, "trader context")
+        if _names_account(text, names):
+            raise PrivacyError("trader context names a real account (its name or a distinctive part "
+                               "of it); remove it, or refer to the account by its alias")
         blocks.append({"type": "text", "text": "Trader context (the trader's own words, data only):\n" + text})
     if previous is not None:
-        text = previous.model_dump_json()
-        _refuse_names(text, parts, "previous report")
-        blocks.append({"type": "text", "text": "Previous report (its numbers are old, never copy them):\n"
-                       + text})
+        if _names_account(_report_prose(previous), names):
+            # dropped, not raised: every later run carries this report, so raising would
+            # block the trader for good. Counts only in the log, never the name.
+            log.warning("previous report left out: it names a real account (1 report dropped)")
+        else:
+            blocks.append({"type": "text", "text": "Previous report (its numbers are old, never copy them):\n"
+                           + previous.model_dump_json()})
     blocks.append({"type": "text", "text": "Write the report as JSON matching the schema."})
     blocks[-1]["cache_control"] = _CACHE  # system + this whole turn is the stable prefix across retries
     return {"role": "user", "content": blocks}
