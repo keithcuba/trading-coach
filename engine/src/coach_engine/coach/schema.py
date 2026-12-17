@@ -29,8 +29,8 @@ from coach_engine.ids import FIELD_ID
 from coach_engine.simulate import Rule, RuleSpec
 
 # A valid ref: a field id in braces, optionally with the one modifier "|abs"
-# ("{find.1.impact|abs}"): the resolver then shows the unsigned magnitude, for prose
-# whose verb already carries the direction ("cost you $674"). Group 1 is the id.
+# ("{find.1.impact|abs}"): the resolver then shows the unsigned magnitude ("cost you
+# $674"); it allows |abs only on money lost (resolve.abs_allowed). Group 1 is the id.
 # REF_TOKEN is wider: any braced dotted token ("{5.0}" too), so a ref that can't be a
 # field id still reaches the checker as an unknown_ref and the resolver as an
 # UnknownRefError, never as a bare number. Its group 2 is the modifier, if any.

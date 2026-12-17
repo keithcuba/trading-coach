@@ -16,9 +16,12 @@ Display rules (rounding is ROUND_HALF_UP on Decimal; negatives use U+2212 "−")
 A value that rounds to zero is shown without a sign.
 
 A ref with the "|abs" modifier ("{find.1.impact|abs}") shows the unsigned magnitude
-of any numeric kind ("$674", "29.9%"): prose whose verb already says the direction
-("cost you", "lost", "made") must not repeat it as a sign. |abs on a date or text
-field is a ValueError.
+("$674"). resolve() allows it only where the unsigned amount can't hide a sign:
+on a loss-like usd field (loss_like()) whose value is > 0, which always means money
+lost. |abs anywhere else (a net, a delta, an average, a rate, 1R, a negative impact)
+is a ValueError, so a gain can never be shown as a bare amount after loss words, or
+a loss after gain words. Everything else renders signed. format_value() itself
+takes unsigned for any numeric kind; |abs on a date or text field is a ValueError.
 
 where_you_stand and each finding's cost are field ids whose numbers the trader sees:
 resolve() turns each into a ResolvedStat (id + display). A cost is shown as an
@@ -55,6 +58,29 @@ class UnknownRefError(KeyError):
 
     def __str__(self) -> str:
         return f"unknown field ref {{{self.ref}}}: not in the EngineResult registry"
+
+
+# usd fields that hold money lost when positive, by last id component: a finding's or
+# segment's impact (positive when the trades hurt), costs and commissions, and the
+# drawdowns (positive magnitudes). Not 1R (meta.r_usd, meta.r.<root>.usd): a risk
+# unit, not money lost.
+LOSS_LIKE = frozenset({"impact", "costs", "max_drawdown", "max_dd_eod", "max_dd_realized",
+                       "est_intraday_trailing"})
+# an impact's chance baseline ("find.1.confidence.baseline.p50") is an impact as well
+_IMPACT_OWNERS = ("find.", "seg.", "unsure.")
+
+
+def loss_like(ref: str, field: Field) -> bool:
+    """True for a usd field whose positive value is money lost (see LOSS_LIKE)."""
+    if field.kind != "usd":
+        return False
+    return ref.rsplit(".", 1)[-1] in LOSS_LIKE or (
+        ref.startswith(_IMPACT_OWNERS) and ".confidence.baseline." in ref)
+
+
+def abs_allowed(ref: str, field: Field) -> bool:
+    """True when `{ref|abs}` is allowed: a loss-like usd field holding a loss (> 0)."""
+    return loss_like(ref, field) and _dec(field.value) > 0  # type: ignore[arg-type]
 
 
 def lookup(fields: Mapping[str, Field], ref: str) -> Field:
@@ -205,7 +231,7 @@ class ResolvedReport(_Resolved):
 
 def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     """Substitute every `{field.id}` in draft's prose with its formatted value
-    (`{field.id|abs}` with its unsigned magnitude).
+    (`{field.id|abs}` with its unsigned magnitude; ValueError unless abs_allowed()).
 
     where_you_stand and each finding's cost become ResolvedStats (cost must be a usd
     field and shows as an unsigned magnitude). confidence_from is a group prefix
@@ -226,7 +252,11 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
 
     def sub(text: str) -> str:
         def one(m: re.Match[str]) -> str:
-            return format_value(lookup(fields, m.group(1)), unsigned=m.group(2) is not None)
+            ref, unsigned = m.group(1), m.group(2) is not None
+            fld = lookup(fields, ref)
+            if unsigned and fld.kind not in ("date", "text") and not abs_allowed(ref, fld):
+                raise ValueError(f"{{{ref}|abs}}: |abs is only for a loss-like usd field holding a loss")
+            return format_value(fld, unsigned=unsigned)
         return REF_TOKEN.sub(one, text)
 
     return ResolvedReport(

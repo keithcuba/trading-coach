@@ -111,27 +111,26 @@ number_words:
   - thrice
   - 'per ?cent(?:age)?s?'
 
-# Money sign against verb (phase 2 final review C1, residual ruling). Every list
+# Money sign against verb (phase 2 final review C1; structural ruling). Every list
 # below is regex, matched case-insensitively and word-bounded.
+#
+# The sign guarantee is in the data, not in these words: {id|abs} is allowed only
+# on a loss-like usd field holding a loss (impact, costs, drawdowns > 0), and every
+# other figure renders signed (checker codes abs_not_allowed, signed_loss). These
+# lists are an extra guard, verb_contradicts_sign: every direction a usd ref gets
+# from its words is compared with the value's real direction.
 #
 # A usd ref has a direction when, in the same clause before it, a direction_word
 # comes with only direction_fillers and the punctuation , : ; — – - ( ) between
 # ("lost, in total, {x|abs}", "lost money: {x|abs}"), or when a direction_after
-# noun follows it right away, optionally after net/total/overall ("a {x|abs}
-# loss", "{x|abs} in the red"). A sentence end (. ! ?) or any other word breaks
-# the clause. Where several phrases end at the same place the longest wins, so
-# "added up to" is a filler, not "up", and "cut your losses" is a gain.
-# Sums ("added up to") are fillers: they carry no direction of their own.
-# - A signed ref with a direction (either side) is signed_after_verb: the words
-#   already say the direction; write {id|abs}. Signed refs are for standalone
-#   figures ("your net is {core.net}").
-# - {id|abs} with no direction on either side is abs_without_direction: the sign
-#   would be lost ("your net is $204" for −$204).
-# - Every direction found, before and after, is compared with the value's real
-#   direction (verb_contradicts_sign). A gain word after a counterfactual ("would
-#   have saved you", "would save you", "would have made") reads the raw value: a
-#   sim delta, or a cost-like field (impact, costs) that would have been avoided,
-#   is a gain when it is positive.
+# noun follows it right away, optionally after net/total/overall ("a {x} loss",
+# "{x} in the red"). A sentence end (. ! ?) or any other word breaks the clause.
+# Where several phrases end at the same place the longest wins, so "added up to"
+# is a filler, not "up", and "cut your losses" is a gain. Sums ("added up to") are
+# fillers: they carry no direction of their own.
+# A direction word right after a counterfactual ("would have saved you", "would
+# likely have lost") reads the raw value: a sim delta, or a loss-like field (impact,
+# costs) that would have been avoided, is a gain when it is positive.
 direction_words:
   loss: [lost, lose, loses, losing, 'cost', costs, costing, 'gave back', 'give back', 'gives back',
          'giving back', 'given back', 'gave up', 'give up', 'gives up', 'giving up', 'given up',
@@ -153,8 +152,9 @@ direction_fillers: [you, yourself, us, them, me, about, around, roughly, nearly,
 direction_after:
   loss: ['loss(?:es)?', 'in the red']
   gain: ['gains?', 'profits?', 'in the green']
-# A gain word right after one of these is a counterfactual (see above).
-counterfactual: ["(?:would|could|might)(?:\\s+have|'ve)?", "you'd(?:\\s+have)?"]
+# A direction word right after one of these is a counterfactual (see above). Up to a
+# couple of hedges may sit between "would" and "have" ("would likely have saved").
+counterfactual: ["(?:would|could|might|you'd)(?:\\s+(?:likely|probably|possibly|also|still|easily|even|really|actually|certainly|definitely)){0,2}(?:\\s+have|'ve)?"]
 
 # Instruments, in one place: {instruments} in a market_language pattern stands
 # for this list as one alternation (regex, matched case-insensitively).

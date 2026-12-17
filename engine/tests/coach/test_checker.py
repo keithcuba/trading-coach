@@ -34,7 +34,7 @@ def _clean() -> dict:
             {
                 "finding_id": "find.2",
                 "title": "The {find.2.label} window",
-                "evidence": "It lost {find.2.net|abs} over {find.2.n} trades; a short hold time is not the "
+                "evidence": "It netted {find.2.net} over {find.2.n} trades; a short hold time is not the "
                             "issue, your short trades and long trades both lost there.",
                 "cost": "find.2.impact",
                 "confidence_from": "find.2.confidence",
@@ -43,13 +43,13 @@ def _clean() -> dict:
         "playbook": [
             {
                 "rule": {"kind": "cap_per_day", "n": 1},
-                "why": "Stopping after your first trade would have added {sim.cap_per_day.1.delta|abs}, "
+                "why": "Stopping after your first trade would have added {sim.cap_per_day.1.delta}, "
                        "and it held in the later half of your history.",
                 "based_on": ["find.1", "sim.cap_per_day.1"],
             },
             {
                 "rule": {"kind": "skip_window", "start": "10:30:00", "end": "11:00:00"},
-                "why": "Sitting out {find.2.label} would have added {sim.skip_window.1030-1100.delta|abs}; "
+                "why": "Sitting out {find.2.label} would have added {sim.skip_window.1030-1100.delta}; "
                        "keep your daily stop at 1R as stated.",
                 "based_on": ["find.2", "sim.skip_window.1030-1100"],
             },
@@ -124,13 +124,13 @@ def test_bare_digit(big):
 
 
 @pytest.mark.parametrize("text,bad", [
-    ("Your 3rd trade lost {find.1.net|abs}.", ["3rd"]),
+    ("Your 3rd trade netted {find.1.net}.", ["3rd"]),
     ("From 9:30 to 9:40 your net was {core.net}.", ["9:30", "9:40"]),
     ("Keep the daily stop at 2R.", ["2R"]),
     ("You won 29.9% of the time.", ["29.9%"]),
     ("Over the next 50 trades, hold {core.win_rate}.", ["50"]),
     # spelled-out numbers are invented numbers too
-    ("Your last three trades lost {core.net|abs}.", ["three"]),
+    ("Your last three trades netted {core.net}.", ["three"]),
     ("Half your trades came after a loss.", ["Half"]),
     ("You double your size after a loss.", ["double"]),
     ("Twenty trades, a hundred dollars.", ["Twenty", "hundred"]),
@@ -163,7 +163,7 @@ def test_bare_digit_cases(big, text, bad):
     "This one cost you most.",
     "That one hurt.",
     "Which one matters?",
-    "At one point you gave back {core.net|abs}.",
+    "At one point your net was {core.net}.",
     "A one-off loss is not a pattern.",
     "Respect one's own limit.",
     "Review them one by one.",
@@ -180,7 +180,7 @@ def test_bare_digit_cases(big, text, bad):
     "One by one, they added up.",
     "It was a one-off.",
     # fix round 4: "no one" is exempt only before the end, punctuation or an allowlisted verb
-    "One of your windows lost {find.2.net|abs}; no one is perfect.",
+    "One of your windows netted {find.2.net}; no one is perfect.",
     "No one is perfect.",
     "Someone, anyone, everyone: no one.",
     "No one, not even you, wins every trade.",
@@ -214,7 +214,7 @@ def test_fixed_labels_and_non_numbers_pass(big, text):
     ("Do this one-trade drill.", ["one"]),
     # fix round 4 (controller ruling): "one day" never exempt; "no one" before a noun flags
     ("One day you will see it.", ["One"]),
-    ("You lost {core.net|abs}. One day you will see it.", ["One"]),
+    ("Your net was {core.net}. One day you will see it.", ["One"]),
     ("Which one was it? One day, you will know.", ["One"]),
     ("One day, the pattern showed up.", ["One"]),
     ("Rest. One day off per week.", ["One"]),
@@ -423,7 +423,9 @@ def test_cost_not_a_loss(big):
     assert "520" not in vs[0].detail  # names the field, never its value
     zero = big.model_copy(deep=True)
     zero.registry.fields["find.1.impact"].value = 0
-    assert codes(check(_draft(), zero)) == [("cost_not_a_loss", "findings[0].cost")]
+    # the headline's {find.1.impact|abs} is no longer a loss either
+    assert codes(check(_draft(), zero)) == [("abs_not_allowed", "headline"),
+                                            ("cost_not_a_loss", "findings[0].cost")]
 
 
 def test_cost_must_be_usd(big):
@@ -431,8 +433,9 @@ def test_cost_must_be_usd(big):
     odd.registry.fields["find.1.impact"] = odd.registry.fields["find.1.impact"].model_copy(
         update={"kind": "count"})
     vs = check(_draft(), odd)
-    assert codes(vs) == [("cost_not_a_loss", "findings[0].cost")]
-    assert "usd" in vs[0].detail
+    # the headline's {find.1.impact|abs} is no longer money either
+    assert codes(vs) == [("abs_not_allowed", "headline"), ("cost_not_a_loss", "findings[0].cost")]
+    assert "usd" in vs[1].detail
 
 
 # --- reporting ---------------------------------------------------------------
@@ -477,66 +480,139 @@ M = "\u2212"
 
 
 def test_clean_draft_resolves_to_copy_whose_signs_match_its_verbs(big):
+    # structural ruling: |abs only on a loss (find.1.impact > 0); nets and deltas signed
     from coach_engine.coach.resolve import resolve
+    assert check(_draft(), big) == []
     out = resolve(_draft(), big)
     assert out.headline == ("Your third trade of the day and later cost you $674; "
                             f"overall your net is {M}$204.")
-    assert out.findings[1].evidence.startswith("It lost $550 over ")
-    assert out.playbook[0].why.startswith("Stopping after your first trade would have added $724,")
-    assert "+$" not in out.model_dump_json() and f"{M}$" not in out.headline.split("net is")[0]
+    assert out.findings[1].evidence.startswith(f"It netted {M}$550 over ")
+    assert out.playbook[0].why.startswith("Stopping after your first trade would have added +$724,")
+    assert out.playbook[1].why.startswith("Sitting out ")
+    assert " would have added +$" in out.playbook[1].why
+    assert [f.cost.display for f in out.findings] == ["$674", "$550"]
 
+
+# --- structural ruling (C1/N1/R1): |abs only on a loss-like field holding a loss ---
+# Fixture values: core.net < 0, find.1.net < 0, find.2.net < 0, find.3.net > 0,
+# find.1.impact > 0 (it hurt), find.3.impact < 0 (it helped), sim deltas > 0,
+# core.costs > 0, core.max_drawdown > 0, core.avg_win > 0, core.avg_loss < 0.
 
 @pytest.mark.parametrize("text", [
-    "Your third trade and later cost you {find.1.impact}.",
-    "It lost {find.2.net} over {find.2.n} trades.",
-    "Capping would have added {sim.cap_per_day.1.delta}.",
-    "You gave back about {core.max_drawdown} at worst.",
-    "Overall you made {core.net}.",
-    "The cost of {find.1.impact} came from late trades.",
-    "Your average loss {core.avg_loss} hurt.",  # "loss" as a noun says the direction too
+    # either-sign fields: the unsigned amount could hide a sign, whatever the words
+    "Overall your net is {core.net|abs}.",
+    "You lost {core.net|abs}.",                            # even when the word agrees
+    "Your profit, after costs, was {core.net|abs}.",       # re-review: nearest-noun games
+    "Your gain, after costs: {core.net|abs}.",
+    "Your loss, after your wins, was {find.3.net|abs}.",
+    "Your loss, net of winners, was {find.3.net|abs}.",
+    "Your net, after costs, is {core.net|abs}.",
+    "Net of costs: {core.net|abs}.",
+    "After costs: {core.net|abs}.",
+    "Your net after all losses is {core.net|abs}.",
+    "Your net with losers is {core.net|abs}.",
+    "Your result, after costs, was {find.2.net|abs}.",
+    "You didn't lose {core.net|abs}.",                     # R1 negation
+    "You avoided losing {core.net|abs}.",
+    "You stopped losing {core.net|abs}.",
+    "You didn't make {find.3.net|abs}.",
+    "Capping would have added {sim.cap_per_day.1.delta|abs}.",
+    "Without those trades you would have lost {sim.cap_per_day.1.delta|abs}.",
+    "Your average loss was {core.avg_loss|abs}.",
+    "Your average win was {core.avg_win|abs}.",
+    "Your 1R is {meta.r_usd|abs}.",                        # a risk unit, not money lost
+    "Your hit rate was {core.win_rate|abs}.",              # not usd at all
+    "Your median loss was {core.median_loss_pts|abs}.",
+    # a loss-like field that is not a loss: the segment helped (impact < 0)
+    "Skipping the opening window would likely have saved you {find.3.impact|abs}.",
+    "Skipping the opening window would probably have saved you {find.3.impact|abs}.",
+    "The opening window cost you {find.3.impact|abs}.",
 ])
-def test_signed_after_verb(big, text):
+def test_abs_not_allowed(big, text):
     vs = check(_draft(headline=text), big)
-    assert "signed_after_verb" in [v.code for v in vs], text
-    assert all(v.path == "headline" for v in vs)
+    assert codes(vs) == [("abs_not_allowed", "headline")], text
 
 
 @pytest.mark.parametrize("text", [
-    "Your net is {core.net}.",
+    "Your third trade and later cost you {find.1.impact}.",   # +$674 for a loss
+    "The cost of {find.1.impact} came from late trades.",
+    "Your costs came to {core.costs}.",
+    "Your worst drawdown was {core.max_drawdown}.",
+    "Your early window helped by {find.3.impact}.",           # -$520 for a gain
+    "Random trades would have shifted it by {find.1.confidence.baseline.p50}.",
+])
+def test_signed_loss(big, text):
+    vs = check(_draft(headline=text), big)
+    assert codes(vs) == [("signed_loss", "headline")], text
+
+
+@pytest.mark.parametrize("text", [
+    "It cost you {find.1.impact|abs}; your late window netted {find.2.net}.",
+    "Your net was {core.net}.",
     "Net {core.net} over {core.n} decisions.",
     "{core.net} overall.",
-    "You won {core.win_rate} of your trades.",  # not money: the sign rule is for usd
-    "It cost you {find.1.impact|abs}; it lost {find.2.net|abs}.",
-    "Capping would have added {sim.cap_per_day.1.delta|abs}.",
+    "You won {core.win_rate} of your trades.",
+    "Capping would have added {sim.cap_per_day.1.delta}.",
+    "Capping would have changed your net by {sim.cap_per_day.1.delta}.",
     "You gave back {core.max_drawdown|abs} at worst.",
-    "The opening window made {find.3.net|abs}.",
-    "Your costs came to {core.costs}.",
+    "Your worst drawdown was {core.max_drawdown|abs}.",       # no direction word needed
+    "Commissions cost you {core.costs|abs}.",
+    "Costs took {core.costs|abs} from you; you lost {core.costs|abs} to commissions.",
+    "The opening window netted {find.3.net}.",
+    "Your average loss was {core.avg_loss}.",
+    "Your 1R is {meta.r_usd}.",
+    "You lost {core.net}.",                                    # signed and agreeing
+    "Your profit, after costs, was {core.net}.",               # the sign shows the loss
+    "Skipping those trades would have saved you {find.1.impact|abs}.",
+    "Skipping those trades would likely have saved you {find.1.impact|abs}.",  # hedged
+    "Without them you would have made {find.1.impact|abs} more.",
+    "Trading less would save you {core.costs|abs} in commissions.",
+    "This cost you {find.1.impact|abs} over the period, up from last time.",
+    "You gave back {find.1.impact|abs} after your second trade.",
+    "Your worst drawdown took you down {core.max_drawdown|abs}.",
 ])
 def test_signed_and_unsigned_money_that_agrees(big, text):
-    assert check(_draft(headline=text), big) == []
+    assert check(_draft(headline=text), big) == [], text
 
 
 @pytest.mark.parametrize("text", [
-    "Overall you made {core.net|abs}.",                   # net is a loss
-    "The opening window lost {find.3.net|abs}.",          # its net is a gain
-    "Capping would have cost you {sim.cap_per_day.1.delta|abs}.",  # the delta is a gain
-    "The opening window cost you {find.3.impact|abs}.",   # impact < 0: it helped
+    "Overall you made {core.net}.",                       # net is a loss
+    "The opening window lost {find.3.net}.",              # its net is a gain
+    "Capping would have cost you {sim.cap_per_day.1.delta}.",  # the delta is a gain
     "Late trades made you {find.1.impact|abs}.",          # impact > 0: it hurt
     "You saved {core.max_drawdown|abs}.",                 # a drawdown is money lost
+    "That window was a {find.3.net} loss.",               # direction noun after the ref
+    "Your late trades were a {find.1.net} gain.",
+    "Your early trades lost: {find.3.net}.",              # punctuation skipped
+    "Your early trades lost, in total, {find.3.net}.",
+    # counterfactual loss words read the raw sign too (R1)
+    "Without those trades you would have lost {find.1.impact|abs}.",
+    "Skipping those trades would have cost you {find.1.impact|abs}.",
+    "Skipping those trades would likely have cost you {find.1.impact|abs}.",
 ])
 def test_verb_contradicts_sign(big, text):
     vs = check(_draft(headline=text), big)
     assert codes(vs) == [("verb_contradicts_sign", "headline")], text
 
 
-def test_signed_and_contradicting_reports_both(big):
-    vs = check(_draft(headline="Capping lost you {sim.cap_per_day.1.delta}."), big)
-    assert codes(vs) == [("signed_after_verb", "headline"), ("verb_contradicts_sign", "headline")]
+def test_a_word_before_and_a_noun_after_are_both_checked(big):
+    # "lost" agrees with find.2.net (< 0); "gain" after it does not
+    vs = check(_draft(headline="Your late window lost a {find.2.net} gain."), big)
+    assert codes(vs) == [("verb_contradicts_sign", "headline")]
+    assert "gain" in vs[0].detail
 
 
 def test_abs_on_a_non_number(big):
     vs = check(_draft(headline="The {find.2.label|abs} window."), big)
     assert codes(vs) == [("abs_not_numeric", "headline")]
+
+
+def test_abs_on_a_zero_loss_like_field_is_not_allowed(big):
+    zero = big.model_copy(deep=True)
+    zero.registry.fields["core.costs"] = zero.registry.fields["core.costs"].model_copy(update={"value": 0})
+    vs = check(_draft(headline="Commissions cost you {core.costs|abs}."), zero)
+    assert codes(vs) == [("abs_not_allowed", "headline")]
+    assert check(_draft(headline="Your costs came to {core.costs}."), zero) == []
 
 
 # --- phase 2 final review I1: a finding's cost and confidence are its own ----------
@@ -712,100 +788,6 @@ def test_next_100_needs_trades(big, text, bad):
     assert f"'{bad}'" in vs[0].detail
 
 
-# --- phase 2 residual C1/N1: |abs needs a direction, checked on both sides ---------
-# Fixture values: core.net < 0, find.1.net < 0, find.2.net < 0, find.3.net > 0,
-# find.1.impact > 0 (it hurt), find.3.impact < 0 (it helped), sim deltas > 0,
-# core.costs > 0, core.avg_win > 0, core.avg_loss < 0.
-
-@pytest.mark.parametrize("text", [
-    "Overall your net is {core.net|abs}.",                 # a loss shown as a bare $204
-    "You finished at {core.net|abs} for the period.",
-    "Your record came to {core.net|abs}.",
-    "Capping changed your net by {sim.cap_per_day.1.delta|abs}.",
-    "Your hit rate was {core.win_rate|abs}.",              # any numeric kind
-    "Your days added up to {find.1.net|abs}.",             # a sum phrase is no direction
-])
-def test_abs_without_direction(big, text):
-    vs = check(_draft(headline=text), big)
-    assert codes(vs) == [("abs_without_direction", "headline")], text
-
-
-@pytest.mark.parametrize("text", [
-    "That window was a {find.3.net|abs} loss.",            # direction noun after the ref
-    "That window ended {find.3.net|abs} in the red.",
-    "Your early trades lost, in total, {find.3.net|abs}.",  # punctuation and fillers skipped
-    "Your early trades lost: {find.3.net|abs}.",
-    "Your early trades lost \u2014 {find.3.net|abs}.",
-    "Your early trades lost \u2013 {find.3.net|abs}.",
-    "Your early trades lost - {find.3.net|abs}.",
-    "Your early trades lost; {find.3.net|abs}.",
-    "Your early trades lost (in all) {find.3.net|abs}.",
-    "Your early trades lost money: {find.3.net|abs}.",
-    "Your early trades were losers worth {find.3.net|abs}.",
-    "Your early trades lost you {find.3.net|abs}.",
-    "You paid {find.3.net|abs} for those trades.",
-    "You made {core.net|abs}.",
-    "Over the first half you were up {core.net|abs}.",
-    "Your late trades were a {find.1.net|abs} gain.",
-    "Your late trades ended {find.1.net|abs} in the green.",
-    "Your late trades were a {find.1.net|abs} profit.",
-    "Skipping the opening window would have saved you {find.3.impact|abs}.",  # it helped
-    "Without the opening window you would have made {find.3.impact|abs} more.",
-])
-def test_direction_after_the_ref_or_across_punctuation_is_sign_checked(big, text):
-    vs = check(_draft(headline=text), big)
-    assert codes(vs) == [("verb_contradicts_sign", "headline")], text
-
-
-def test_a_word_before_and_a_noun_after_are_both_checked(big):
-    # "lost" agrees with find.2.net (< 0); "gain" after it does not
-    vs = check(_draft(headline="Your late window lost a {find.2.net|abs} gain."), big)
-    assert codes(vs) == [("verb_contradicts_sign", "headline")]
-    assert "gain" in vs[0].detail
-
-
-@pytest.mark.parametrize("text", [
-    "That window was a {find.2.net} loss.",
-    "Your early trades made money: {find.3.net}.",
-    "Your loss was {core.net}.",
-])
-def test_signed_ref_with_a_direction_after_or_across_punctuation(big, text):
-    vs = check(_draft(headline=text), big)
-    assert codes(vs) == [("signed_after_verb", "headline")], text
-
-
-@pytest.mark.parametrize("text", [
-    # re-review probes that must pass: the copy's direction matches the money
-    "Capping would have saved you {sim.cap_per_day.1.delta|abs}.",
-    "Capping would have cut your losses by {sim.cap_per_day.1.delta|abs}.",
-    "Your average win was {core.avg_win|abs} and your average loss {core.avg_loss|abs}.",
-    "Your average loss was {core.avg_loss|abs}.",
-    "Your biggest drawdown took you down {core.max_drawdown|abs}.",
-    "You were down {core.max_drawdown|abs} at your worst.",
-    "Costs took {core.costs|abs} from you; you lost {core.costs|abs} to commissions.",
-    "Commissions cost you {core.costs|abs}.",
-    "Your 1R is {meta.r_usd} and a loss of {meta.r_usd|abs} is 1R.",
-    "Up to {sim.cap_per_day.1.delta|abs} more was possible.",
-    "Your gross loss was {core.avg_loss|abs}.",
-    "This cost you {find.1.impact|abs} over the period, up from last time.",
-    "Your early window made {find.3.net|abs}, while your later trades cost you {find.1.impact|abs}.",
-    "Your early window helped by {find.3.impact|abs}.",
-    "Your early window made you {find.3.impact|abs} more than the rest.",
-    "You gave back {find.1.impact|abs} after your second trade.",
-    "Your trades lost {find.2.net|abs}, and you won {core.n_wins} of them.",
-    "That window was a {find.2.net|abs} loss.",
-    "Your opening window ended {find.3.net|abs} in the green.",
-    "Your late window lost, in total, {find.2.net|abs}.",
-    # N3: sums and counterfactuals whose sign is consistent
-    "Your losing days added up to {find.1.net|abs}.",
-    "Skipping those trades would have saved you {find.1.impact|abs}.",
-    "Without them you would have made {find.1.impact|abs} more.",
-    "Trading less would save you {core.costs|abs} in commissions.",
-])
-def test_abs_with_a_direction_that_agrees(big, text):
-    assert check(_draft(headline=text), big) == [], text
-
-
 # --- phase 2 residual N3: descriptive phrasing passes, "into the close" flags -------
 
 @pytest.mark.parametrize("text", [
@@ -826,10 +808,3 @@ def test_descriptive_trading_phrases_pass(big, text):
 ])
 def test_trading_calls_still_flag(big, text, code):
     assert code in {v.code for v in check(_draft(headline=text), big)}, text
-
-
-def test_abs_on_points_is_sign_checked_and_on_rates_needs_only_a_direction(big):
-    assert check(_draft(headline="Your median loss was {core.median_loss_pts|abs}."), big) == []
-    assert check(_draft(headline="You won {core.win_rate|abs} of your trades."), big) == []
-    vs = check(_draft(headline="You lost {core.median_win_pts|abs} on a typical winner."), big)
-    assert codes(vs) == [("verb_contradicts_sign", "headline")]

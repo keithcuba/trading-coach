@@ -277,13 +277,13 @@ def test_checker_flags_non_strong_sims_and_segments_at_level_new(mixed_labels):
     # an EngineResult at level new that still holds non-strong sims and segments
     as_new = exp.model_copy(update={"meta": exp.meta.model_copy(update={"level": "new"})})
     draft = DraftReport.model_validate({
-        "headline": "Your " + "{" + weak_seg + ".label} trades made {" + weak_seg + ".net|abs}.",
+        "headline": "Your " + "{" + weak_seg + ".label} trades netted {" + weak_seg + ".net}.",
         "where_you_stand": ["core.net", f"{none_seg}.win_rate"],
         "findings": [],
         "playbook": [
-            {"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {" + WEAK_SIM + ".delta|abs}.",
+            {"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {" + WEAK_SIM + ".delta}.",
              "based_on": [WEAK_SIM]},
-            {"rule": strong_rule.model_dump(mode="json"), "why": "It added {" + strong_sim + ".delta|abs}.",
+            {"rule": strong_rule.model_dump(mode="json"), "why": "It added {" + strong_sim + ".delta}.",
              "based_on": [strong_sim]},
         ],
         "next_100": [{"target_id": "target.trades_per_day",
@@ -327,7 +327,7 @@ def test_checker_flags_non_strong_finding_at_level_new(mixed_labels):
         "where_you_stand": ["core.net"],
         "findings": [{"finding_id": weak, "title": "{" + weak + ".label}", "evidence": "{" + weak + ".n} trades.",
                       "cost": f"{weak}.impact", "confidence_from": f"{weak}.confidence"}],
-        "playbook": [{"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {sim.cap_per_day.1.delta|abs}.",
+        "playbook": [{"rule": {"kind": "cap_per_day", "n": 1}, "why": "It added {sim.cap_per_day.1.delta}.",
                       "based_on": [weak, "sim.cap_per_day.1"]}],
         "next_100": [], "not_sure_yet": [],
     })

@@ -341,9 +341,47 @@ def test_unsigned_needs_a_number(value, kind):
 def test_abs_ref_resolves_to_the_unsigned_magnitude():
     fields = {**_BASE, "find.1.net": f(Decimal("-550"), "usd")}
     draft = DraftReport.model_validate({
-        "headline": "It cost you {find.1.impact|abs}; it lost {find.1.net|abs}; net {core.net}.",
+        "headline": "It cost you {find.1.impact|abs}; it netted {find.1.net}; net {core.net}.",
         "where_you_stand": ["core.net"], "findings": [], "playbook": [], "next_100": [],
         "not_sure_yet": [],
     })
     out = resolve(draft, _result(fields))
-    assert out.headline == f"It cost you $1,849; it lost $550; net {M}$1,510."
+    assert out.headline == f"It cost you $1,849; it netted {M}$550; net {M}$1,510."
+
+
+def _headline(text: str) -> DraftReport:
+    return DraftReport.model_validate({
+        "headline": text, "where_you_stand": ["core.net"], "findings": [], "playbook": [],
+        "next_100": [], "not_sure_yet": [],
+    })
+
+
+@pytest.mark.parametrize("ref,value", [
+    ("find.1.net", Decimal("-550")),        # either-sign fields never lose their sign
+    ("core.net", Decimal("-1510.40")),
+    ("sim.cap_per_day.1.delta", Decimal("724")),
+    ("meta.r_usd", Decimal("21.24")),       # 1R is a risk unit, not money lost
+    ("find.1.impact", Decimal("-520")),     # an impact that helped
+    ("core.costs", Decimal("0")),           # not a loss: <= 0
+])
+def test_resolve_refuses_abs_outside_a_loss(ref, value):
+    # the structural sign guarantee holds even if check() was skipped
+    fields = {**_BASE, ref: f(value, "usd")}
+    with pytest.raises(ValueError, match="abs"):
+        resolve(_headline("It came to {" + ref + "|abs}."), _result(fields))
+
+
+@pytest.mark.parametrize("ref,value,expected", [
+    ("find.1.impact", Decimal("1849"), "$1,849"),
+    ("seg.time.1030-1100.impact", Decimal("549.6"), "$550"),
+    ("core.costs", Decimal("173.6"), "$174"),
+    ("core.max_drawdown", Decimal("231.16"), "$231"),
+    ("acct.ACC1.max_dd_eod", Decimal("80"), "$80.00"),
+    ("acct.ACC1.max_dd_realized", Decimal("75"), "$75.00"),
+    ("acct.ACC1.est_intraday_trailing", Decimal("90"), "$90.00"),
+    ("find.1.confidence.baseline.p50", Decimal("84.4"), "$84.40"),
+])
+def test_resolve_allows_abs_on_a_loss(ref, value, expected):
+    fields = {**_BASE, ref: f(value, "usd")}
+    assert resolve(_headline("It cost you {" + ref + "|abs}."), _result(fields)).headline == \
+        f"It cost you {expected}."

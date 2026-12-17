@@ -282,13 +282,14 @@ def test_voice_examples_pass_the_language_checks(result):
         d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line}]
         vs = check(DraftReport.model_validate(d), result)
         assert [v for v in vs if v.code != "unknown_ref"] == [], line
-    # final review C1: money after a direction word is unsigned in every example
-    from coach_engine.coach.checker import _direction_before, _language
+    # structural ruling: nets and deltas are signed in every example; |abs only on money lost
+    from coach_engine.coach.resolve import LOSS_LIKE
     from coach_engine.coach.schema import REF_TOKEN
-    after_verb = [(m.group(1), m.group(2)) for line in lines for m in REF_TOKEN.finditer(line)
-                  if m.group(1).endswith((".net", ".delta"))  # the money refs in the examples
-                  and _direction_before(_language(), line[:m.start()])]
-    assert len(after_verb) >= 4 and all(mod == "|abs" for _, mod in after_verb), after_verb
+    refs = [(m.group(1), m.group(2)) for line in lines for m in REF_TOKEN.finditer(line)]
+    money = [(r, mod) for r, mod in refs if r.endswith((".net", ".delta"))]
+    assert len(money) >= 5 and all(mod is None for _, mod in money), money
+    unsigned = [r for r, mod in refs if mod]
+    assert unsigned and all(r.rsplit(".", 1)[-1] in LOSS_LIKE for r in unsigned), unsigned
 
 
 def test_sdk_not_needed_with_an_injected_client(result, monkeypatch):
@@ -434,7 +435,7 @@ def test_common_words_and_substrings_of_account_names_are_not_refused(result, na
 
 
 @pytest.mark.parametrize("name,headline", [
-    ("Main Account 1", "Your account lost {core.net|abs} in the main session."),
+    ("Main Account 1", "Your account netted {core.net} in the main session."),
     ("Rule Breaker", "Your rule held."),  # its JSON keys hold "rule"; only prose is scanned
     ("Live Trading", "You stopped delivering late trades."),
 ])
@@ -579,6 +580,24 @@ def test_real_sdk_third_call_sends_the_append_only_transcript(result):
     marked = [(i, j) for i, m in enumerate(third) if isinstance(m["content"], list)
               for j, b in enumerate(m["content"]) if "cache_control" in b]
     assert marked == [(0, len(third[0]["content"]) - 1)]
+
+
+def test_system_prompt_money_examples_check_clean(result):
+    # structural ruling: the prompt teaches |abs on losses and signed nets/deltas, and
+    # each of its quoted examples passes the checker (the refused one is refused)
+    import re
+    s = system_prompt()
+    money = s[s.index("Money and its sign:"):s.index("- Use only field ids")]
+    for taught in ("cost you {find.1.impact|abs}", "your net was {core.net}",
+                   "would have added {sim.cap_per_day.2.delta}"):
+        assert taught in money, taught
+    examples = [q for q in re.findall(r'"([^"]*\{[^"]*)"', money)]
+    assert len(examples) >= 7, examples
+    for ex in examples:
+        d = _clean()
+        d["headline"] = ex[0].upper() + ex[1:] + "."
+        got = [v.code for v in check(DraftReport.model_validate(d), result) if v.path == "headline"]
+        assert got == (["abs_not_allowed"] if "{core.net|abs}" in ex else []), (ex, got)
 
 
 def test_system_prompt_teaches_unsigned_money_and_has_no_number_words():
