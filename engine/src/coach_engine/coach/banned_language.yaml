@@ -220,11 +220,26 @@ market_language:
   - "bull(?:ish)?|bear(?:ish)?"
   - "(?:support|resistance) (?:level|zone|line)s?"
   # buy/sell at a price condition (phase 2 final review I5): "Buy above VWAP",
-  # "Sell when price hits resistance". "You were selling too soon" passes.
-  # Descriptive, not advice (residual N3): "You buy at the open more than any other
-  # time" (habitual, after "you") and "Selling after a loss was your most common
-  # mistake" (after the trader's own result) pass; "Sell after the open" flags.
-  - '(?<!you )(?<!you usually )(?<!you often )(?<!you always )(?<!you mostly )(?<!you tend to )(?:buy|buys|buying|sell|sells|selling) (?:above|below|at|when|on|near|under|over|if|once|after(?! (?:a |an |your |each |every |the |that |one )?(?:loss|losses|losing|loser|losers|win|wins|winning|winner|winners|red|green|bad|good|big|stop|break|trade|trades|day|days)(?!\w)))(?![-\w])'
+  # "Sell when price hits resistance", "Buying above VWAP". Fail closed (ruling R2):
+  # the present tense flags after "you" as well ("You buy at the open", "Traders
+  # like you buy at the open"): a description and an instruction read the same, so
+  # the writer says it in the past tense ("You bought at the open more often").
+  # "after" is exempt only before the trader's own result, for a gerund subject
+  # ("Selling after a loss was your most common mistake"); "Selling after a red
+  # day" flags, and every imperative flags by the clause-initial pattern below.
+  - '(?:buy|buys|buying|sell|sells|selling) (?:above|below|at|when|on|near|under|over|if|once|after(?! (?:a |an |your |each |every |that )?(?:loss|losses|loser|losers|win|wins|winner|winners|(?:losing|winning) (?:days?|trades?|streaks?|sessions?|weeks?))(?!\w)))(?![-\w])'
+  # Ruling R2: a clause-initial imperative Buy / Sell / Short / Go long / Go short
+  # always flags, whatever follows ("Buy after a red day", "After a red day, buy",
+  # "Then sell", "Never buy after a gap"). A clause starts the text or follows
+  # . ! ? ; : , ( — – or a line break, optionally with a connective or adverb
+  # before the verb. "Short" as an adjective ("Short trades lost more", "Short
+  # holds") and "Buy/Sell orders" pass; past tense ("you bought", "you sold
+  # winners early") and gerund subjects ("Selling after a loss was...") never match.
+  - '(?:^|(?<=[.!?;:,(\n\u2014\u2013]))\s*(?:(?:and|then|so|but|or|just|always|never|only|simply|now|instead|please|do|don''t|do not|first|next|also)\s+)*(?:buy|sell|go\s+long|go\s+short|short(?!\s+(?:trades?|holds?|hold\s+times?|positions?|sides?|term|winners?|losers?|runs?|streaks?|sessions?|days?|breaks?|windows?|entries|periods?|ones?|and\s+long|or\s+long|time)(?!\w)))(?!\s+(?:orders?|trades?|sides?|fills?|entries|positions?)(?!\w))(?![-\w])'
+  # Ruling R2: advice framed as a condition, anywhere in a sentence: "If you buy
+  # above VWAP, you lose", "When you sell into strength". Past tense passes ("when
+  # you sold winners early").
+  - '(?:if|when|whenever|once|before|until|unless|as soon as) you (?:(?:only|just|always|never|usually|often|ever|do|don''t) )?(?:buy|sell|short|go long|go short)(?![-\w])'
   - '(?:price|prices|the market) (?:hits|reaches|touches|breaks|crosses|tests|gets to)'
   - "(?:rally|rallies|sell-?off|crash|breakout|breakdown) (?:is|will|coming|ahead)"
   - "(?:switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to|trade only|only trade) (?:only )?(?:the )?(?:{instruments})"

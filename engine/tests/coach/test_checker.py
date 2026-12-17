@@ -792,7 +792,6 @@ def test_next_100_needs_trades(big, text, bad):
 
 @pytest.mark.parametrize("text", [
     "Selling after a loss was your most common mistake.",
-    "You buy at the open more than any other time.",
     "You took profits too early on most winners.",
 ])
 def test_descriptive_trading_phrases_pass(big, text):
@@ -808,3 +807,64 @@ def test_descriptive_trading_phrases_pass(big, text):
 ])
 def test_trading_calls_still_flag(big, text, code):
     assert code in {v.code for v in check(_draft(headline=text), big)}, text
+
+
+# --- ruling R2: a clause-initial imperative buy/sell/short/go long always flags ----
+
+@pytest.mark.parametrize("text", [
+    # re-review R2 probes: "after" no longer shields a trade signal
+    "Buy after a red day.",
+    "Sell after a green day.",
+    "Buy after a big drop.",
+    "Buy after a break.",
+    "Sell after the break.",
+    "Buy after a stop run.",
+    "Buy after losing days.",
+    "Sell after a winning streak.",
+    "Buy after a loss.",                       # even after the trader's own result
+    "Sell now.",
+    "Buy.",
+    "Go long after a red day.",
+    "Go short.",
+    "Short after a big drop.",
+    "After a red day, buy.",                   # clause-initial after a comma
+    "Your plan: buy after a red day.",
+    "Your numbers are clear \u2014 sell after a winning streak.",
+    "Buy (after a red day).",
+    "Then sell after a winning streak.",
+    "Never buy after a red day.",
+    "Don't sell after a loss.",
+    "Selling after a red day works.",          # "after" exempt only before the trader's result
+    # advice framed as a condition
+    "If you buy above VWAP, you lose.",
+    "If you buy above VWAP you win more.",
+    "When you sell into strength, you win.",
+    "Whenever you go long after a gap, you lose.",
+    # fail closed: the present tense after "you" reads as an instruction too
+    "You buy at the open more than any other time.",
+    "You usually buy at support.",
+    "Traders like you buy at the open.",
+])
+def test_imperative_and_conditional_trade_calls_flag(big, text):
+    assert "market_language" in {v.code for v in check(_draft(headline=text), big)}, text
+
+
+@pytest.mark.parametrize("text", [
+    "You bought after a loss more often than after a win.",   # past tense
+    "You sold winners early.",
+    "You sold winners too early on most days.",
+    "You sold at a loss more often in the afternoon.",
+    "When you sold winners early, you gave back the most.",
+    "If you bought after a loss, you lost more.",
+    "You were selling too soon.",
+    "Selling after a loss was your most common mistake.",     # gerund subject
+    "Selling after a winning streak was your most common mistake.",
+    "Buying power was not the issue.",
+    "Short trades lost more than long trades.",               # "short" as an adjective
+    "Short holds hurt you most.",
+    "Short and long trades both lost.",
+    "Shorter holds lost more.",
+    "Buy orders filled late.",
+])
+def test_past_tense_gerunds_and_adjectives_pass(big, text):
+    assert check(_draft(headline=text), big) == [], text
