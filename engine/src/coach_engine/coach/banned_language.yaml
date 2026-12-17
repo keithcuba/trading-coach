@@ -1,0 +1,89 @@
+# Checker word lists (spec §9.4). SEED LIST: the lawyer review (Task 27) replaces it.
+#
+# Every pattern is a Python regex, matched case-insensitively and word-bounded:
+# the checker wraps each one in (?<!\w)(?:...)(?!\w), so write the phrase itself.
+# Phrase the patterns as recommendations, never as single ordinary words, so
+# coaching text such as "short hold time" or "long losing streak" passes.
+
+# Fixed labels that may hold a digit or a number word outside a {field.id} ref.
+# Literal text (not regex), matched as whole phrases, case-insensitively.
+fixed_labels:
+  - "next 100 trades"
+  - "next 100"
+  - "first 50 trades"   # the new-trader goal (§9.6)
+  - "1R"
+  - "first half"        # the halves of the history behind a confidence label (§9.2)
+  - "second half"
+  - "earlier half"
+  - "later half"
+  - "double down"
+  - "doubled down"
+  - "doubling down"
+
+# Number words are numbers the model invented, the same as digits (bare_digit).
+# "one" is left out: it is mostly a pronoun ("the one", "no one", "one of").
+number_words:
+  - zero
+  - two
+  - three
+  - four
+  - five
+  - six
+  - seven
+  - eight
+  - nine
+  - ten
+  - eleven
+  - twelve
+  - thirteen
+  - fourteen
+  - fifteen
+  - sixteen
+  - seventeen
+  - eighteen
+  - nineteen
+  - twenty
+  - thirty
+  - forty
+  - fifty
+  - sixty
+  - seventy
+  - eighty
+  - ninety
+  - hundreds?
+  - thousands?
+  - millions?
+  - dozens?
+  - half
+  - double
+  - triple
+  - twice
+  - thrice
+
+# Buy/sell/long/short recommendations, price direction, instrument picks (§5, §9.3).
+market_language:
+  - "(?:go|going|goes|get|getting) (?:long|short)"
+  - "buy(?:ing)? (?:the|a|some|more|calls|puts|dips?|breakouts?|pullbacks?)"
+  - "buy|buys|sell|sells|selling|sold"
+  - "shorting|short (?:the|rallies|pops|strength)"
+  - "long (?:the|dips|pullbacks|weakness)"
+  - "(?:the )?(?:price|prices|market|markets|futures|index|indices) (?:will|is going to|are going to|should|must|is about to|are about to|has to|is headed|is heading)"
+  - "bull(?:ish)?|bear(?:ish)?"
+  - "(?:support|resistance) (?:level|zone|line)s?"
+  - "(?:rally|rallies|sell-?off|crash|breakout|breakdown) (?:is|will|coming|ahead)"
+  - "(?:trade|trading|switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to) (?:only )?(?:the )?(?:ES|MES|NQ|MNQ|YM|MYM|RTY|M2K|CL|MCL|NG|GC|MGC|SI|SIL|HG|ZB|ZN|ZF|ZT|6E|6J|6B|BTC|MBT|ETH|crude|oil|gold|silver|copper|bonds|treasuries|nasdaq|s&p|dow|russell|euro|yen|bitcoin)"
+
+# Stop-size, profit-target and setup/entry rules: out of v1 (§4). "daily stop",
+# "stated stop" and "target win rate" are allowed and must not match.
+banned_rule_kind:
+  - "stop[- ]?loss(?:es)?"
+  - "stop (?:size|distance|placement|width)"
+  - "(?:wider|tighter|wide|tight|smaller|bigger|larger|hard|mental) stops?"
+  - "(?:move|moving|widen|widening|tighten|tightening|trail|trailing|raise|lower|place|placing|set|setting) (?:your |the |a )?stops?"
+  - "trailing stops?"
+  - "break-?even stops?"
+  - "(?:profit|price|exit) targets?"
+  - "take[- ]profits?"
+  - "scale out|scaling out"
+  - "setups?|set-ups?"
+  - "entry (?:location|signal|trigger|point|setup|pattern|criteria)s?"

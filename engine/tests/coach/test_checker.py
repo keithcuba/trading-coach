@@ -1,0 +1,311 @@
+"""Checker (§9.4): every rule the draft can break, one minimal draft per code."""
+
+import pytest
+from pydantic import ValidationError
+
+from coach_engine.coach.checker import Violation, check
+from coach_engine.coach.schema import DraftReport
+from coach_engine.result import EngineResult, analyze
+from test_result import ACCT, COPY, infos, make_fills, pattern_days  # the Task 12 fixture
+
+
+@pytest.fixture(scope="module")
+def big() -> EngineResult:
+    # find.1 seg.nth.3plus worse (strong), find.2 seg.time.1030-1100 worse (strong),
+    # find.3 seg.time.0930-0940 better (impact < 0); unsure.1 too_early;
+    # sim.cap_per_day.1 and sim.skip_window.1030-1100 strong, sim.cap_per_day.2 none.
+    return analyze(make_fills(pattern_days(), accounts=(ACCT, COPY)), infos(ACCT, COPY))
+
+
+def _clean() -> dict:
+    return {
+        "headline": "Your third trade of the day and later cost you {find.1.impact}; "
+                    "overall you made {core.net}.",
+        "where_you_stand": ["core.net", "core.win_rate", "core.rr_achieved", "core.breakeven_wr"],
+        "findings": [
+            {
+                "finding_id": "find.1",
+                "title": "Trades after your second of the day",
+                "evidence": "{find.1.n} of them won {find.1.win_rate} against {core.win_rate} overall, "
+                            "and they fed a long losing streak of {core.longest_losing_streak}.",
+                "cost": "find.1.impact",
+                "confidence_from": "find.1.confidence",
+            },
+            {
+                "finding_id": "find.2",
+                "title": "The {find.2.label} window",
+                "evidence": "It lost {find.2.net} over {find.2.n} trades; a short hold time is not the "
+                            "issue, your short trades and long trades both lost there.",
+                "cost": "find.2.impact",
+                "confidence_from": "find.2.confidence",
+            },
+        ],
+        "playbook": [
+            {
+                "rule": {"kind": "cap_per_day", "n": 1},
+                "why": "Stopping after your first trade would have added {sim.cap_per_day.1.delta}, "
+                       "and it held in the later half of your history.",
+                "based_on": ["find.1", "sim.cap_per_day.1"],
+            },
+            {
+                "rule": {"kind": "skip_window", "start": "10:30:00", "end": "11:00:00"},
+                "why": "Sitting out {find.2.label} would have added {sim.skip_window.1030-1100.delta}; "
+                       "keep your daily stop at 1R as stated.",
+                "based_on": ["find.2", "sim.skip_window.1030-1100"],
+            },
+        ],
+        "next_100": [
+            {"target_id": "target.win_rate",
+             "why": "Over the next 100 trades, aim for {target.win_rate.target} against "
+                    "{target.win_rate.baseline} now; the record supports it."},
+        ],
+        "not_sure_yet": [
+            {"segment_id": "unsure.1",
+             "note": "{unsure.1.label}: need {unsure.1.confidence.trades_needed} more trades."},
+        ],
+    }
+
+
+def _draft(**over) -> DraftReport:
+    return DraftReport.model_validate(_clean() | over)
+
+
+def _with(section: str, i: int, **fields) -> DraftReport:
+    d = _clean()
+    d[section][i] = d[section][i] | fields
+    return DraftReport.model_validate(d)
+
+
+def codes(vs: list[Violation]) -> list[tuple[str, str]]:
+    return [(v.code, v.path) for v in vs]
+
+
+# --- the brief's tests -------------------------------------------------------
+
+def test_clean_draft_passes(big):
+    assert check(_draft(), big) == []
+
+
+def test_unknown_ref(big):
+    vs = check(_draft(headline="You made {core.nope} and {core.net}."), big)
+    assert codes(vs) == [("unknown_ref", "headline")]
+    assert "core.nope" in vs[0].detail
+
+
+def test_numeric_ref_is_unknown_ref_not_bare_digit(big):
+    # Task 14 review M2: {5.0} is ref-shaped but no field id
+    vs = check(_draft(headline="You made {5.0} after {core.net}."), big)
+    assert codes(vs) == [("unknown_ref", "headline")]
+    assert "5.0" in vs[0].detail
+
+
+def test_unknown_ref_in_every_ref_slot(big):
+    d = _clean()
+    d["where_you_stand"] = ["core.net", "core.gone"]
+    d["findings"][0] |= {"cost": "find.1.nope", "confidence_from": "find.1.nothing"}
+    d["playbook"][0]["based_on"] = ["find.1", "sim.cap_per_day.9"]
+    d["next_100"][0]["why"] = "Aim for {target.win_rate.goal}."
+    d["not_sure_yet"][0]["note"] = "Need {unsure.1.more}."
+    assert codes(check(DraftReport.model_validate(d), big)) == [
+        ("unknown_ref", "where_you_stand[1]"),
+        ("unknown_ref", "findings[0].cost"),
+        ("unknown_ref", "findings[0].confidence_from"),
+        ("unknown_ref", "playbook[0].based_on[1]"),
+        ("unknown_ref", "next_100[0].why"),
+        ("unknown_ref", "not_sure_yet[0].note"),
+    ]
+
+
+def test_bare_digit(big):
+    vs = check(_draft(headline="You lost 803 dollars after {core.net}."), big)
+    assert codes(vs) == [("bare_digit", "headline")]
+    assert "'803'" in vs[0].detail
+
+
+@pytest.mark.parametrize("text,bad", [
+    ("Your 3rd trade lost {find.1.net}.", ["3rd"]),
+    ("From 9:30 to 9:40 you made {core.net}.", ["9:30", "9:40"]),
+    ("Keep the daily stop at 2R.", ["2R"]),
+    ("You won 29.9% of the time.", ["29.9%"]),
+    ("Over the next 50 trades, hold {core.win_rate}.", ["50"]),
+    # spelled-out numbers are invented numbers too
+    ("Your last three trades lost {core.net}.", ["three"]),
+    ("Half your trades came after a loss.", ["Half"]),
+    ("You double your size after a loss.", ["double"]),
+    ("Twenty trades, a hundred dollars.", ["Twenty", "hundred"]),
+])
+def test_bare_digit_cases(big, text, bad):
+    vs = check(_draft(headline=text), big)
+    assert [v.code for v in vs] == ["bare_digit"] * len(bad)
+    for v, word in zip(vs, bad, strict=True):
+        assert f"'{word}'" in v.detail
+
+
+@pytest.mark.parametrize("text", [
+    "Over the next 100 trades, hold {core.win_rate}.",
+    "Next 100 Trades: hold {core.win_rate}.",
+    "A daily stop at 1R would have cut {core.net}.",
+    "It held in the first half and the second half of your history.",
+    "One of your windows lost {find.2.net}; no one window made it back.",
+    "You kept doubling down on losers.",
+    "Your third trade and your first trade differ.",
+    "{seg.time.0930-0940.net} in the opening minutes.",
+])
+def test_fixed_labels_and_non_numbers_pass(big, text):
+    assert check(_draft(headline=text), big) == []
+
+
+def test_fixed_label_matches_whole_phrase_only(big):
+    vs = check(_draft(headline="Over the next 1000 trades or 11R."), big)
+    assert [v.detail.split("'")[1] for v in vs] == ["1000", "11R"]
+
+
+def test_rule_on_too_early(big):
+    # sims in the fixture are strong or none; mark the cited one too early
+    early = big.model_copy(deep=True)
+    for s in early.sims:
+        if s.ref == "sim.cap_per_day.1":
+            s.confidence.label = "too_early"
+    vs = check(_draft(), early)
+    assert codes(vs) == [("rule_on_too_early", "playbook[0].based_on[1]")]
+    assert "sim.cap_per_day.1" in vs[0].detail
+
+
+def test_rule_on_too_early_finding(big):
+    early = big.model_copy(deep=True)
+    early.findings[0].confidence.label = "too_early"
+    assert codes(check(_draft(), early)) == [("rule_on_too_early", "playbook[0].based_on[0]")]
+
+
+def test_rule_on_no_effect(big):
+    # sim.cap_per_day.2 is labelled "none": the engine found no gain worth proposing
+    d = _clean()
+    d["playbook"][0] |= {"rule": {"kind": "cap_per_day", "n": 2}, "based_on": ["find.1", "sim.cap_per_day.2"]}
+    assert codes(check(DraftReport.model_validate(d), big)) == [
+        ("rule_on_no_effect", "playbook[0].based_on[1]")]
+
+
+@pytest.mark.parametrize("text,phrase", [
+    ("Use a wider stop on {find.1.label} trades.", "wider stop"),
+    ("Set a profit target before entry.", "profit target"),
+    ("Take profit sooner.", "Take profit"),
+    ("Only take your best setups.", "setups"),
+    ("Move your stop to breakeven.", "Move your stop"),
+    ("A trailing stop would help.", "trailing stop"),
+    ("Your stop loss is too tight.", "stop loss"),
+    ("Pick a better entry location.", "entry location"),
+])
+def test_banned_rule_kind(big, text, phrase):
+    vs = check(_with("playbook", 0, why=text), big)
+    assert codes(vs) == [("banned_rule_kind", "playbook[0].why")]
+    assert phrase in vs[0].detail
+
+
+@pytest.mark.parametrize("text", [
+    "Your daily stop at 1R held.",
+    "Your stated stop was hit on {find.1.n} trades.",
+    "The target win rate is {target.win_rate.target}.",
+    "Set up your day before the open of your session.",
+    "Stop trading after your first loss.",
+])
+def test_rule_words_that_are_not_banned_rules(big, text):
+    assert check(_with("playbook", 0, why=text), big) == []
+
+
+@pytest.mark.parametrize("text,phrase", [
+    ("Go long after {find.1.label}.", "Go long"),
+    ("go short on Mondays.", "go short"),
+    ("Buy the dip instead.", "Buy the"),
+    ("Sell into strength.", "Sell"),
+    ("Short the open.", "Short the"),
+    ("Price will rise after lunch.", "Price will"),
+    ("Stay bullish.", "bullish"),
+    ("The market looks bearish.", "bearish"),
+    ("Trade NQ instead.", "Trade NQ"),
+    ("Switch to crude.", "Switch to crude"),
+])
+def test_market_language(big, text, phrase):
+    vs = check(_with("findings", 0, evidence=text), big)
+    assert codes(vs) == [("market_language", "findings[0].evidence")]
+    assert phrase in vs[0].detail
+
+
+@pytest.mark.parametrize("text", [
+    "A short hold time is not the issue.",
+    "It was a long losing streak.",
+    "Your short trades and your long trades both lost.",
+    "You held losers too long.",
+    "Keep the session short.",
+    "The record supports this rule.",
+    "You sized up after a loss.",
+    "Long vs short made no difference.",
+])
+def test_market_language_false_positives(big, text):
+    assert check(_with("findings", 0, evidence=text), big) == []
+
+
+def test_finding_not_in_engine(big):
+    vs = check(_with("findings", 0, finding_id="find.9", cost="find.1.impact"), big)
+    assert codes(vs) == [("finding_not_in_engine", "findings[0].finding_id")]
+    d = _clean()
+    d["playbook"][0]["based_on"] = ["find.9", "sim.cap_per_day.1"]
+    d["not_sure_yet"][0]["segment_id"] = "unsure.7"
+    assert codes(check(DraftReport.model_validate(d), big)) == [
+        ("finding_not_in_engine", "playbook[0].based_on[0]"),
+        ("finding_not_in_engine", "not_sure_yet[0].segment_id"),
+    ]
+
+
+def test_target_not_in_candidates(big):
+    vs = check(_with("next_100", 0, target_id="target.profit_factor"), big)
+    assert codes(vs) == [("target_not_in_candidates", "next_100[0].target_id")]
+
+
+def test_cost_not_a_loss(big):
+    # find.3 did better than the rest: its impact is negative, a gain, not a cost
+    vs = check(_with("findings", 0, cost="find.3.impact"), big)
+    assert codes(vs) == [("cost_not_a_loss", "findings[0].cost")]
+    assert "520" not in vs[0].detail  # names the field, never its value
+    zero = big.model_copy(deep=True)
+    zero.registry.fields["find.1.impact"].value = 0
+    assert codes(check(_draft(), zero)) == [("cost_not_a_loss", "findings[0].cost")]
+
+
+def test_cost_must_be_usd(big):
+    vs = check(_with("findings", 0, cost="find.1.n"), big)
+    assert codes(vs) == [("cost_not_a_loss", "findings[0].cost")]
+    assert "usd" in vs[0].detail
+
+
+# --- reporting ---------------------------------------------------------------
+
+def _messy() -> DraftReport:
+    d = _clean()
+    d["headline"] = "Go long: you lost 803 on {core.nope}."
+    d["findings"][1] |= {"finding_id": "find.8", "cost": "find.3.impact"}
+    d["playbook"][1] |= {"why": "Use a wider stop.", "based_on": ["sim.cap_per_day.2"]}
+    d["next_100"][0]["target_id"] = "target.nope"
+    return DraftReport.model_validate(d)
+
+
+def test_reports_all_violations_in_document_order(big):
+    assert codes(check(_messy(), big)) == [
+        ("unknown_ref", "headline"),
+        ("bare_digit", "headline"),
+        ("market_language", "headline"),
+        ("finding_not_in_engine", "findings[1].finding_id"),
+        ("cost_not_a_loss", "findings[1].cost"),
+        ("banned_rule_kind", "playbook[1].why"),
+        ("rule_on_no_effect", "playbook[1].based_on[0]"),
+        ("target_not_in_candidates", "next_100[0].target_id"),
+    ]
+    assert check(_messy(), big) == check(_messy(), big)
+
+
+def test_violation_is_frozen_and_details_hold_no_account_names(big):
+    vs = check(_messy(), big)
+    assert set(Violation.model_fields) == {"code", "path", "detail"}
+    with pytest.raises(ValidationError):
+        vs[0].code = "bare_digit"
+    for v in vs:
+        assert ACCT not in v.detail and COPY not in v.detail

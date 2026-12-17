@@ -23,6 +23,7 @@ unsigned dollar magnitude ("$1,849"), since its label already says cost.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -49,6 +50,23 @@ class UnknownRefError(KeyError):
 
     def __str__(self) -> str:
         return f"unknown field ref {{{self.ref}}}: not in the EngineResult registry"
+
+
+def lookup(fields: Mapping[str, Field], ref: str) -> Field:
+    """The registry field named by ref; UnknownRefError if there is none (a
+    ref-shaped token that is no field id, such as "5.0", is never a key)."""
+    if ref not in fields:
+        raise UnknownRefError(ref)
+    return fields[ref]
+
+
+def require_prefix(fields: Mapping[str, Field], ref: str) -> str:
+    """ref as a group prefix ("find.1.confidence"): some registry key must start
+    with ref plus "."; UnknownRefError otherwise."""
+    start = f"{ref}."
+    if not any(k.startswith(start) for k in fields):
+        raise UnknownRefError(ref)
+    return ref
 
 
 def _dec(v: Decimal | int | str) -> Decimal:
@@ -181,36 +199,25 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     """
     fields = result.registry.fields
 
-    def lookup(ref: str) -> Field:
-        if ref not in fields:
-            raise UnknownRefError(ref)
-        return fields[ref]
-
     def stat(ref: str) -> ResolvedStat:
-        return ResolvedStat(field_id=ref, display=format_value(lookup(ref)))
+        return ResolvedStat(field_id=ref, display=format_value(lookup(fields, ref)))
 
     def cost(ref: str) -> ResolvedStat:
-        fld = lookup(ref)
+        fld = lookup(fields, ref)
         if fld.kind != "usd":
             raise ValueError(f"finding cost {ref!r} must be a usd field, not {fld.kind!r}")
         return ResolvedStat(field_id=ref, display=_usd_mag(_dec(fld.value)))
 
-    def prefix(ref: str) -> str:
-        start = f"{ref}."
-        if not any(k.startswith(start) for k in fields):
-            raise UnknownRefError(ref)
-        return ref
-
     def sub(text: str) -> str:
         def one(m: re.Match[str]) -> str:
-            return format_value(lookup(m.group(1)))
+            return format_value(lookup(fields, m.group(1)))
         return REF_TOKEN.sub(one, text)
 
     return ResolvedReport(
         headline=sub(draft.headline),
         where_you_stand=[stat(x) for x in draft.where_you_stand],
         findings=[ResolvedFinding(finding_id=x.finding_id, title=sub(x.title), evidence=sub(x.evidence),
-                                  cost=cost(x.cost), confidence_from=prefix(x.confidence_from))
+                                  cost=cost(x.cost), confidence_from=require_prefix(fields, x.confidence_from))
                   for x in draft.findings],
         playbook=[ResolvedRule(rule=x.rule, why=sub(x.why), based_on=list(x.based_on))
                   for x in draft.playbook],

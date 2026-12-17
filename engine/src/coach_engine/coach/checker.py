@@ -1,0 +1,193 @@
+"""Checker (§9.4): rejects a DraftReport that breaks the coach's rules.
+
+check() returns every violation, not only the first, in document order (headline,
+where_you_stand, findings, playbook, next_100, not_sure_yet; within an item, field
+by field; within a text, by code and then by position), so the writer can retry
+with the whole list. An empty list means the draft may be resolved.
+
+Codes:
+- unknown_ref: a `{ref}` in prose, a where_you_stand id, a finding's cost, a
+  confidence_from prefix or a playbook sim that is not in the EngineResult.
+  A ref-shaped token that can't be a field id, such as `{5.0}`, is one too.
+- bare_digit: a digit, or a number word ("three", "half"), outside `{}`, other
+  than inside a fixed label from banned_language.yaml ("next 100 trades", "1R").
+- rule_on_too_early: a playbook rule's based_on names a too-early finding or sim.
+- rule_on_no_effect: based_on names a sim labelled "none" (it did not help, or
+  not enough to propose), which the engine never puts forward as a rule.
+- banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
+- market_language: prose that reads as a market call or trade signal.
+- finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
+  id is not one of the engine's findings / not-sure-yet segments.
+- target_not_in_candidates: a next_100 target that is not an engine candidate.
+- cost_not_a_loss: a finding's cost is not a usd field holding a loss (> 0, as
+  find.N.impact is when the segment hurt): the report shows cost unsigned.
+
+A violation's detail quotes only the draft's own text and field ids, never a
+registry value or account data.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from functools import cache
+from importlib.resources import files
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict
+
+from coach_engine.coach.resolve import UnknownRefError, lookup, require_prefix
+from coach_engine.coach.schema import REF_TOKEN, DraftReport
+from coach_engine.result import EngineResult
+
+Code = Literal[
+    "unknown_ref", "bare_digit", "rule_on_too_early", "rule_on_no_effect", "banned_rule_kind",
+    "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
+]
+
+
+class Violation(BaseModel):
+    """One broken rule: code, where (e.g. "findings[0].why"), and what, for the retry prompt."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: Code
+    path: str
+    detail: str
+
+
+# --- word lists -------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Language:
+    fixed_labels: re.Pattern[str]
+    numbers: re.Pattern[str]  # digit runs and number words
+    market: re.Pattern[str]
+    banned_rules: re.Pattern[str]
+
+
+def _bounded(alternatives: list[str]) -> re.Pattern[str]:
+    body = "|".join(f"(?:{a})" for a in alternatives)
+    return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+
+
+@cache
+def _language() -> _Language:
+    raw = yaml.safe_load(files("coach_engine.coach").joinpath("banned_language.yaml").read_text("utf-8"))
+    # longest label first, so "next 100 trades" wins over "next 100"
+    labels = sorted(raw["fixed_labels"], key=lambda s: (-len(s), s))
+    digits = r"\d+(?:[.,:]\d+)*(?:%|[A-Za-z]+)?"
+    return _Language(
+        fixed_labels=re.compile(
+            rf"(?<![\w.])(?:{'|'.join(re.escape(x) for x in labels)})(?![\w])", re.IGNORECASE),
+        numbers=re.compile(rf"(?<![\w.]){digits}|\d+|(?<!\w)(?:{'|'.join(raw['number_words'])})(?!\w)",
+                           re.IGNORECASE),
+        market=_bounded(raw["market_language"]),
+        banned_rules=_bounded(raw["banned_rule_kind"]),
+    )
+
+
+# --- the check --------------------------------------------------------------
+
+def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
+    """Every violation in draft against result, in document order (see module doc)."""
+    fields = result.registry.fields
+    lang = _language()
+    out: list[Violation] = []
+
+    def add(code: Code, path: str, detail: str) -> None:
+        v = Violation(code=code, path=path, detail=detail)
+        if v not in out:
+            out.append(v)
+
+    def known(ref: str) -> bool:
+        try:
+            lookup(fields, ref)
+        except UnknownRefError:
+            return False
+        return True
+
+    def prose(path: str, text: str) -> None:
+        for ref in REF_TOKEN.findall(text):
+            if not known(ref):
+                add("unknown_ref", path, f"{{{ref}}} is not a field in the engine result")
+        plain = REF_TOKEN.sub(" ", text)
+        unlabelled = lang.fixed_labels.sub(" ", plain)
+        for m in lang.numbers.finditer(unlabelled):
+            add("bare_digit", path, f"{m.group(0)!r} is a number written outside a {{field.id}} ref; "
+                                    "cite the engine field instead")
+        for m in lang.market.finditer(plain):
+            add("market_language", path, f"{m.group(0)!r} reads as a market call or trade signal; "
+                                         "talk only about the trader's own behavior")
+        for m in lang.banned_rules.finditer(plain):
+            add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
+                                          "which the coach never gives")
+
+    findings = {f.ref: f.confidence.label for f in result.findings}
+    sims = {s.ref: s.confidence.label for s in result.sims}
+    unsure = {u.ref for u in result.not_sure_yet}
+    targets = {t.ref for t in result.targets}
+
+    prose("headline", draft.headline)
+    for i, ref in enumerate(draft.where_you_stand):
+        if not known(ref):
+            add("unknown_ref", f"where_you_stand[{i}]", f"{ref} is not a field in the engine result")
+
+    for i, f in enumerate(draft.findings):
+        p = f"findings[{i}]"
+        if f.finding_id not in findings:
+            add("finding_not_in_engine", f"{p}.finding_id", f"{f.finding_id} is not one of the engine's findings")
+        prose(f"{p}.title", f.title)
+        prose(f"{p}.evidence", f.evidence)
+        if not known(f.cost):
+            add("unknown_ref", f"{p}.cost", f"{f.cost} is not a field in the engine result")
+        else:
+            fld = lookup(fields, f.cost)
+            if fld.kind != "usd":
+                add("cost_not_a_loss", f"{p}.cost", f"{f.cost} is a {fld.kind} field; cost must be a usd "
+                                                     "field holding a loss, such as find.N.impact")
+            elif Decimal(fld.value) <= 0:  # type: ignore[arg-type]
+                add("cost_not_a_loss", f"{p}.cost", f"{f.cost} is not a loss (zero or a gain); cost must "
+                                                     "be a loss, such as the impact of a finding that hurt")
+        try:
+            require_prefix(fields, f.confidence_from)
+        except UnknownRefError:
+            add("unknown_ref", f"{p}.confidence_from", f"{f.confidence_from} is not a group of fields "
+                                                        "in the engine result")
+
+    for i, r in enumerate(draft.playbook):
+        p = f"playbook[{i}]"
+        prose(f"{p}.why", r.why)
+        for j, ref in enumerate(r.based_on):
+            bp = f"{p}.based_on[{j}]"
+            if ref.startswith("find."):
+                label = findings.get(ref)
+                if label is None:
+                    add("finding_not_in_engine", bp, f"{ref} is not one of the engine's findings")
+                    continue
+            else:
+                label = sims.get(ref)
+                if label is None:
+                    add("unknown_ref", bp, f"{ref} is not a rule the engine simulated")
+                    continue
+            if label == "too_early":
+                add("rule_on_too_early", bp, f"{ref} is too early to say; it can't support a rule")
+            elif label == "none":
+                add("rule_on_no_effect", bp, f"{ref} has no effect worth proposing; it can't support a rule")
+
+    for i, t in enumerate(draft.next_100):
+        p = f"next_100[{i}]"
+        if t.target_id not in targets:
+            add("target_not_in_candidates", f"{p}.target_id",
+                f"{t.target_id} is not one of the engine's target candidates")
+        prose(f"{p}.why", t.why)
+
+    for i, u in enumerate(draft.not_sure_yet):
+        p = f"not_sure_yet[{i}]"
+        if u.segment_id not in unsure:
+            add("finding_not_in_engine", f"{p}.segment_id",
+                f"{u.segment_id} is not one of the engine's not-sure-yet segments")
+        prose(f"{p}.note", u.note)
+
+    return out
