@@ -161,9 +161,29 @@ def test_bare_digit_cases(big, text, bad):
     "Treat one another's losses the same; any one window can hurt.",
     "Someone, anyone, everyone: no one trade decides it.",
     "{seg.time.0930-0940.net} in the opening minutes.",
+    # fix round 2: pronoun and idiom uses of "one"
+    "This one cost you most.",
+    "That one hurt.",
+    "Which one matters?",
+    "At one point you gave back {core.net}.",
+    "One day, the pattern showed up.",
+    "A one-off loss is not a pattern.",
+    "Respect one's own limit.",
+    "Review them one by one.",
+    "Try a one-on-one review of {find.2.net}.",
 ])
 def test_fixed_labels_and_non_numbers_pass(big, text):
     assert check(_draft(headline=text), big) == []
+
+
+@pytest.mark.parametrize("text,bad", [
+    ("Pick one thing.", ["one"]),
+    ("Stop after one loss.", ["one"]),
+    ("Try one day a week.", ["one"]),
+])
+def test_count_uses_of_one_still_flag(big, text, bad):
+    vs = check(_draft(headline=text), big)
+    assert [v.code for v in vs] == ["bare_digit"]
 
 
 def test_fixed_label_matches_whole_phrase_only(big):
@@ -291,6 +311,8 @@ def test_rule_words_that_are_not_banned_rules(big, text):
     ("The open is about to crash.", "about to crash"),
     ("Instead, trade MES.", "trade MES"),
     ("Trade only MES.", "Trade only MES"),
+    ("Stay long the open.", "long the open"),
+    ("Short the close.", "Short the close"),
 ])
 def test_market_language(big, text, phrase):
     vs = check(_with("findings", 0, evidence=text), big)
@@ -315,6 +337,11 @@ def test_market_language(big, text, phrase):
     "You get short-tempered after a loss.",
     "You were selling too soon and buying back late.",
     "Your edge fades the longer the session runs.",
+    # fix round 2: hold-time prose with open/close
+    "Look at how long open positions sit.",
+    "Losers stay long open.",
+    "You took a long close on that day.",
+    "Your short open trades lost more.",
 ])
 def test_market_language_false_positives(big, text):
     assert check(_with("findings", 0, evidence=text), big) == []

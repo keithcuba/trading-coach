@@ -32,6 +32,16 @@ fixed_labels:
   - "each one"
   - "any one"
   - "one another"
+  - "this one"
+  - "that one"
+  - "which one"
+  - "at one point"
+  - "one by one"
+  - "one-off"
+  - "one-on-one"
+  - "one's"
+  # sentence-initial only: "One day, ..." (a count like "one day a week" still flags)
+  - "One day,"
 
 # Number words are numbers the model invented, the same as digits (bare_digit).
 # "one" is a number word too ("stop after one loss"); its pronoun uses are the
@@ -129,8 +139,8 @@ market_language:
   - '(?:buy|buying|sell|selling|short|shorting|long) (?:the )?(?:{instruments})(?![-\w])'
   - 'buy(?:ing)? (?:the |some |more )?(?:dips?|breakouts?|pullbacks?|lows?|weakness|calls|puts|market|open|close|news)(?![-\w])'
   - 'sell(?:ing)? (?:the |into )?(?:rally|rallies|rips?|pops?|strength|highs?|breakdowns?|market|open|close|news)(?![-\w])'
-  - 'short(?:ing)? (?:the )?(?:market|rally|rallies|rips?|pops?|strength|highs?|open|close)(?![-\w])'
-  - 'long (?:the )?(?:market|dips?|pullbacks?|weakness|lows?|open|close)(?![-\w])'
+  - 'short(?:ing)? (?:(?:the )?(?:market|rally|rallies|rips?|pops?|strength|highs?)|the (?:open|close))(?![-\w])'
+  - 'long (?:(?:the )?(?:market|dips?|pullbacks?|weakness|lows?)|the (?:open|close))(?![-\w])'
   - 'fad(?:e|ing) (?:the )?(?:rally|rallies|moves?|pops?|rips?|dips?|gaps?|open|close|highs?|lows?|strength|weakness|market|{instruments})(?![-\w])'
   - "(?:{instruments}) (?:is|are|will|should|looks?|could|might|may) (?:going to |about to |likely to |set to |to )?(?:rally|rise|fall|drop|go (?:up|down)|break(?: out| down)?|bounce|tank|crash|climb|dump|pump|rip)"
   - "(?:going|about) to (?:rally|crash|tank|break (?:out|down))"
