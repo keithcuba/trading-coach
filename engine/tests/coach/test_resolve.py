@@ -1,0 +1,182 @@
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from coach_engine.coach.resolve import (
+    ResolvedReport,
+    UnknownRefError,
+    format_value,
+    resolve,
+)
+from coach_engine.coach.schema import REF_PATTERN, DraftReport
+from coach_engine.result import EngineResult, Field, FieldRegistry
+
+M = "\u2212"  # Unicode minus
+
+
+def f(value, kind) -> Field:
+    return Field(value=value, kind=kind)
+
+
+def _result(fields: dict[str, Field]) -> EngineResult:
+    # resolve() reads only the registry; the other sections are irrelevant here
+    return EngineResult.model_construct(registry=FieldRegistry(fields=fields))
+
+
+# --- brief tests -------------------------------------------------------------
+
+def test_formats():
+    assert format_value(f(Decimal("-1510.0"), "usd")) == f"{M}$1,510"
+    assert format_value(f(Decimal("0.299"), "pct")) == "29.9%"
+    assert format_value(f(Decimal("2.3125"), "ratio")) == "2.31:1"
+    assert format_value(f(Decimal("3.5"), "pts")) == "3.50 pt"
+
+
+def test_unknown_ref_raises():
+    draft = DraftReport.model_validate({
+        "headline": "You made {core.net} and {core.nope}.",
+        "where_you_stand": ["core.net"],
+        "findings": [], "playbook": [], "next_100": [], "not_sure_yet": [],
+    })
+    with pytest.raises(UnknownRefError, match="core.nope") as exc:
+        resolve(draft, _result({"core.net": f(Decimal("10"), "usd")}))
+    assert isinstance(exc.value, KeyError)
+    assert exc.value.ref == "core.nope"
+
+
+# --- controller extras -------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("290"), "+$290"),
+    (Decimal("1234567.4"), "+$1,234,567"),
+    (Decimal("100"), "+$100"),
+    (Decimal("100.5"), "+$101"),  # half up, whole dollars at $100+
+    (Decimal("-45.2"), f"{M}$45.20"),
+    (Decimal("7.05"), "+$7.05"),
+    (Decimal("0.005"), "+$0.01"),
+    (Decimal("99.996"), "+$100"),  # rounds into the whole-dollar range
+    (Decimal("-99.99"), f"{M}$99.99"),
+    (Decimal("0"), "$0"),
+    (Decimal("0.00"), "$0"),
+    (Decimal("-0.001"), "$0"),  # rounds to zero: no sign
+    (0, "$0"),
+    (-12, f"{M}$12.00"),
+])
+def test_usd(value, expected):
+    assert format_value(f(value, "usd")) == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("-0.0525"), f"{M}5.3%"),  # half up away from zero
+    (Decimal("0.0005"), "0.1%"),
+    (Decimal("1"), "100.0%"),
+    (Decimal("0"), "0.0%"),
+    (Decimal("-0.0001"), "0.0%"),  # rounds to zero: no sign
+])
+def test_pct(value, expected):
+    assert format_value(f(value, "pct")) == expected
+
+
+def test_pts_and_ratio_negative_and_rounding():
+    assert format_value(f(Decimal("-2.125"), "pts")) == f"{M}2.13 pt"
+    assert format_value(f(Decimal("0.005"), "ratio")) == "0.01:1"
+    assert format_value(f(Decimal("12"), "ratio")) == "12.00:1"
+
+
+@pytest.mark.parametrize("value,expected", [
+    (7, "7"), (1234, "1,234"), (1234567, "1,234,567"), (Decimal("1000"), "1,000"), (-1500, f"{M}1,500"),
+])
+def test_count(value, expected):
+    assert format_value(f(value, "count")) == expected
+
+
+@pytest.mark.parametrize("seconds,expected", [
+    (Decimal("0"), "0s"),
+    (Decimal("42"), "42s"),
+    (Decimal("59.5"), "1m 0s"),  # half up to whole seconds first
+    (Decimal("60"), "1m 0s"),
+    (Decimal("90.5"), "1m 31s"),
+    (Decimal("754"), "12m 34s"),
+    (Decimal("3599"), "59m 59s"),
+    (Decimal("3600"), "1h 0m"),
+    (Decimal("3725"), "1h 2m"),  # seconds dropped at an hour or more
+    (Decimal("9000"), "2h 30m"),
+])
+def test_time_is_seconds(seconds, expected):
+    assert format_value(f(seconds, "time")) == expected
+
+
+def test_date_and_text():
+    assert format_value(f(date(2026, 3, 5), "date")) == "2026-03-05"
+    assert format_value(f("worth_testing", "text")) == "worth_testing"
+    assert format_value(f("ACC1: 3 fills had no time zone", "text")) == "ACC1: 3 fills had no time zone"
+
+
+def test_resolve_full_report():
+    fields = {
+        "core.net": f(Decimal("-1510.40"), "usd"),
+        "core.win_rate": f(Decimal("0.299"), "pct"),
+        "core.n": f(1234, "count"),
+        "core.median_hold_s": f(Decimal("754"), "time"),
+        "find.1.impact": f(Decimal("290"), "usd"),
+        "find.1.confidence.label": f("strong", "text"),
+        "seg.size.1.rr_achieved": f(Decimal("2.3125"), "ratio"),
+        "seg.size.1.avg_loss_pts": f(Decimal("3.5"), "pts"),
+        "sim.cap_per_day.2.delta": f(Decimal("45.2"), "usd"),
+        "target.win_rate.target": f(Decimal("0.35"), "pct"),
+        "unsure.1.confidence.trades_needed": f(40, "count"),
+        "meta.date_from": f(date(2026, 1, 2), "date"),
+    }
+    draft = DraftReport.model_validate({
+        "headline": "Since {meta.date_from} you netted {core.net} over {core.n} decisions.",
+        "where_you_stand": ["core.net", "core.win_rate"],
+        "findings": [{
+            "finding_id": "find.1",
+            "title": "Big size cost you {find.1.impact}",
+            "evidence": "Reward to risk {seg.size.1.rr_achieved}, average loss {seg.size.1.avg_loss_pts}, "
+                        "held {core.median_hold_s}; confidence {find.1.confidence.label}.",
+            "cost": "find.1.impact",
+            "confidence_from": "find.1.confidence",
+        }],
+        "playbook": [{
+            "rule": {"kind": "cap_per_day", "n": 2},
+            "why": "Capping would have added {sim.cap_per_day.2.delta}.",
+            "based_on": ["find.1", "sim.cap_per_day.2"],
+        }],
+        "next_100": [{"target_id": "target.win_rate", "why": "Aim for {target.win_rate.target}."}],
+        "not_sure_yet": [{"segment_id": "unsure.1", "note": "Need {unsure.1.confidence.trades_needed} more."}],
+    })
+
+    out = resolve(draft, _result(fields))
+
+    assert isinstance(out, ResolvedReport)
+    assert out.footer == "Not investment advice."
+    assert out.headline == f"Since 2026-01-02 you netted {M}$1,510 over 1,234 decisions."
+    fd = out.findings[0]
+    assert fd.title == "Big size cost you +$290"
+    assert fd.evidence == "Reward to risk 2.31:1, average loss 3.50 pt, held 12m 34s; confidence strong."
+    # ids and non-ref fields kept as they are
+    assert (fd.finding_id, fd.cost, fd.confidence_from) == ("find.1", "find.1.impact", "find.1.confidence")
+    assert out.where_you_stand == ["core.net", "core.win_rate"]
+    assert out.playbook[0].rule == draft.playbook[0].rule
+    assert out.playbook[0].based_on == ["find.1", "sim.cap_per_day.2"]
+    assert out.playbook[0].why == "Capping would have added +$45.20."
+    assert out.next_100[0].target_id == "target.win_rate"
+    assert out.next_100[0].why == "Aim for 35.0%."
+    assert out.not_sure_yet[0].segment_id == "unsure.1"
+    assert out.not_sure_yet[0].note == "Need 40 more."
+    # every ref substituted: no `{field.id}` left anywhere in the output
+    assert not REF_PATTERN.search(out.model_dump_json())
+
+
+def test_text_without_refs_passes_through():
+    draft = DraftReport.model_validate({
+        "headline": "A plain headline with no numbers.",
+        "where_you_stand": ["core.net"],
+        "findings": [], "playbook": [], "next_100": [],
+        "not_sure_yet": [{"segment_id": "unsure.1", "note": ""}],
+    })
+    out = resolve(draft, _result({}))
+    assert out.headline == "A plain headline with no numbers."
+    assert out.not_sure_yet[0].note == ""
