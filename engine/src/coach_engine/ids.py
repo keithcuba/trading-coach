@@ -1,6 +1,7 @@
 """Field id helpers shared by every module that builds or cites field ids.
 
-A field id is dot-joined components of [A-Za-z0-9_-] ("seg.nth.3plus.win_rate").
+A field id is dot-joined components of [A-Za-z0-9_-], at least two, and starts with
+a letter ("seg.nth.3plus.win_rate"), so a number such as "5.0" is never a field id.
 Segment keys and rule parameters are free text ("3+", "<1m", "1.5"), so each
 becomes one safe token through safe_token(); sim_ref() gives a rule's id prefix.
 """
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from coach_engine.simulate import Rule
 
-FIELD_ID = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
+FIELD_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+")
 _SAFE_CHARS = re.compile(r"[A-Za-z0-9_-]")
 _WORDS = {"+": "plus", "<": "lt", ">": "gt"}
 

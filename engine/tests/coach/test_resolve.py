@@ -46,6 +46,17 @@ def test_unknown_ref_raises():
     assert exc.value.ref == "core.nope"
 
 
+def test_numeric_ref_raises_not_passes_through():
+    # {5.0} passes the schema (ref-shaped) but is no field id: never left in the prose
+    draft = DraftReport.model_validate({
+        "headline": "You made {5.0}.", "where_you_stand": ["core.net"],
+        "findings": [], "playbook": [], "next_100": [], "not_sure_yet": [],
+    })
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(draft, _result({"core.net": f(Decimal("10"), "usd")}))
+    assert exc.value.ref == "5.0"
+
+
 # --- controller extras -------------------------------------------------------
 
 @pytest.mark.parametrize("value,expected", [

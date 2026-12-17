@@ -28,7 +28,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, ConfigDict
 
-from coach_engine.coach.schema import REF_PATTERN, DraftReport
+from coach_engine.coach.schema import REF_TOKEN, DraftReport
 from coach_engine.result import EngineResult, Field
 from coach_engine.simulate import RuleSpec
 
@@ -204,7 +204,7 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     def sub(text: str) -> str:
         def one(m: re.Match[str]) -> str:
             return format_value(lookup(m.group(1)))
-        return REF_PATTERN.sub(one, text)
+        return REF_TOKEN.sub(one, text)
 
     return ResolvedReport(
         headline=sub(draft.headline),

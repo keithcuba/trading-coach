@@ -7,8 +7,10 @@ from coach_engine.coach.schema import (
     REF_PATTERN,
     DraftReport,
     draft_report_json_schema,
+    extract_ref_tokens,
     extract_refs,
 )
+from coach_engine.ids import FIELD_ID
 from coach_engine.simulate import CapPerDay, SkipWindow
 
 
@@ -90,6 +92,24 @@ def test_malformed_braces_rejected(bad):
         DraftReport.model_validate(_report(headline=bad))
 
 
+def test_field_id_starts_with_a_letter():
+    assert FIELD_ID.fullmatch("seg.time.0930-0940.net")
+    assert FIELD_ID.fullmatch("sim.daily_stop.1_5.delta")
+    for bad in ["5.0", "1.net", "_a.b", "-a.b"]:
+        assert not FIELD_ID.fullmatch(bad)
+    with pytest.raises(ValidationError):
+        DraftReport.model_validate(_report(where_you_stand=["5.0"]))
+
+
+def test_numeric_ref_is_kept_for_the_checker():
+    # {5.0} is ref-shaped: the schema lets it through so the checker reports it as
+    # unknown_ref, instead of a brace error or a bare number.
+    r = DraftReport.model_validate(_report(headline="Lost {5.0} after {core.net}"))
+    assert extract_refs(r.headline) == ["core.net"]
+    assert extract_ref_tokens(r.headline) == ["5.0", "core.net"]
+    assert REF_PATTERN.search("{5.0}") is None
+
+
 def test_bare_digits_left_to_checker():
     # Digits outside refs are the checker's bare_digit violation, not a schema error.
     r = DraftReport.model_validate(_report(headline="Lost 803 dollars after {core.net}"))
@@ -117,24 +137,48 @@ def test_item_ids_validated():
 def test_based_on_accepts_sim_ref_and_rejects_others():
     r = DraftReport.model_validate(_report())
     assert r.playbook[0].based_on == ["find.1", "sim.cap_per_day.2"]
-    ok = _report()
-    ok["playbook"][0]["based_on"] = ["sim.no_size_up_after_loss"]
-    DraftReport.model_validate(ok)
-    for bad in [[], ["seg.nth.3plus"], ["sim."], ["unsure.1"]]:
+    for good in [["sim.no_size_up_after_loss"], ["sim.skip_window.1030-1100"], ["sim.daily_stop.1_5"],
+                 ["find.12", "sim.cooldown.10"]]:
+        ok = _report()
+        ok["playbook"][0]["based_on"] = good
+        DraftReport.model_validate(ok)
+    for bad in [[], ["seg.nth.3plus"], ["sim."], ["unsure.1"],
+                ["sim.cap_per_day.2.delta"],      # a field of the sim, not the sim
+                ["sim.stop_size.4"],              # not a rule kind
+                ["sim.cap_per_day"],              # a parameterised kind needs its parameter
+                ["sim.no_size_up_after_loss.1"],  # a kind without one takes none
+                ["find.1.impact"], ["find.0"], ["target.win_rate"]]:
         b = _report()
         b["playbook"][0]["based_on"] = bad
         with pytest.raises(ValidationError):
             DraftReport.model_validate(b)
 
 
+def _rule_errors(rule: dict) -> list[dict]:
+    bad = _report()
+    bad["playbook"][0]["rule"] = rule
+    with pytest.raises(ValidationError) as exc:
+        DraftReport.model_validate(bad)
+    return exc.value.errors()
+
+
 def test_rule_is_rulespec():
     r = DraftReport.model_validate(_report())
     assert isinstance(r.playbook[0].rule, CapPerDay)
     assert isinstance(r.playbook[1].rule, SkipWindow)
-    bad = _report()
-    bad["playbook"][0]["rule"] = {"kind": "stop_size", "points": 4}
-    with pytest.raises(ValidationError):
-        DraftReport.model_validate(bad)
+    # an unknown kind fails on the discriminator itself, at the rule
+    errs = _rule_errors({"kind": "stop_size", "points": 4})
+    assert [(e["type"], e["loc"]) for e in errs] == [("union_tag_invalid", ("playbook", 0, "rule"))]
+    assert "stop_size" in errs[0]["msg"]
+    # a known kind with the wrong shape fails inside that kind's model only
+    errs = _rule_errors({"kind": "cap_per_day", "minutes": 5})
+    assert sorted((e["type"], e["loc"]) for e in errs) == [
+        ("extra_forbidden", ("playbook", 0, "rule", "cap_per_day", "minutes")),
+        ("missing", ("playbook", 0, "rule", "cap_per_day", "n")),
+    ]
+    # no tag at all
+    errs = _rule_errors({"n": 2})
+    assert [(e["type"], e["loc"]) for e in errs] == [("union_tag_not_found", ("playbook", 0, "rule"))]
 
 
 def test_extra_keys_forbidden():

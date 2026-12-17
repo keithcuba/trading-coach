@@ -611,3 +611,24 @@ def test_day_down_1r_keys_are_exactly_the_daily_stop_1_drops():
     kept = {d.id for d in apply_rule(ds, DailyStop(r_multiple=D(1)), r)}
     dropped = {d.id for d in ds} - kept
     assert down == dropped == {"D1", "D2", "D12", "D13", "D23"}
+
+
+# --- rule specs forbid extra keys (Task 14 review M5) -----------------------
+
+def test_rule_specs_forbid_extra_keys():
+    with pytest.raises(ValidationError) as exc:
+        CapPerDay.model_validate({"kind": "cap_per_day", "n": 2, "points": 4})
+    assert [e["type"] for e in exc.value.errors()] == ["extra_forbidden"]
+    with pytest.raises(ValidationError):
+        Cooldown(minutes=5, stop=3)
+    with pytest.raises(ValidationError):
+        TypeAdapter(RuleSpec).validate_python({"kind": "max_size", "n": 1, "target": 8})
+
+
+def test_rule_spec_round_trips_with_its_own_id():
+    # model_dump() includes the computed id; reading it back must work, and a wrong id must not
+    rule = DailyStop(r_multiple=D("1.5"))
+    assert DailyStop.model_validate(rule.model_dump()) == rule
+    assert DailyStop.model_validate_json(rule.model_dump_json()) == rule
+    with pytest.raises(ValidationError):
+        DailyStop.model_validate({"kind": "daily_stop", "r_multiple": "1.5", "id": "daily_stop.2"})
