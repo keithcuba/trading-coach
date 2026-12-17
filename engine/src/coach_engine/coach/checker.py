@@ -51,13 +51,20 @@ Codes:
 - rule_spec_differs: a playbook rule maps to an engine sim or starter rule but its
   spec is not that rule's, field by field (as JSON: "2.0" is not "2"), so the
   trader would see numbers the engine never simulated.
-- signed_after_verb: a signed usd ref right after a direction word ("cost you
-  {find.1.impact}", "lost {find.2.net}"); the word says the direction, so the ref
-  must be unsigned, `{id|abs}`. direction_words / direction_fillers in the YAML.
-- verb_contradicts_sign: a usd ref (signed or not) after a loss word whose money
-  went up, or after a gain word whose money went down. A field's direction is its
-  value, except for cost-like fields (impact, costs, drawdowns, 1R in dollars, and
-  a finding's or segment's impact baseline), where a positive value is money lost.
+- signed_after_verb: a signed usd ref with a direction ("cost you {find.1.impact}",
+  "lost: {find.2.net}", "a {find.2.net} loss"); the words say the direction, so the
+  ref must be unsigned, `{id|abs}`. The ref has a direction when a direction word
+  comes before it in its clause, with only fillers and the punctuation , : ; — – - ( )
+  between, or a direction noun right after it (direction_words, direction_fillers,
+  direction_after in the YAML).
+- verb_contradicts_sign: a usd ref (signed or not), or an |abs pts or r ref, whose
+  direction, before or after it, says the other way from its value. A field's
+  direction is its value, except for cost-like fields (impact, costs, drawdowns, 1R
+  in dollars, and a finding's or segment's impact baseline), where a positive value
+  is money lost. A gain word after a counterfactual ("would have saved you") reads
+  the value's own sign: a positive impact, cost or sim delta would have been gained.
+- abs_without_direction: an `{id|abs}` ref with no direction on either side: the
+  sign is gone ("your net is {core.net|abs}" shows a loss as "$204").
 - abs_not_numeric: `{id|abs}` on a text or date field.
 - too_few_findings: an experienced report with no finding while the engine has at
   least one finding that cost money (impact > 0).
@@ -105,7 +112,8 @@ Code = Literal[
     "market_language", "finding_not_in_engine", "target_not_in_candidates", "cost_not_a_loss",
     "rule_not_simulated", "rule_sim_not_cited", "rule_sim_mismatch", "finding_not_strong",
     "evidence_not_strong", "cost_not_own_impact", "confidence_not_own", "rule_spec_differs",
-    "signed_after_verb", "verb_contradicts_sign", "abs_not_numeric", "too_few_findings",
+    "signed_after_verb", "verb_contradicts_sign", "abs_not_numeric", "abs_without_direction",
+    "too_few_findings",
     "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
 ]
 
@@ -135,7 +143,9 @@ class _Language:
     numbers: re.Pattern[str]  # digit runs and number words
     market: re.Pattern[str]
     banned_rules: re.Pattern[str]
-    direction: re.Pattern[str]  # a direction word, then fillers, at the end of the text before a ref
+    direction: re.Pattern[str]  # one direction word, filler or punctuation mark at the end of a text
+    direction_after: re.Pattern[str]  # a direction noun at the start of the text after a ref
+    counterfactual: re.Pattern[str]  # "would have" at the end of the text before a gain word
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -171,20 +181,76 @@ def _language() -> _Language:
         market=_bounded([m.replace("{instruments}", instruments) for m in raw["market_language"]]),
         banned_rules=_bounded(raw["banned_rule_kind"]),
         direction=_direction(raw["direction_words"], raw["direction_fillers"]),
+        direction_after=_direction_after(raw["direction_after"]),
+        counterfactual=re.compile(rf"(?<!\w)(?:{'|'.join(raw['counterfactual'])})\s+$", re.IGNORECASE),
     )
 
 
+def _alt(xs: list[str]) -> str:
+    """One alternation, longest first, with each space matching any whitespace."""
+    return "|".join(x.replace(" ", r"\s+") for x in sorted(xs, key=lambda x: (-len(x), x)))
+
+
+# punctuation that stays inside a clause between a direction word and its ref
+_CLAUSE_PUNCT = r"[,:;\u2014\u2013\-()]"
+
+
 def _direction(words: dict[str, list[str]], fillers: list[str]) -> re.Pattern[str]:
-    def alt(xs: list[str]) -> str:  # longest first, so "gave back" wins over shorter words
-        return "|".join(sorted(xs, key=lambda x: (-len(x), x)))
-    loss = alt([w.replace(" ", r"\s+") for w in words["loss"]])
-    gain = alt([w.replace(" ", r"\s+") for w in words["gain"]])
-    return re.compile(rf"(?<!\w)(?:(?P<loss>{loss})|(?P<gain>{gain}))(?:\s+(?:{alt(fillers)}))*\s+$",
+    """The last token of a text: a loss or gain word, a filler or a clause punctuation
+    mark. search() returns the leftmost start that reaches the end, so the longest
+    phrase ending there wins ("added up to" over "to", "cut your losses" over "losses")."""
+    return re.compile(rf"(?<!\w)(?:(?P<loss>{_alt(words['loss'])})|(?P<gain>{_alt(words['gain'])})"
+                      rf"|(?P<filler>{_alt(fillers)}))(?!\w)\s*$|(?P<punct>{_CLAUSE_PUNCT})\s*$",
                       re.IGNORECASE)
 
 
-def _money_direction(ref: str, value: Decimal) -> int:
-    """+1 if the usd field's value is money gained, -1 if lost, 0 if zero."""
+def _direction_after(nouns: dict[str, list[str]]) -> re.Pattern[str]:
+    return re.compile(rf"^\s*(?:(?:net|total|overall)\s+)?(?:(?P<loss>{_alt(nouns['loss'])})"
+                      rf"|(?P<gain>{_alt(nouns['gain'])}))(?!\w)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _Direction:
+    """A direction the words give a ref: loss or gain, the words, and whether a gain
+    word is counterfactual ("would have saved you")."""
+    loss: bool
+    words: str
+    counterfactual: bool = False
+    after: bool = False  # a noun after the ref rather than a word before it
+
+
+def _direction_before(lang: _Language, before: str) -> _Direction | None:
+    """The direction word in the same clause before a ref, skipping fillers and clause
+    punctuation; None if a sentence end or any other word comes first."""
+    while True:
+        m = lang.direction.search(before)
+        if m is None:
+            return None
+        if m.group("loss") is None and m.group("gain") is None:  # a filler or punctuation
+            before = before[:m.start()]
+            continue
+        word = " ".join((m.group("loss") or m.group("gain")).split())
+        if m.group("loss") is not None:
+            return _Direction(loss=True, words=word)
+        return _Direction(loss=False, words=word,
+                          counterfactual=lang.counterfactual.search(before[:m.start()]) is not None)
+
+
+def _direction_after_ref(lang: _Language, after: str) -> _Direction | None:
+    m = lang.direction_after.match(after)
+    if m is None:
+        return None
+    return _Direction(loss=m.group("loss") is not None,
+                      words=" ".join((m.group("loss") or m.group("gain")).split()), after=True)
+
+
+def _money_direction(ref: str, value: Decimal, counterfactual: bool = False) -> int:
+    """+1 if the usd field's value is money gained, -1 if lost, 0 if zero.
+
+    counterfactual: the value is what a change would have gained, so its own sign
+    counts, cost-like or not (a positive impact or cost avoided is a gain)."""
+    if counterfactual:
+        return (value > 0) - (value < 0)
     parts = ref.split(".")
     cost_like = parts[-1] in _COST_LIKE or (
         ref.startswith(_IMPACT_OWNERS) and ".confidence.baseline." in ref)
@@ -222,8 +288,9 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             fld = lookup(fields, ref)
             if unsigned and fld.kind in ("text", "date"):
                 add("abs_not_numeric", path, f"{{{ref}|abs}} is a {fld.kind} field; |abs is for numbers only")
-            if fld.kind == "usd":
-                money_words(path, text[:m.start()], ref, unsigned, Decimal(fld.value))  # type: ignore[arg-type]
+            if fld.kind not in ("text", "date") and (unsigned or fld.kind == "usd"):
+                money_words(path, text[:m.start()], text[m.end():], ref, unsigned, fld.kind,
+                            Decimal(fld.value))  # type: ignore[arg-type]
         plain = REF_TOKEN.sub(" ", text)
         unlabelled = lang.fixed_labels.sub(" ", plain)
         for m in lang.numbers.finditer(unlabelled):
@@ -236,20 +303,31 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
                                           "which the coach never gives")
 
-    def money_words(path: str, before: str, ref: str, unsigned: bool, value: Decimal) -> None:
-        """A usd ref after a direction word: unsigned, and the word must match the money."""
-        w = lang.direction.search(before)
-        if w is None:
-            return
-        word = " ".join((w.group("loss") or w.group("gain")).split())
-        if not unsigned:
-            add("signed_after_verb", path, f"{{{ref}}} follows {word!r}, which already says the "
-                                           f"direction; write {{{ref}|abs}}, or cite the signed value "
-                                           f"on its own (\"net {{{ref}}}\")")
-        direction = _money_direction(ref, value)
-        if (w.group("loss") and direction > 0) or (w.group("gain") and direction < 0):
-            add("verb_contradicts_sign", path, f"{{{ref}}} follows {word!r}, but that money went the "
-                                               "other way; use a verb that matches its sign")
+    def money_words(path: str, before: str, after: str, ref: str, unsigned: bool, kind: str,
+                    value: Decimal) -> None:
+        """A numeric ref and the direction its words give it, before and after.
+
+        Signed usd: no direction words. |abs: some direction word, and (usd, pts, r)
+        every one of them matching the value's sign."""
+        found = [d for d in (_direction_before(lang, before), _direction_after_ref(lang, after)) if d]
+        shown = f"{{{ref}|abs}}" if unsigned else f"{{{ref}}}"
+        if unsigned and not found:
+            add("abs_without_direction", path, f"{shown} has no direction word before it in its clause "
+                                               "(lost, cost you, made, would have added...) and no loss/gain "
+                                               f"noun right after it, so its sign is lost; cite {{{ref}}} "
+                                               "signed, or say which way the money went")
+        for d in found:
+            where = f"is followed by {d.words!r}" if d.after else f"follows {d.words!r}"
+            if not unsigned:
+                add("signed_after_verb", path, f"{shown} {where}, which already says the direction; "
+                                               f"write {{{ref}|abs}}, or cite the signed value on its "
+                                               f"own (\"net {{{ref}}}\")")
+            if kind not in ("usd", "pts", "r"):
+                continue
+            direction = _money_direction(ref, value, d.counterfactual)
+            if (d.loss and direction > 0) or (not d.loss and direction < 0):
+                add("verb_contradicts_sign", path, f"{shown} {where}, but that money went the other "
+                                                   "way; use words that match its sign")
 
     findings = {f.ref: f.confidence.label for f in result.findings}
     # labels a finding may have at some level but not at this one (worth_testing at level

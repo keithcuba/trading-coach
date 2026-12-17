@@ -111,23 +111,50 @@ number_words:
   - thrice
   - 'per ?cent(?:age)?s?'
 
-# Money sign against verb (phase 2 final review C1). A usd ref right after one of
-# these words (regex, case-insensitive), with only direction_fillers between, must
-# be unsigned, {id|abs}: the word already says which way the money went, so a sign
-# would say it twice or contradict it ("cost you +$674"). The checker also compares
-# the word with the value's real direction (verb_contradicts_sign). Signed refs are
-# for standalone figures ("your net is {core.net}").
+# Money sign against verb (phase 2 final review C1, residual ruling). Every list
+# below is regex, matched case-insensitively and word-bounded.
+#
+# A usd ref has a direction when, in the same clause before it, a direction_word
+# comes with only direction_fillers and the punctuation , : ; — – - ( ) between
+# ("lost, in total, {x|abs}", "lost money: {x|abs}"), or when a direction_after
+# noun follows it right away, optionally after net/total/overall ("a {x|abs}
+# loss", "{x|abs} in the red"). A sentence end (. ! ?) or any other word breaks
+# the clause. Where several phrases end at the same place the longest wins, so
+# "added up to" is a filler, not "up", and "cut your losses" is a gain.
+# Sums ("added up to") are fillers: they carry no direction of their own.
+# - A signed ref with a direction (either side) is signed_after_verb: the words
+#   already say the direction; write {id|abs}. Signed refs are for standalone
+#   figures ("your net is {core.net}").
+# - {id|abs} with no direction on either side is abs_without_direction: the sign
+#   would be lost ("your net is $204" for −$204).
+# - Every direction found, before and after, is compared with the value's real
+#   direction (verb_contradicts_sign). A gain word after a counterfactual ("would
+#   have saved you", "would save you", "would have made") reads the raw value: a
+#   sim delta, or a cost-like field (impact, costs) that would have been avoided,
+#   is a gain when it is positive.
 direction_words:
   loss: [lost, lose, loses, losing, 'cost', costs, costing, 'gave back', 'give back', 'gives back',
          'giving back', 'given back', 'gave up', 'give up', 'gives up', 'giving up', 'given up',
          dropped, drop, drops, dropping, bled, bleed, bleeds, bleeding, shed, sheds, sank, burned,
-         burnt, hurt, hurts, down, loss, losses, 'wiped out']
+         burnt, hurt, hurts, down, loss, losses, 'wiped out', took, paid, pay, pays, paying, spent,
+         spend, spends, 'losers?', 'in the red',
+         'losing (?:days?|trades?|sessions?|weeks?|months?|streaks?|windows?|stretch(?:es)?)']
   gain: [made, make, makes, making, gained, gain, gains, gaining, earned, earn, earns, earning, won,
          win, wins, winning, saved, save, saves, saving, added, add, adds, adding, banked, pocketed,
-         recovered, up, profit, profits]
+         recovered, up, profit, profits, helped, help, helps, 'winners?', 'in the green',
+         'winning (?:days?|trades?|sessions?|weeks?|months?|streaks?|windows?|stretch(?:es)?)',
+         '(?:cut|cuts|cutting|reduced?|reduces|reducing|trimm?(?:ed|ing|s)?) (?:your |the )?(?:losses|loss|costs|drawdowns?)']
 direction_fillers: [you, yourself, us, them, me, about, around, roughly, nearly, almost, over, under,
                     only, just, another, extra, further, a, an, total, of, more, less, than, at,
-                    least, most, close, to, some, back, still, already]
+                    least, most, close, to, some, back, still, already, in, all, overall, money,
+                    worth, by, is, was, were, are,
+                    'add(?:s|ed)? up to']
+# Direction nouns right after a ref: "a {find.2.net|abs} loss", "{x|abs} in the green".
+direction_after:
+  loss: ['loss(?:es)?', 'in the red']
+  gain: ['gains?', 'profits?', 'in the green']
+# A gain word right after one of these is a counterfactual (see above).
+counterfactual: ["(?:would|could|might)(?:\\s+have|'ve)?", "you'd(?:\\s+have)?"]
 
 # Instruments, in one place: {instruments} in a market_language pattern stands
 # for this list as one alternation (regex, matched case-insensitively).
@@ -182,7 +209,7 @@ market_language:
   - '(?:go|going|goes|get|getting) (?:long|short)(?![-\w])'
   - '(?:buy|buying|sell|selling|short|shorting|long) (?:the )?(?:{instruments})(?![-\w])'
   - 'buy(?:ing)? (?:the |some |more )?(?:dips?|breakouts?|pullbacks?|lows?|weakness|calls|puts|market|open|close|news)(?![-\w])'
-  - 'sell(?:ing)? (?:the |into )?(?:rally|rallies|rips?|pops?|strength|highs?|breakdowns?|market|open|close|news)(?![-\w])'
+  - 'sell(?:ing)? (?:the |into (?:the )?)?(?:rally|rallies|rips?|pops?|strength|highs?|breakdowns?|market|open|close|news)(?![-\w])'
   - 'short(?:ing)? (?:(?:the )?(?:market|rally|rallies|rips?|pops?|strength|highs?)|the (?:open|close))(?![-\w])'
   - 'long (?:(?:the )?(?:market|dips?|pullbacks?|weakness|lows?)|the (?:open|close))(?![-\w])'
   - 'fad(?:e|ing) (?:the )?(?:rally|rallies|moves?|pops?|rips?|dips?|gaps?|open|close|highs?|lows?|strength|weakness|market|{instruments})(?![-\w])'
@@ -194,7 +221,10 @@ market_language:
   - "(?:support|resistance) (?:level|zone|line)s?"
   # buy/sell at a price condition (phase 2 final review I5): "Buy above VWAP",
   # "Sell when price hits resistance". "You were selling too soon" passes.
-  - '(?:buy|buys|buying|sell|sells|selling) (?:above|below|at|when|on|near|under|over|if|once|after)(?![-\w])'
+  # Descriptive, not advice (residual N3): "You buy at the open more than any other
+  # time" (habitual, after "you") and "Selling after a loss was your most common
+  # mistake" (after the trader's own result) pass; "Sell after the open" flags.
+  - '(?<!you )(?<!you usually )(?<!you often )(?<!you always )(?<!you mostly )(?<!you tend to )(?:buy|buys|buying|sell|sells|selling) (?:above|below|at|when|on|near|under|over|if|once|after(?! (?:a |an |your |each |every |the |that |one )?(?:loss|losses|losing|loser|losers|win|wins|winning|winner|winners|red|green|bad|good|big|stop|break|trade|trades|day|days)(?!\w)))(?![-\w])'
   - '(?:price|prices|the market) (?:hits|reaches|touches|breaks|crosses|tests|gets to)'
   - "(?:rally|rallies|sell-?off|crash|breakout|breakdown) (?:is|will|coming|ahead)"
   - "(?:switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to|trade only|only trade) (?:only )?(?:the )?(?:{instruments})"
@@ -213,7 +243,9 @@ banned_rule_kind:
   - "break-?even stops?"
   - "(?:profit|price|exit) targets?"
   - "take[- ]profits?"
-  - "(?:take|takes|taking|took) (?:your |the |some |a |partial )?profits?"
+  # "took" left out (residual N3): "You took profits too early" describes the
+  # trader's past exits; "Stop taking profits early" still flags
+  - "(?:take|takes|taking) (?:your |the |some |a |partial )?profits?"
   - "profit[- ]taking"
   - "scal(?:e|es|ing)[- ]?outs?"
   # stops, exits and profits placed at a price location (phase 2 final review I5):

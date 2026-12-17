@@ -710,3 +710,126 @@ def test_next_100_needs_trades(big, text, bad):
     vs = check(_draft(headline=text), big)
     assert [v.code for v in vs] == ["bare_digit"]
     assert f"'{bad}'" in vs[0].detail
+
+
+# --- phase 2 residual C1/N1: |abs needs a direction, checked on both sides ---------
+# Fixture values: core.net < 0, find.1.net < 0, find.2.net < 0, find.3.net > 0,
+# find.1.impact > 0 (it hurt), find.3.impact < 0 (it helped), sim deltas > 0,
+# core.costs > 0, core.avg_win > 0, core.avg_loss < 0.
+
+@pytest.mark.parametrize("text", [
+    "Overall your net is {core.net|abs}.",                 # a loss shown as a bare $204
+    "You finished at {core.net|abs} for the period.",
+    "Your record came to {core.net|abs}.",
+    "Capping changed your net by {sim.cap_per_day.1.delta|abs}.",
+    "Your hit rate was {core.win_rate|abs}.",              # any numeric kind
+    "Your days added up to {find.1.net|abs}.",             # a sum phrase is no direction
+])
+def test_abs_without_direction(big, text):
+    vs = check(_draft(headline=text), big)
+    assert codes(vs) == [("abs_without_direction", "headline")], text
+
+
+@pytest.mark.parametrize("text", [
+    "That window was a {find.3.net|abs} loss.",            # direction noun after the ref
+    "That window ended {find.3.net|abs} in the red.",
+    "Your early trades lost, in total, {find.3.net|abs}.",  # punctuation and fillers skipped
+    "Your early trades lost: {find.3.net|abs}.",
+    "Your early trades lost \u2014 {find.3.net|abs}.",
+    "Your early trades lost \u2013 {find.3.net|abs}.",
+    "Your early trades lost - {find.3.net|abs}.",
+    "Your early trades lost; {find.3.net|abs}.",
+    "Your early trades lost (in all) {find.3.net|abs}.",
+    "Your early trades lost money: {find.3.net|abs}.",
+    "Your early trades were losers worth {find.3.net|abs}.",
+    "Your early trades lost you {find.3.net|abs}.",
+    "You paid {find.3.net|abs} for those trades.",
+    "You made {core.net|abs}.",
+    "Over the first half you were up {core.net|abs}.",
+    "Your late trades were a {find.1.net|abs} gain.",
+    "Your late trades ended {find.1.net|abs} in the green.",
+    "Your late trades were a {find.1.net|abs} profit.",
+    "Skipping the opening window would have saved you {find.3.impact|abs}.",  # it helped
+    "Without the opening window you would have made {find.3.impact|abs} more.",
+])
+def test_direction_after_the_ref_or_across_punctuation_is_sign_checked(big, text):
+    vs = check(_draft(headline=text), big)
+    assert codes(vs) == [("verb_contradicts_sign", "headline")], text
+
+
+def test_a_word_before_and_a_noun_after_are_both_checked(big):
+    # "lost" agrees with find.2.net (< 0); "gain" after it does not
+    vs = check(_draft(headline="Your late window lost a {find.2.net|abs} gain."), big)
+    assert codes(vs) == [("verb_contradicts_sign", "headline")]
+    assert "gain" in vs[0].detail
+
+
+@pytest.mark.parametrize("text", [
+    "That window was a {find.2.net} loss.",
+    "Your early trades made money: {find.3.net}.",
+    "Your loss was {core.net}.",
+])
+def test_signed_ref_with_a_direction_after_or_across_punctuation(big, text):
+    vs = check(_draft(headline=text), big)
+    assert codes(vs) == [("signed_after_verb", "headline")], text
+
+
+@pytest.mark.parametrize("text", [
+    # re-review probes that must pass: the copy's direction matches the money
+    "Capping would have saved you {sim.cap_per_day.1.delta|abs}.",
+    "Capping would have cut your losses by {sim.cap_per_day.1.delta|abs}.",
+    "Your average win was {core.avg_win|abs} and your average loss {core.avg_loss|abs}.",
+    "Your average loss was {core.avg_loss|abs}.",
+    "Your biggest drawdown took you down {core.max_drawdown|abs}.",
+    "You were down {core.max_drawdown|abs} at your worst.",
+    "Costs took {core.costs|abs} from you; you lost {core.costs|abs} to commissions.",
+    "Commissions cost you {core.costs|abs}.",
+    "Your 1R is {meta.r_usd} and a loss of {meta.r_usd|abs} is 1R.",
+    "Up to {sim.cap_per_day.1.delta|abs} more was possible.",
+    "Your gross loss was {core.avg_loss|abs}.",
+    "This cost you {find.1.impact|abs} over the period, up from last time.",
+    "Your early window made {find.3.net|abs}, while your later trades cost you {find.1.impact|abs}.",
+    "Your early window helped by {find.3.impact|abs}.",
+    "Your early window made you {find.3.impact|abs} more than the rest.",
+    "You gave back {find.1.impact|abs} after your second trade.",
+    "Your trades lost {find.2.net|abs}, and you won {core.n_wins} of them.",
+    "That window was a {find.2.net|abs} loss.",
+    "Your opening window ended {find.3.net|abs} in the green.",
+    "Your late window lost, in total, {find.2.net|abs}.",
+    # N3: sums and counterfactuals whose sign is consistent
+    "Your losing days added up to {find.1.net|abs}.",
+    "Skipping those trades would have saved you {find.1.impact|abs}.",
+    "Without them you would have made {find.1.impact|abs} more.",
+    "Trading less would save you {core.costs|abs} in commissions.",
+])
+def test_abs_with_a_direction_that_agrees(big, text):
+    assert check(_draft(headline=text), big) == [], text
+
+
+# --- phase 2 residual N3: descriptive phrasing passes, "into the close" flags -------
+
+@pytest.mark.parametrize("text", [
+    "Selling after a loss was your most common mistake.",
+    "You buy at the open more than any other time.",
+    "You took profits too early on most winners.",
+])
+def test_descriptive_trading_phrases_pass(big, text):
+    assert check(_draft(headline=text), big) == [], text
+
+
+@pytest.mark.parametrize("text,code", [
+    ("Sell into the close only.", "market_language"),
+    ("Buy at the open.", "market_language"),
+    ("Sell after the open.", "market_language"),
+    ("Stop taking profits early.", "banned_rule_kind"),
+    ("Take profits sooner.", "banned_rule_kind"),
+])
+def test_trading_calls_still_flag(big, text, code):
+    assert code in {v.code for v in check(_draft(headline=text), big)}, text
+
+
+def test_abs_on_points_is_sign_checked_and_on_rates_needs_only_a_direction(big):
+    assert check(_draft(headline="Your median loss was {core.median_loss_pts|abs}."), big) == []
+    assert check(_draft(headline="You won {core.win_rate|abs} of your trades."), big) == []
+    vs = check(_draft(headline="You lost {core.median_win_pts|abs} on a typical winner."), big)
+    assert codes(vs) == [("verb_contradicts_sign", "headline")]

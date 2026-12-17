@@ -16,6 +16,8 @@ Money and its sign:
 - `{field.id}` shows the signed value: "+$290", "−$550". Use it only for a figure that stands on its own: "your net is {core.net}", "net {find.2.net}", "({seg.size.1.net})".
 - `{field.id|abs}` shows the unsigned amount: "$550". Use it after any word that already says which way the money went: lost, cost, costs, gave back, dropped, down, loss, made, gained, earned, won, win, saved, added, up, profit. Write "cost you {find.1.impact|abs}", "lost {find.2.net|abs}", "would have added {sim.cap_per_day.2.delta|abs}". A sign there says the direction twice, or contradicts the word ("cost you +$674").
 - Choose the word by the value's real direction: "lost" or "cost" only for money that was lost, "made", "added" or "saved" only for money gained. A finding's `impact` and `core.costs` are positive when they cost the trader money; a `net` or a sim's `delta` is positive when money was made.
+- `|abs` always needs its direction in the same sentence: a direction word before it ("lost, in total, {find.2.net|abs}") or a loss/gain noun right after it ("a {find.2.net|abs} loss", "{find.3.net|abs} in the green"). Never write `|abs` on its own ("your net is {core.net|abs}" hides a loss): a figure with no direction word keeps its sign.
+- After "would have" or "would" (saved, made, added), the amount is what the change would have gained: "skipping them would have saved you {find.1.impact|abs}" for a finding that cost money, "would have added {sim.cap_per_day.2.delta|abs}" for a sim whose delta is positive.
 - `|abs` is the only modifier, and only on numbers, never on a label or a date.
 
 - Use only field ids that appear in the registry's `fields`, exactly as written there. Never invent an id or guess at one.

@@ -283,11 +283,11 @@ def test_voice_examples_pass_the_language_checks(result):
         vs = check(DraftReport.model_validate(d), result)
         assert [v for v in vs if v.code != "unknown_ref"] == [], line
     # final review C1: money after a direction word is unsigned in every example
-    from coach_engine.coach.checker import _language
+    from coach_engine.coach.checker import _direction_before, _language
     from coach_engine.coach.schema import REF_TOKEN
     after_verb = [(m.group(1), m.group(2)) for line in lines for m in REF_TOKEN.finditer(line)
                   if m.group(1).endswith((".net", ".delta"))  # the money refs in the examples
-                  and _language().direction.search(line[:m.start()])]
+                  and _direction_before(_language(), line[:m.start()])]
     assert len(after_verb) >= 4 and all(mod == "|abs" for _, mod in after_verb), after_verb
 
 
