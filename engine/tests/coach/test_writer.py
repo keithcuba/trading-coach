@@ -517,6 +517,70 @@ def test_real_sdk_retry_sends_thinking_blocks_back(result, monkeypatch):
     assert assistant["content"][1]["text"] == _digit_json()
 
 
+# --- phase 2 residual N4: retries are append-only, so every thinking block keeps its prefix
+
+def _digit_json_2() -> str:
+    d = _clean()
+    d["headline"] = "Your 4th trade and later cost you {find.1.impact|abs}; overall your net is {core.net}."
+    return json.dumps(d)
+
+
+def test_retries_append_to_the_transcript(result):
+    client = FakeClient([_reply(_digit_json()), _reply(_digit_json_2()), _reply(_clean_json())])
+    assert isinstance(write_report(result, None, None, client=client), ResolvedReport)
+    first, second, third = (r["messages"] for r in client.requests)
+    assert [m["role"] for m in third] == ["user", "assistant", "user", "assistant", "user"]
+    assert third[:3] == second and second[:1] == first          # each request extends the last
+    assert [b.text for b in third[1]["content"] if b.type == "text"] == [_digit_json()]
+    assert [b.text for b in third[3]["content"] if b.type == "text"] == [_digit_json_2()]
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+def test_a_cut_off_reply_restarts_the_transcript(result, stop_reason):
+    # [first, r1, f1] then a refusal/cut-off: the next call is [first] alone, never the cut-off reply
+    client = FakeClient([_reply(_digit_json()), _reply(_clean_json()[:200], stop_reason),
+                         _reply(_digit_json_2()), _reply(_clean_json())])
+    assert isinstance(write_report(result, None, None, client=client, max_retries=3), ResolvedReport)
+    msgs = [r["messages"] for r in client.requests]
+    assert len(msgs[1]) == 3
+    assert msgs[2] == msgs[0]
+    assert msgs[3][:1] == msgs[0] and len(msgs[3]) == 3
+    assert [b.text for b in msgs[3][1]["content"] if b.type == "text"] == [_digit_json_2()]
+
+
+def test_real_sdk_third_call_sends_the_append_only_transcript(result):
+    # over the real SDK: call 3 is exactly [first, reply 1, feedback 1, reply 2, feedback 2],
+    # each reply's content (signed thinking block and text) unchanged
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    bodies, replies = [], [_digit_json(), _digit_json_2(), _clean_json()]
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               content=_sse(body["model"], replies[len(bodies) - 1]))
+
+    client = anthropic.Anthropic(api_key="test-key", max_retries=0, http_client=anthropic.DefaultHttpxClient(
+        transport=httpx2.MockTransport(handler)))
+    assert isinstance(write_report(result, None, None, client=client), ResolvedReport)
+    assert len(bodies) == 3
+    third = bodies[2]["messages"]
+    assert [m["role"] for m in third] == ["user", "assistant", "user", "assistant", "user"]
+    assert third[:3] == bodies[1]["messages"] and third[:1] == bodies[0]["messages"]
+    for i, text in ((1, _digit_json()), (3, _digit_json_2())):
+        assert third[i]["content"] == [
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": text},
+        ]
+    for i in (2, 4):
+        assert isinstance(third[i]["content"], str) and "bare_digit" in third[i]["content"]
+    # the cache breakpoint stays on the first turn only
+    marked = [(i, j) for i, m in enumerate(third) if isinstance(m["content"], list)
+              for j, b in enumerate(m["content"]) if "cache_control" in b]
+    assert marked == [(0, len(third[0]["content"]) - 1)]
+
+
 def test_system_prompt_teaches_unsigned_money_and_has_no_number_words():
     from coach_engine.coach.checker import _language
     s = system_prompt()

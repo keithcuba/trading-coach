@@ -6,8 +6,10 @@ and previous report) and asks for a DraftReport through structured outputs
 forced tool_choice, so no tool is used. Each reply is parsed with DraftReport and
 run through check(). An attempt fails when the reply is a refusal, is cut off at
 max_tokens, doesn't parse, breaks a check, or can't be resolved. A failed attempt
-with output is retried with that output and the list of what broke appended; a
-refusal or cut-off reply is retried with the original request. After max_retries
+with output is retried with that output and the list of what broke appended to
+the transcript so far ([first, reply 1, feedback 1, reply 2, feedback 2]: append-only,
+so every earlier thinking block is sent after the exact prefix it was signed under);
+a refusal, cut-off or empty reply restarts from the original request, [first]. After max_retries
 retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
 
@@ -19,8 +21,9 @@ previous report whose prose names one is left out of the request with a count-on
 warning, since it would otherwise come back on every run. Logs carry counts and
 codes only.
 
-A retry sends the failed reply back as the assistant turn exactly as it came
-(response.content: its thinking blocks, signatures and text), never only its text.
+A retry sends each failed reply back as an assistant turn exactly as it came
+(response.content: its thinking blocks, signatures and text), never only its text,
+and never drops or reorders an earlier turn.
 
 Each call streams (client.messages.stream(...) as a context manager, then
 get_final_message()) so max_tokens can leave room for high-effort thinking; the SDK
@@ -242,7 +245,8 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
             response = stream.get_final_message()
         stop = getattr(response, "stop_reason", None)
         if stop in ("refusal", "max_tokens"):
-            # a refused or cut-off reply is never parsed; retry the original request
+            # a refused or cut-off reply is never parsed or sent back; restart from the
+            # original request
             attempts.append(Attempt(n=n, outcome=stop))
             messages = [first]
             log.info("coach attempt %d/%d failed: %s", n, max_retries + 1, stop)
@@ -253,8 +257,10 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
             messages = [first]
             log.info("coach attempt %d/%d failed: no_output", n, max_retries + 1)
             continue
-        # the whole reply goes back, thinking blocks included, as the API expects
-        retry = [first, {"role": "assistant", "content": response.content}]
+        # append-only: the whole reply goes back unchanged (thinking blocks and their
+        # signatures included) after everything sent before it, so each block keeps the
+        # exact prefix it was signed under
+        retry = [*messages, {"role": "assistant", "content": response.content}]
         try:
             draft = DraftReport.model_validate_json(text)
         except ValidationError as e:
