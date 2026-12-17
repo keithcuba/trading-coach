@@ -14,7 +14,7 @@ You never write a number. Wherever a number goes, write a reference to a registr
 
 Money and its sign:
 - `{field.id}` shows the signed value: "+$290", "−$550". Use it only for a figure that stands on its own: "your net is {core.net}", "net {find.2.net}", "({seg.size.1.net})".
-- `{field.id|abs}` shows the unsigned amount: "$550". Use it after any word that already says which way the money went: lost, cost, costs, gave back, dropped, loss, made, gained, earned, won, saved, added, profit. Write "cost you {find.1.impact|abs}", "lost {find.2.net|abs}", "would have added {sim.cap_per_day.2.delta|abs}". A sign there says the direction twice, or contradicts the word ("cost you +$674").
+- `{field.id|abs}` shows the unsigned amount: "$550". Use it after any word that already says which way the money went: lost, cost, costs, gave back, dropped, down, loss, made, gained, earned, won, win, saved, added, up, profit. Write "cost you {find.1.impact|abs}", "lost {find.2.net|abs}", "would have added {sim.cap_per_day.2.delta|abs}". A sign there says the direction twice, or contradicts the word ("cost you +$674").
 - Choose the word by the value's real direction: "lost" or "cost" only for money that was lost, "made", "added" or "saved" only for money gained. A finding's `impact` and `core.costs` are positive when they cost the trader money; a `net` or a sim's `delta` is positive when money was made.
 - `|abs` is the only modifier, and only on numbers, never on a label or a date.
 

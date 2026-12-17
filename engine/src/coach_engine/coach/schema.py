@@ -12,9 +12,10 @@ What this schema enforces, and what it leaves to the checker:
 - Left to the checker: digits outside references (reported as a structured
   `bare_digit` violation so the retry loop gets a clear message), whether each
   reference resolves (a ref-shaped token that is not a field id, such as `{5.0}`,
-  passes here and is the checker's unknown_ref), and the level- and availability-dependent minimums
-  (3-5 findings for experienced traders, 1-3 for new, capped by how many
-  findings the engine actually has), plus the content rules of §9.4.
+  passes here and is the checker's unknown_ref), and the level- and availability-dependent counts
+  (at least 1 finding for an experienced trader when the engine has one that cost
+  money, at most 3 at level new, no duplicates, the starter plan at level new),
+  plus the content rules of §9.4.
 """
 
 from __future__ import annotations
