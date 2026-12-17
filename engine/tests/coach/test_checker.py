@@ -154,28 +154,22 @@ def test_bare_digit_cases(big, text, bad):
     "Next 100 Trades: hold {core.win_rate}.",
     "A daily stop at 1R would have cut {core.net}.",
     "It held in the first half and the second half of your history.",
-    "One of your windows lost {find.2.net}; no one window made it back.",
     "You kept doubling down on losers.",
     "Your third trade and your first trade differ.",  # ordinals are allowed (controller ruling)
     "Each one of them lost; the one you won was your first.",
     "Treat one another's losses the same.",
-    "Someone, anyone, everyone: no one trade decides it.",
     "{seg.time.0930-0940.net} in the opening minutes.",
     # fix round 2: pronoun and idiom uses of "one"
     "This one cost you most.",
     "That one hurt.",
     "Which one matters?",
     "At one point you gave back {core.net}.",
-    "One day, the pattern showed up.",
     "A one-off loss is not a pattern.",
     "Respect one's own limit.",
     "Review them one by one.",
     "Try a one-on-one review of {find.2.net}.",
     # fix round 3: "one" after this/that/which/the/each/any is exempt only before the end,
-    # punctuation or an allowlisted verb; "One day" only at a sentence start
-    "One day you will see it.",
-    "You lost {core.net}. One day you will see it.",
-    "Which one was it? One day, you will know.",
+    # punctuation or an allowlisted verb
     "This one is the worst.",
     "That one costs the most.",
     "The one I mean is {find.2.net}.",
@@ -185,7 +179,11 @@ def test_bare_digit_cases(big, text, bad):
     "That one stood out; this one helped.",
     "One by one, they added up.",
     "It was a one-off.",
-    "No one window made it back.",
+    # fix round 4: "no one" is exempt only before the end, punctuation or an allowlisted verb
+    "One of your windows lost {find.2.net}; no one is perfect.",
+    "No one is perfect.",
+    "Someone, anyone, everyone: no one.",
+    "No one, not even you, wins every trade.",
 ])
 def test_fixed_labels_and_non_numbers_pass(big, text):
     assert check(_draft(headline=text), big) == []
@@ -214,6 +212,24 @@ def test_fixed_labels_and_non_numbers_pass(big, text):
     ("One day of rest helps.", ["One"]),
     ("Rest. One day a week.", ["One"]),
     ("Do this one-trade drill.", ["one"]),
+    # fix round 4 (controller ruling): "one day" never exempt; "no one" before a noun flags
+    ("One day you will see it.", ["One"]),
+    ("You lost {core.net}. One day you will see it.", ["One"]),
+    ("Which one was it? One day, you will know.", ["One"]),
+    ("One day, the pattern showed up.", ["One"]),
+    ("Rest. One day off per week.", ["One"]),
+    ("One day only.", ["One"]),
+    ("One day without trading helps.", ["One"]),
+    ("Rest. One day max.", ["One"]),
+    ("One day off.", ["One"]),
+    ("One day weekly.", ["One"]),
+    ("One day,off", ["One"]),
+    ("One day rule applies.", ["One"]),
+    ("No one window made it back.", ["one"]),
+    ("Someone, anyone, everyone: no one trade decides it.", ["one"]),
+    ("There was no one trade that saved it.", ["one"]),
+    ("Take no one day off.", ["one"]),
+    ("Accept no one loss lightly.", ["one"]),
 ])
 def test_count_uses_of_one_still_flag(big, text, bad):
     vs = check(_draft(headline=text), big)

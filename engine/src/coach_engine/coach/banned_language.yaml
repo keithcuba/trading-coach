@@ -26,8 +26,8 @@ fixed_labels:
   - "doubled down"
   - "doubling down"
   # "one" as a pronoun or idiom, not a count. Whole phrases only; anything with a
-  # noun after it that must still flag ("this one trade") is in one_labels below.
-  - "no one"
+  # noun after it that must still flag ("this one trade", "no one loss") is in
+  # one_labels below.
   - "one of"
   - "one another"
   - "at one point"
@@ -46,14 +46,14 @@ one_labels:
   # "This one cost you", "Which one?"; not "this one trade", "that one more trade",
   # "any one window"
   - '(?:this|that|which|the|each|any) one(?={end}|\s+(?:{followers})\b)'
-  # "One day you will", "It was. One day, ..." at a sentence start only, and not
-  # "One day a week / per week / each week / of rest" (counts); mid-sentence
-  # "stop after one day, not a week" flags
-  - '(?:(?<![\s\S])|(?<=[.!?] )|(?<=[.!?]\n))one day(?!,?\s+(?:a|an|per|each|every|of)\b)(?=,|\s+\w)'
+  # "No one is perfect", "No one."; not "no one trade", "no one window", "no one loss"
+  - 'no one(?={end}|\s+(?:{followers})\b)'
+  # "One day" (as in "one day you will") has no label: "One day off per week" and
+  # "One day only" are counts, so every "one day" flags and the writer rephrases.
   # "Review them one by one." but not "one by one trade" or "one by one each morning"
   - 'one by one(?={end})'
 
-# Words after "this/that/which/the/each/any one" that keep it a pronoun.
+# Words after "this/that/which/the/each/any one" or "no one" that keep it a pronoun.
 one_followers: [is, was, cost, costs, hurt, hurts, matters, mattered, did, does, stands, stood,
                 helped, helps, worked, works, made, makes, had, has, will, would, can, could,
                 should, you, I, we]

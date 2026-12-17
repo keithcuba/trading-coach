@@ -11,8 +11,9 @@ Codes:
   A ref-shaped token that can't be a field id, such as `{5.0}`, is one too.
 - bare_digit: a digit, any other numeral character (½ Ⅲ ₂ ²), or a number word
   ("one", "three", "half"), outside `{}`, other than inside a fixed label from
-  banned_language.yaml ("next 100 trades", "1R", "no one", and the one_labels
-  that exempt "this one" or "One day" only when no count can follow). Ordinals
+  banned_language.yaml ("next 100 trades", "1R", "one of", and the one_labels
+  that exempt "this one" or "no one" only when no count can follow; "one day"
+  always flags). Ordinals
   ("third trade") are allowed.
 - rule_on_too_early: a playbook rule's based_on names a too-early finding or sim,
   or the rule's own sim is too early (reported at playbook[i].rule when based_on
