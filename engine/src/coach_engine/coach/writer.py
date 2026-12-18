@@ -349,8 +349,12 @@ def write_report_traced(result: EngineResult, context: TraderContext | None = No
     messages: list[dict[str, Any]] = [first]
     attempts: list[Attempt] = []
     for n in range(1, max_retries + 2):
-        with client.messages.stream(**_request(model, messages)) as stream:
-            response = stream.get_final_message()
+        try:
+            with client.messages.stream(**_request(model, messages)) as stream:
+                response = stream.get_final_message()
+        except Exception as e:
+            e.partial_attempts = list(attempts)  # type: ignore[attr-defined]  # billed so far
+            raise
         stop = getattr(response, "stop_reason", None)
         usage = _usage(response)
         if stop in ("refusal", "max_tokens"):

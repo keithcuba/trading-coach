@@ -36,6 +36,6 @@ uv run coach-engine compare ../golden/result.json --out ../golden/model_choice.m
   `{"stated_rules": [...], "goals": [...]}`; a context that names a real
   account is refused.
 - `compare` writes a markdown summary (pass-on-first-try rate, attempts, tokens,
-  estimated cost, wall time) and each run's report under `model_compare/` next
-  to it. Keep its output in `golden/`, which is gitignored: it is built from
+  estimated cost, wall time) and each run's report (with a `model` field) under
+  `golden/model_compare/`. Keep its output in `golden/`, which is gitignored: it is built from
   trader data and is never committed.

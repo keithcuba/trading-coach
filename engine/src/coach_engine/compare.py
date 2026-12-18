@@ -9,7 +9,7 @@ here, --model names them) and records per run: resolved / held / error, attempts
 used, pass on first try, token usage summed over the attempts (response.usage),
 estimated cost (PRICES) and wall time. The markdown summary goes to --out
 (default golden/model_choice.md, gitignored: never commit it) and each run's
-report JSON to --reports-dir (default model_compare/ next to --out), so the
+report JSON to --reports-dir (default golden/model_compare), so the
 founder can read them and record a preference.
 
 An Anthropic API error ends that run (recorded as "error", the error's type only)
@@ -21,6 +21,7 @@ line per model (counts and cost) and nothing from the report.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ class Price:
     """USD per million tokens."""
     input: Decimal
     output: Decimal
+    cache_read: Decimal = Decimal("0.05")  # x the input price
 
 
 PRICES: dict[str, Price] = {
@@ -47,10 +49,10 @@ PRICES: dict[str, Price] = {
     "claude-sonnet-5-5": Price(input=Decimal(2), output=Decimal(10)),
 }
 CACHE_WRITE = Decimal("1.25")  # x the input price (5-minute cache)
-CACHE_READ = Decimal("0.1")  # x the input price
 DEFAULT_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
 DEFAULT_RUNS = 3
 DEFAULT_OUT = "golden/model_choice.md"
+DEFAULT_REPORTS = "golden/model_compare"
 _MTOK = Decimal(1_000_000)
 
 clock = time.perf_counter  # replaced in tests
@@ -68,7 +70,7 @@ def cost(model: str, usages: list[Usage | None]) -> Decimal | None:
     u = _sum(usages)
     return (u.input_tokens * price.input
             + u.cache_creation_input_tokens * price.input * CACHE_WRITE
-            + u.cache_read_input_tokens * price.input * CACHE_READ
+            + u.cache_read_input_tokens * price.input * price.cache_read
             + u.output_tokens * price.output) / _MTOK
 
 
@@ -77,7 +79,7 @@ class RunRecord:
     model: str
     run: int  # 1-based, per model
     status: str  # "resolved" | "held" | "error"
-    attempts: int  # calls made (0 for an error run: unknown)
+    attempts: int  # calls completed (for an error run: before the error)
     first_try: bool
     usage: Usage
     cost: Decimal | None
@@ -99,10 +101,13 @@ def run_models(result: EngineResult, context: TraderContext | None, previous: Re
             except PrivacyError:
                 raise
             except Exception as e:
-                if not report_cli.is_api_error(e):
+                if not (report_cli.is_api_error(e) or isinstance(e, report_cli.ReportInputError)):
                     raise
-                records.append(RunRecord(model, i, "error", 0, False, Usage(), None, clock() - start,
-                                         error=type(e).__name__))
+                partial = getattr(e, "partial_attempts", [])  # attempts completed (and billed) before it
+                usages = [a.usage for a in partial]
+                records.append(RunRecord(model, i, "error", len(partial), False, _sum(usages),
+                                         cost(model, usages), clock() - start,
+                                         outcomes=[a.outcome for a in partial], error=type(e).__name__))
                 continue
             wall = clock() - start
             usages = [a.usage for a in traced.attempts]
@@ -113,6 +118,10 @@ def run_models(result: EngineResult, context: TraderContext | None, previous: Re
                 outcomes=[a.outcome for a in traced.attempts],
                 report_json=report_cli.report_json(traced.report)))
     return records
+
+
+def _with_model(report_json: str, model: str) -> str:
+    return json.dumps({"model": model, **json.loads(report_json)}, indent=2)
 
 
 def _money(v: Decimal | None) -> str:
@@ -146,8 +155,10 @@ class _ModelSummary:
 def _summarise(model: str, recs: list[RunRecord]) -> _ModelSummary:
     done = [r for r in recs if r.status != "error"]
     costs = [r.cost for r in done]
-    priced = bool(done) and all(c is not None for c in costs)
-    total = sum(costs, Decimal(0)) if priced else None  # type: ignore[arg-type]
+    priced = bool(recs) and all(r.cost is not None for r in recs)
+    # the total also counts what error runs were billed before they failed
+    total = sum((r.cost for r in recs), Decimal(0)) if priced else None  # type: ignore[arg-type]
+    mean = sum((r.cost for r in done), Decimal(0)) / len(done) if priced and done else None  # type: ignore[arg-type]
     return _ModelSummary(
         model=model, runs=len(recs),
         resolved=sum(r.status == "resolved" for r in recs), held=sum(r.status == "held" for r in recs),
@@ -156,7 +167,7 @@ def _summarise(model: str, recs: list[RunRecord]) -> _ModelSummary:
         mean_input=_mean([r.usage.input_tokens + r.usage.cache_creation_input_tokens
                           + r.usage.cache_read_input_tokens for r in done]),
         mean_output=_mean([r.usage.output_tokens for r in done]),
-        mean_cost=total / len(done) if total is not None else None, total_cost=total,
+        mean_cost=mean, total_cost=total,
         mean_wall=_mean([r.wall_s for r in done]))
 
 
@@ -192,8 +203,10 @@ def summary_markdown(records: list[RunRecord], models: list[str], runs: int, sou
     ]
     for r in records:
         if r.status == "error":
-            lines.append(f"| {r.model} | {r.run} | error | - | no | - | - | - | - | n/a"
-                         f" | {r.wall_s:.1f} s | {r.error} |")
+            u = r.usage
+            lines.append(f"| {r.model} | {r.run} | error | {r.attempts} | no | {u.input_tokens}"
+                         f" | {u.cache_creation_input_tokens} | {u.cache_read_input_tokens} | {u.output_tokens}"
+                         f" | {_money(r.cost)} | {r.wall_s:.1f} s | {', '.join([*r.outcomes, str(r.error)])} |")
             continue
         u = r.usage
         lines.append(
@@ -207,7 +220,10 @@ def summary_markdown(records: list[RunRecord], models: list[str], runs: int, sou
         "## Prices used (USD per million tokens, input / output)",
         "",
         *[f"- {m}: ${p.input} / ${p.output}" for m, p in PRICES.items()],
-        f"- cache writes at {CACHE_WRITE}x input, cache reads at {CACHE_READ}x input",
+        f"- cache writes at {CACHE_WRITE}x input, cache reads at "
+        + ", ".join(sorted({f"{p.cache_read}x" for p in PRICES.values()})) + " input",
+        "- Total cost includes the partial usage of error runs (calls billed before the error);"
+        " means cover completed runs only.",
         "",
         "## Decision",
         "",
@@ -237,7 +253,7 @@ def add_parser(sub: Any) -> None:
                    help=f"model to compare; repeatable (default: {', '.join(DEFAULT_MODELS)})")
     c.add_argument("--runs", type=_positive, default=DEFAULT_RUNS, help="runs per model (default 3)")
     c.add_argument("--out", default=DEFAULT_OUT, help=f"markdown summary path (default {DEFAULT_OUT})")
-    c.add_argument("--reports-dir", help="each run's report JSON (default: model_compare/ next to --out)")
+    c.add_argument("--reports-dir", help=f"each run's report JSON (default {DEFAULT_REPORTS})")
     c.set_defaults(func=run)
 
 
@@ -254,7 +270,11 @@ def run(args: argparse.Namespace) -> int:
     except (report_cli.ReportInputError, PrivacyError) as e:
         return _error(str(e))
     out = Path(args.out)
-    reports = Path(args.reports_dir) if args.reports_dir else out.parent / "model_compare"
+    reports = Path(args.reports_dir) if args.reports_dir else Path(DEFAULT_REPORTS)
+    for what, path in (("--out", out), ("reports directory", reports)):
+        if "golden" not in path.resolve().parts:
+            print(f"coach-engine: warning: {what} {path} is not under golden/ (git-ignored); it holds"
+                  " trader-derived data: keep it out of commits", file=sys.stderr)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(summary_markdown(records, models, args.runs, Path(args.result).name), encoding="utf-8")
@@ -262,7 +282,8 @@ def run(args: argparse.Namespace) -> int:
         if done:
             reports.mkdir(parents=True, exist_ok=True)
         for r in done:
-            (reports / f"{r.model}-run{r.run}.json").write_text(r.report_json + "\n", encoding="utf-8")
+            (reports / f"{r.model}-run{r.run}.json").write_text(
+                _with_model(r.report_json, r.model) + "\n", encoding="utf-8")
     except OSError as e:
         return _error(f"cannot write {e.filename}: {e.strerror}")
     for m in models:

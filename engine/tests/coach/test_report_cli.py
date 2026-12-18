@@ -204,7 +204,47 @@ def test_api_error_exits_1_with_one_line(result_path, capsys, monkeypatch):
     monkeypatch.setattr(report_cli, "make_client", Exploding)
     code, out, err = run(["report", str(result_path)], capsys)
     assert code == 1 and out == ""
-    assert err == "coach-engine: error: Anthropic API: APIConnectionError: Connection error.\n"
+    assert err == "coach-engine: error: Anthropic API: APIConnectionError\n"
+
+
+def test_api_error_prints_type_and_status_and_request_id_only(result_path, capsys, monkeypatch):
+    class APIStatusError(Exception):
+        status_code = 400
+        request_id = "req_123"
+
+    APIStatusError.__module__ = "anthropic._exceptions"
+
+    class Exploding:
+        def __init__(self):
+            self.messages = self
+
+        def stream(self, **kw):
+            raise APIStatusError("QUOKKA appears in this server message")
+
+    monkeypatch.setattr(report_cli, "make_client", Exploding)
+    code, out, err = run(["report", str(result_path)], capsys)
+    assert code == 1
+    assert err == "coach-engine: error: Anthropic API: APIStatusError (status 400, request id req_123)\n"
+    assert "QUOKKA" not in err
+
+
+def test_missing_credentials_exits_1_with_one_line(result_path, capsys, monkeypatch):
+    # the real factory and SDK over a mock transport, env cleared: no network, no key
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    def handler(request):
+        raise AssertionError("a request was sent without credentials")
+
+    real = anthropic.Anthropic
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: real(
+        max_retries=0, http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler))))
+    monkeypatch.setattr(report_cli, "make_client", report_cli.anthropic_client)
+    code, out, err = run(["report", str(result_path)], capsys)
+    assert code == 1 and out == ""
+    assert err.startswith("coach-engine: error: no Anthropic credentials") and err.count("\n") == 1
 
 
 def test_other_errors_propagate(result_path, capsys, monkeypatch):
@@ -238,8 +278,9 @@ def test_real_factory_imports_the_sdk_lazily(monkeypatch):
     # the default make_client builds anthropic.Anthropic() only when called
     anthropic = pytest.importorskip("anthropic")
     made = []
-    monkeypatch.setattr(anthropic, "Anthropic", lambda: made.append(1) or "client")
-    assert report_cli.anthropic_client() == "client" and made == [1]
+    stub = type("Stub", (), {"api_key": "k", "auth_token": None, "credentials": None, "custom_auth": None})()
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: made.append(1) or stub)
+    assert report_cli.anthropic_client() is stub and made == [1]
 
 
 def test_client_created_only_when_a_call_is_made(result, result_path, tmp_path, capsys, monkeypatch):

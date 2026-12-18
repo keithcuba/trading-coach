@@ -46,7 +46,11 @@ class ReportInputError(Exception):
 def anthropic_client() -> Any:
     import anthropic  # only here: the one place the real SDK client is made
 
-    return anthropic.Anthropic()
+    client = anthropic.Anthropic()
+    # the SDK builds a client without credentials and only raises a bare TypeError at the first call
+    if not (client.api_key or client.auth_token or client.credentials or client.custom_auth):
+        raise ReportInputError("no Anthropic credentials: set ANTHROPIC_API_KEY or run `ant auth login`")
+    return client
 
 
 make_client: Callable[[], Any] = anthropic_client  # the seam tests replace
@@ -69,6 +73,16 @@ class LazyClient:
 def is_api_error(e: BaseException) -> bool:
     """An error raised by the anthropic SDK (network, auth, rate limit, a 400)."""
     return type(e).__module__.split(".")[0] == "anthropic"
+
+
+def describe_api_error(e: BaseException) -> str:
+    """Error type plus status code and request id when it has them; never the message."""
+    extra = []
+    if getattr(e, "status_code", None) is not None:
+        extra.append(f"status {e.status_code}")  # type: ignore[attr-defined]
+    if getattr(e, "request_id", None):
+        extra.append(f"request id {e.request_id}")  # type: ignore[attr-defined]
+    return type(e).__name__ + (f" ({', '.join(extra)})" if extra else "")
 
 
 def _load(path: Path, model: type[M], what: str) -> M:
@@ -135,7 +149,7 @@ def run(args: argparse.Namespace) -> int:
         return _error(str(e))
     except Exception as e:
         if is_api_error(e):
-            return _error(f"Anthropic API: {type(e).__name__}: {e}")
+            return _error(f"Anthropic API: {describe_api_error(e)}")
         raise
     text = report_json(report) + "\n"
     try:

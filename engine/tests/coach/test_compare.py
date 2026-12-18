@@ -63,9 +63,9 @@ def test_cost_from_the_price_table():
     mtok = 1_000_000
     assert compare.cost(OPUS, [Usage(input_tokens=mtok, output_tokens=mtok)]) == Decimal(24)
     assert compare.cost(SONNET, [Usage(input_tokens=mtok), Usage(output_tokens=mtok)]) == Decimal(12)
-    # cache writes at 1.25x input, cache reads at 0.1x input
+    # cache writes at 1.25x input, cache reads at 0.05x input (both models)
     assert compare.cost(SONNET, [Usage(cache_creation_input_tokens=mtok,
-                                       cache_read_input_tokens=mtok)]) == Decimal("2.70")
+                                       cache_read_input_tokens=mtok)]) == Decimal("2.60")
     assert compare.cost("claude-fable-5-2", [Usage(input_tokens=1)]) is None
     assert compare.cost(SONNET, [None]) == 0
 
@@ -74,6 +74,7 @@ def test_end_to_end_two_models_three_runs(result, result_path, tmp_path, capsys,
     # sonnet: retry-then-pass, pass, pass; opus: pass, pass, held (3 failures)
     client = use(monkeypatch, [bad(), ok(), ok(), ok(), ok(), ok(), bad(), bad(), bad()])
     out = tmp_path / "golden" / "model_choice.md"
+    monkeypatch.chdir(tmp_path)
     code = main(["compare", str(result_path), "--out", str(out)])
     stdout, stderr = capsys.readouterr()
     assert code == 0, stderr
@@ -96,9 +97,10 @@ def test_end_to_end_two_models_three_runs(result, result_path, tmp_path, capsys,
     assert "Cheaper on this input: " + SONNET in md
     assert "Founder preference:" in md
     assert "$2 / $10" in md and "$4 / $20" in md  # the prices used
+    assert "cache reads at 0.05x input" in md
 
     # every run's report is kept next to the summary for the founder to read
-    reports = out.parent / "model_compare"
+    reports = tmp_path / "golden" / "model_compare"
     assert sorted(p.name for p in reports.iterdir()) == sorted(
         f"{m}-run{i}.json" for m in (SONNET, OPUS) for i in (1, 2, 3))
     assert json.loads((reports / f"{OPUS}-run3.json").read_text())["status"] == "held"
@@ -121,6 +123,8 @@ def test_defaults_out_path_and_reports_dir(result_path, tmp_path, capsys, monkey
     assert f"| {SONNET} | 3 | 3 | 0 | 0 | 3/3 (100%) |" in md
     assert f"| {OPUS} | 3 | 3 | 0 | 0 | 3/3 (100%) |" in md
     assert len(list((tmp_path / "golden" / "model_compare").iterdir())) == 6
+    assert json.loads(next((tmp_path / "golden" / "model_compare").glob(f"{SONNET}-run1.json")).read_text()
+                      )["model"] == SONNET
 
 
 def test_models_runs_and_reports_dir_flags(result_path, tmp_path, capsys, monkeypatch):
@@ -210,3 +214,126 @@ def test_run_models_records_attempts_tokens_and_time(result, monkeypatch):
     assert recs[0].outcomes == ["violations", "passed"]
     assert recs[0].wall_s == 2.5
     assert recs[1].usage == Usage()  # the reply carried no usage
+
+
+def test_cache_read_price_is_per_model():
+    assert compare.PRICES[OPUS].cache_read == Decimal("0.05")
+    assert compare.PRICES[SONNET].cache_read == Decimal("0.05")
+    assert compare.cost(OPUS, [Usage(cache_read_input_tokens=1_000_000)]) == Decimal("0.20")
+
+
+def test_saved_report_json_has_the_model(result_path, tmp_path, capsys, monkeypatch):
+    use(monkeypatch, [ok(), bad(), bad(), bad()])
+    out = tmp_path / "golden" / "mc.md"
+    monkeypatch.chdir(tmp_path)
+    assert main(["compare", str(result_path), "--model", SONNET, "--model", OPUS, "--runs", "1",
+                 "--out", str(out)]) == 0
+    reports = tmp_path / "golden" / "model_compare"
+    resolved = json.loads((reports / f"{SONNET}-run1.json").read_text())
+    held = json.loads((reports / f"{OPUS}-run1.json").read_text())
+    assert resolved["model"] == SONNET and "headline" in resolved
+    assert held["model"] == OPUS and held["status"] == "held"
+
+
+def test_reports_default_under_golden_even_with_out_elsewhere(result_path, tmp_path, capsys, monkeypatch):
+    use(monkeypatch, [ok()])
+    monkeypatch.chdir(tmp_path)
+    assert main(["compare", str(result_path), "--model", SONNET, "--runs", "1", "--out", "mc.md"]) == 0
+    assert (tmp_path / "golden" / "model_compare" / f"{SONNET}-run1.json").exists()
+    assert not (tmp_path / "model_compare").exists()
+    assert "not under golden/" in capsys.readouterr().err  # --out is outside golden/: warned
+
+
+def test_no_warning_when_everything_is_under_golden(result_path, tmp_path, capsys, monkeypatch):
+    use(monkeypatch, [ok()])
+    monkeypatch.chdir(tmp_path)
+    assert main(["compare", str(result_path), "--model", SONNET, "--runs", "1"]) == 0
+    assert "golden" not in capsys.readouterr().err
+
+
+def test_explicit_reports_dir_outside_golden_is_warned(result_path, tmp_path, capsys, monkeypatch):
+    use(monkeypatch, [ok()])
+    monkeypatch.chdir(tmp_path)
+    assert main(["compare", str(result_path), "--model", SONNET, "--runs", "1",
+                 "--reports-dir", "reps"]) == 0
+    assert "not under golden/" in capsys.readouterr().err
+
+
+def test_api_error_mid_run_keeps_the_usage_already_billed(result, monkeypatch):
+    class APIConnectionError(Exception):
+        pass
+
+    APIConnectionError.__module__ = "anthropic._exceptions"
+    ok_client = FakeClient([bad()])
+
+    class Client:
+        def __init__(self):
+            self.messages = self
+            self.n = 0
+
+        def stream(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                return ok_client.stream(**kw)
+            raise APIConnectionError("down")
+
+    recs = compare.run_models(result, None, None, [SONNET], 1, Client())
+    r = recs[0]
+    assert r.status == "error" and r.error == "APIConnectionError"
+    assert r.attempts == 1 and r.outcomes == ["violations"]
+    assert r.usage == Usage(input_tokens=1000, output_tokens=500)
+    assert r.cost == Decimal("0.007")
+
+
+def test_error_run_cost_is_in_the_totals(result_path, tmp_path, capsys, monkeypatch):
+    class APIConnectionError(Exception):
+        pass
+
+    APIConnectionError.__module__ = "anthropic._exceptions"
+    first = FakeClient([bad()])
+
+    class Client:
+        def __init__(self):
+            self.messages = self
+            self.n = 0
+
+        def stream(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                return first.stream(**kw)
+            raise APIConnectionError("down")
+
+    monkeypatch.setattr(report_cli, "make_client", Client)
+    out = tmp_path / "golden" / "mc.md"
+    assert main(["compare", str(result_path), "--model", SONNET, "--runs", "1", "--out", str(out)]) == 1
+    md = out.read_text()
+    row = next(line for line in md.splitlines() if line.startswith(f"| {SONNET} | 1 | 0 | 0 | 1 |"))
+    assert "$0.0070" in row  # the billed first attempt of the failed run counts in the total
+    assert f"| {SONNET} | 1 | error | 1 | no | 1000 | 0 | 0 | 500 | $0.0070 |" in md
+    assert "Total cost includes the partial usage of error runs" in md
+
+
+def test_missing_credentials_is_an_error_row_and_the_summary_is_written(result_path, tmp_path, capsys,
+                                                                       monkeypatch):
+    _no_credentials(monkeypatch)
+    out = tmp_path / "golden" / "mc.md"
+    assert main(["compare", str(result_path), "--runs", "2", "--out", str(out)]) == 1
+    md = out.read_text()
+    assert f"| {SONNET} | 1 | error |" in md and "ReportInputError" in md
+    err = capsys.readouterr().err
+    assert "no run completed" in err and "Traceback" not in err
+
+
+def _no_credentials(monkeypatch):
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    def handler(request):
+        raise AssertionError("a request was sent without credentials")
+
+    real = anthropic.Anthropic
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: real(
+        max_retries=0, http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler))))
+    monkeypatch.setattr(report_cli, "make_client", report_cli.anthropic_client)
