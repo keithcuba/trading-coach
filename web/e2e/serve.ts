@@ -14,7 +14,16 @@ await migrateDatabase(url);
 
 const next = spawn("pnpm", ["exec", "next", "dev", "--port", process.env.E2E_PORT ?? "3100"], {
   stdio: "inherit",
-  env: { ...process.env, DATABASE_URL: url, E2E_AUTH: "1", NEXT_TELEMETRY_DISABLED: "1" },
+  // Clerk keys blanked (not just unset) so next dev doesn't load them from a
+  // local .env file: the test provider refuses to run beside Clerk keys.
+  env: {
+    ...process.env,
+    DATABASE_URL: url,
+    E2E_AUTH: "1",
+    NEXT_TELEMETRY_DISABLED: "1",
+    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "",
+    CLERK_SECRET_KEY: "",
+  },
 });
 
 let stopping = false;

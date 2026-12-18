@@ -11,7 +11,7 @@ const clerk = clerkMiddleware(async (auth, req) => {
 
 function toSignIn(req: NextRequest) {
   const url = new URL("/sign-in", req.url);
-  url.searchParams.set("redirect_url", req.nextUrl.pathname);
+  url.searchParams.set("redirect_url", `${req.nextUrl.pathname}${req.nextUrl.search}`);
   return NextResponse.redirect(url);
 }
 

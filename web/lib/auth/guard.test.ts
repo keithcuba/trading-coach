@@ -18,6 +18,18 @@ describe("testAuthAllowed", () => {
     expect(testAuthAllowed({ NODE_ENV: "production" })).toBe(false);
     expect(testAuthAllowed({ NODE_ENV: "production", E2E_AUTH: "1" })).toBe(false);
   });
+
+  it("refuses on a Vercel production deployment even if NODE_ENV says otherwise", () => {
+    expect(testAuthAllowed({ NODE_ENV: "development", E2E_AUTH: "1", VERCEL_ENV: "production" })).toBe(false);
+    expect(testAuthAllowed({ NODE_ENV: "test", VERCEL_ENV: "production" })).toBe(false);
+    expect(testAuthAllowed({ NODE_ENV: "development", E2E_AUTH: "1", VERCEL_ENV: "preview" })).toBe(true);
+  });
+
+  it("refuses whenever a Clerk key is set, except under vitest", () => {
+    expect(testAuthAllowed({ NODE_ENV: "development", E2E_AUTH: "1", CLERK_SECRET_KEY: "sk" })).toBe(false);
+    expect(testAuthAllowed({ NODE_ENV: "test", NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk" })).toBe(false);
+    expect(testAuthAllowed({ NODE_ENV: "test", CLERK_SECRET_KEY: "sk", VITEST: "true" })).toBe(true);
+  });
 });
 
 describe("authMode", () => {
@@ -27,9 +39,14 @@ describe("authMode", () => {
     expect(authMode({ NODE_ENV: "production", ...clerk })).toBe("clerk");
   });
 
-  it("uses the test provider when allowed, even if Clerk keys are set", () => {
-    expect(authMode({ NODE_ENV: "test", ...clerk })).toBe("test");
+  it("uses the test provider when allowed", () => {
+    expect(authMode({ NODE_ENV: "test" })).toBe("test");
+    expect(authMode({ NODE_ENV: "test", VITEST: "true", ...clerk })).toBe("test");
     expect(authMode({ NODE_ENV: "development", E2E_AUTH: "1" })).toBe("test");
+  });
+
+  it("prefers Clerk over the test provider outside vitest", () => {
+    expect(authMode({ NODE_ENV: "test", ...clerk })).toBe("clerk");
   });
 
   it("is unconfigured without Clerk keys outside tests", () => {
@@ -37,8 +54,10 @@ describe("authMode", () => {
     expect(authMode({ NODE_ENV: "production", CLERK_SECRET_KEY: "sk" })).toBe("none");
   });
 
-  it("fails loudly when E2E_AUTH=1 reaches a production server", () => {
+  it("fails loudly when E2E_AUTH=1 reaches a production-like server", () => {
     expect(() => authMode({ NODE_ENV: "production", E2E_AUTH: "1", ...clerk })).toThrow(/E2E_AUTH/);
+    expect(() => authMode({ NODE_ENV: "development", E2E_AUTH: "1", VERCEL_ENV: "production" })).toThrow(/VERCEL_ENV/);
+    expect(() => authMode({ NODE_ENV: "development", E2E_AUTH: "1", ...clerk })).toThrow(/Clerk keys/);
   });
 });
 
@@ -53,6 +72,12 @@ describe("test provider module", () => {
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("E2E_AUTH", "");
     await expect(import("./test-provider")).rejects.toThrow(/test auth provider refused/);
+  });
+
+  it("refuses to load on a Vercel production deployment", async () => {
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("VERCEL_ENV", "production");
+    await expect(import("./test-provider")).rejects.toThrow(/VERCEL_ENV=production/);
   });
 
   it("loads under NODE_ENV=test", async () => {

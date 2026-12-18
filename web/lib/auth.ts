@@ -5,8 +5,9 @@
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { getDb } from "@/db";
-import { traders, type Trader } from "@/db/schema";
+import type { Trader } from "@/db/schema";
 import { authMode } from "./auth/guard";
+import { findOrCreateTrader } from "./traders";
 
 export { authMode } from "./auth/guard";
 
@@ -32,11 +33,7 @@ export async function getCurrentUserId(): Promise<string | null> {
 export async function getCurrentTrader(): Promise<Trader | null> {
   const userId = await getCurrentUserId();
   if (!userId) return null;
-  const db = getDb();
-  await db.insert(traders).values({ clerkUserId: userId }).onConflictDoNothing({ target: traders.clerkUserId });
-  const trader = await db.query.traders.findFirst({ where: (t, { eq }) => eq(t.clerkUserId, userId) });
-  if (!trader) throw new Error("trader row missing after upsert");
-  return trader;
+  return findOrCreateTrader(getDb(), userId);
 }
 
 /** Like getCurrentTrader, but sends signed-out visitors to the sign-in page. */
