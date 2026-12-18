@@ -11,7 +11,7 @@ from this directory:
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `WORKER_TOKEN` | app | shared secret; the web app sends it as `X-Worker-Token` (unset = every call refused) |
+| `WORKER_TOKEN` | app | shared secret; the web app sends it as `X-Worker-Token` (unset = every call refused). Checked, with a request-size cap (`MAX_BODY_BYTES`, 20 files x 20 MB + 1 MB), in an ASGI middleware before any body is read; set the same cap at the Render proxy |
 | `DATABASE_URL` | app (/analyze), jobs | Postgres conninfo or URL |
 | `ENCRYPTION_MASTER_KEY` | app, jobs | base64 of 32 random bytes; wraps the data keys (envelope v1, `docs/encryption-format.md`); same value as the web app |
 | `FINGERPRINT_KEY` | app (/analyze) | base64 of 32 random bytes; HMAC key for `fills.fingerprint`; same value as the web app |

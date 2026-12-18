@@ -1,7 +1,9 @@
 """Worker HTTP API: a FastAPI wrapper around coach_engine, called only by the web app.
 
 Every route but /healthz needs the header X-Worker-Token equal to env WORKER_TOKEN
-(constant-time compare; with WORKER_TOKEN unset every call is refused).
+(constant-time compare; with WORKER_TOKEN unset every call is refused). The check,
+and a request-size cap (MAX_BODY_BYTES), run in the Guard ASGI middleware before
+any body is read. Unexpected errors answer a bare 500 and log the type only.
 
 POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser name,
                default 'auto'), source_tz (IANA, optional: defaults to the parser's
@@ -35,6 +37,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import tempfile
 import uuid
@@ -42,8 +45,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
@@ -57,22 +61,111 @@ from parsing import BadInput, NeedsMapping, Parsed, parse_uploads
 
 MAX_FILES = 20
 MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_BODY_BYTES = MAX_FILES * MAX_FILE_BYTES + 1024 * 1024  # every file at its cap, plus form overhead
 TOKEN_ENV = "WORKER_TOKEN"
 REPORT_KINDS = ("initial", "cycle")
 
 
-def require_token(x_worker_token: Annotated[str | None, Header()] = None) -> None:
-    expected = os.environ.get(TOKEN_ENV, "")
-    given = x_worker_token or ""
-    if not expected or not hmac.compare_digest(given.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="bad or missing worker token")
+log = logging.getLogger("worker.app")
+OPEN_PATHS = frozenset({"/healthz"})
 
 
-app = FastAPI(title="coach worker")
-Authed = Depends(require_token)
+async def _reject(send, status: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode()),
+                            (b"connection", b"close")]})
+    await send({"type": "http.response.body", "body": body})
 
 
-@app.get("/healthz")
+class _BodyTooLarge(Exception):
+    pass
+
+
+class Guard:
+    """Pure ASGI middleware in front of the API, so it runs before FastAPI parses a
+    multipart body:
+
+    - every path but /healthz needs X-Worker-Token equal to env WORKER_TOKEN
+      (constant-time compare; unset = every call refused) -> 401 without reading
+      the body;
+    - a Content-Length above MAX_BODY_BYTES -> 413 without reading the body; a body
+      without one (chunked) is counted as it arrives and cut off with 413 once past
+      the cap;
+    - any unexpected exception -> a bare 500; the log gets the exception type only
+      (messages and tracebacks can hold trader data).
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.inner(scope, receive, send)
+            return
+        headers: dict[bytes, bytes] = {}
+        for k, v in scope.get("headers", []):
+            headers.setdefault(k.lower(), v)
+        if scope["path"] not in OPEN_PATHS:
+            expected = os.environ.get(TOKEN_ENV, "").encode()
+            given = headers.get(b"x-worker-token", b"")
+            if not expected or not hmac.compare_digest(given, expected):
+                await _reject(send, 401, "bad or missing worker token")
+                return
+        cap = MAX_BODY_BYTES
+        if b"content-length" in headers:
+            try:
+                length = int(headers[b"content-length"])
+            except ValueError:
+                await _reject(send, 400, "bad content-length")
+                return
+            if length > cap:
+                await _reject(send, 413, f"request body larger than {cap} bytes")
+                return
+
+        state = {"started": False, "hijacked": False, "seen": 0}
+
+        async def capped_receive():
+            message = await receive()
+            if message["type"] == "http.request":
+                state["seen"] += len(message.get("body", b""))
+                if state["seen"] > cap:
+                    if not state["started"]:
+                        state["started"] = state["hijacked"] = True
+                        await _reject(send, 413, f"request body larger than {cap} bytes")
+                    raise _BodyTooLarge
+            return message
+
+        async def guarded_send(message):
+            if state["hijacked"]:
+                return  # we already answered 413; drop the app's own response
+            if message["type"] == "http.response.start":
+                state["started"] = True
+            await send(message)
+
+        try:
+            await self.inner(scope, capped_receive, guarded_send)
+        except _BodyTooLarge:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the last line of defence
+            if state["hijacked"]:
+                return
+            log.error("unhandled %s on %s %s", type(exc).__name__, scope.get("method"), scope["path"])
+            if not state["started"]:
+                await _reject(send, 500, "internal error")
+
+
+api = FastAPI(title="coach worker")
+app = Guard(api)
+
+
+@api.exception_handler(Exception)
+async def _internal_error(request, exc):  # Starlette re-raises after this; Guard logs the type
+    return JSONResponse({"detail": "internal error"}, status_code=500)
+
+
+@api.get("/healthz")
 def healthz() -> dict:
     return {"ok": True}
 
@@ -132,7 +225,7 @@ def _preview(parsed: Parsed) -> dict:
     }
 
 
-@app.post("/preview", dependencies=[Authed])
+@api.post("/preview")
 async def preview(files: Annotated[list[UploadFile], File()],
                   platform: Annotated[str, Form()] = "auto",
                   source_tz: Annotated[str | None, Form()] = None,
@@ -195,7 +288,7 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
             "n_fills": len(parsed.fills), "warnings": [w["message"] for w in warnings]}
 
 
-@app.post("/analyze", dependencies=[Authed])
+@api.post("/analyze")
 async def analyze_upload(upload_id: Annotated[str, Form()],
                          files: Annotated[list[UploadFile], File()],
                          column_map: Annotated[str | None, Form()] = None,
