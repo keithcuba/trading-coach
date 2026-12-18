@@ -1,4 +1,7 @@
 // A separate throwaway cluster from vitest's, so both can run at once.
+/** The throwaway e2e database serve.ts creates (tests seed it directly). */
+export const e2eDatabaseUrl = () => process.env.E2E_DATABASE_URL ?? "postgres://postgres@127.0.0.1:54330/tc_e2e";
+
 export const E2E_ENV = {
   TEST_PG_DIR: "/tmp/tc-web-pg-e2e",
   TEST_PG_PORT: "54330",
