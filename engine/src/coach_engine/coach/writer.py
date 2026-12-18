@@ -12,6 +12,8 @@ so every earlier thinking block is sent after the exact prefix it was signed und
 a refusal, cut-off or empty reply restarts from the original request, [first]. After max_retries
 retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
+write_report_traced() returns the same report plus every Attempt (the passing one
+last, outcome "passed"), each with the call's token usage from response.usage.
 
 Privacy: only llm_view() leaves the engine. A real account (EngineResult.private_names())
 is matched on accent-folded, case-folded text (NFKD, combining marks dropped,
@@ -86,17 +88,30 @@ class TraderContext(BaseModel):
     goals: list[str] = Field(default_factory=list, max_length=5)
 
 
-Outcome = Literal["violations", "schema_error", "refusal", "max_tokens", "no_output", "resolve_error"]
+Outcome = Literal["passed", "violations", "schema_error", "refusal", "max_tokens", "no_output",
+                  "resolve_error"]
+
+
+class Usage(BaseModel):
+    """Token counts of one call, from response.usage (a missing count is 0)."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input_tokens: int = 0  # uncached input only
+    output_tokens: int = 0  # thinking included
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
 
 class Attempt(BaseModel):
-    """One call: why it failed and, for check failures, the violations."""
+    """One call: its outcome ("passed", or why it failed), the violations of a check
+    failure, and the call's token usage (None if the reply carried none)."""
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     n: int  # 1-based call number
     outcome: Outcome
     violations: list[Violation] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)  # schema / resolve errors: locations and messages
+    usage: Usage | None = None
 
 
 class HeldReport(BaseModel):
@@ -104,6 +119,14 @@ class HeldReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     violations: list[Violation]
+    attempts: list[Attempt]
+
+
+@dataclass(frozen=True)
+class TracedReport:
+    """write_report_traced(): the report plus every attempt, the passing one last
+    (outcome "passed") when it resolved."""
+    report: ResolvedReport | HeldReport
     attempts: list[Attempt]
 
 
@@ -294,6 +317,13 @@ def _text(response: Any) -> str | None:
     return "".join(parts) if parts else None
 
 
+def _usage(response: Any) -> Usage | None:
+    u = getattr(response, "usage", None)
+    if u is None:
+        return None
+    return Usage(**{k: getattr(u, k, None) or 0 for k in Usage.model_fields})
+
+
 def write_report(result: EngineResult, context: TraderContext | None = None,
                  previous: ResolvedReport | None = None, client: Any = None,
                  model: str | None = None, max_retries: int = 2) -> ResolvedReport | HeldReport:
@@ -303,6 +333,13 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
     messages.stream(**kwargs) -> context manager with get_final_message(), like
     anthropic.Anthropic(); created lazily if None.
     """
+    return write_report_traced(result, context, previous, client, model, max_retries).report
+
+
+def write_report_traced(result: EngineResult, context: TraderContext | None = None,
+                        previous: ResolvedReport | None = None, client: Any = None,
+                        model: str | None = None, max_retries: int = 2) -> TracedReport:
+    """write_report(), also returning every attempt with its token usage."""
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
     model = model or os.environ.get(MODEL_ENV) or DEFAULT_MODEL
@@ -315,16 +352,17 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
         with client.messages.stream(**_request(model, messages)) as stream:
             response = stream.get_final_message()
         stop = getattr(response, "stop_reason", None)
+        usage = _usage(response)
         if stop in ("refusal", "max_tokens"):
             # a refused or cut-off reply is never parsed or sent back; restart from the
             # original request
-            attempts.append(Attempt(n=n, outcome=stop))
+            attempts.append(Attempt(n=n, outcome=stop, usage=usage))
             messages = [first]
             log.info("coach attempt %d/%d failed: %s", n, max_retries + 1, stop)
             continue
         text = _text(response)
         if text is None:
-            attempts.append(Attempt(n=n, outcome="no_output"))
+            attempts.append(Attempt(n=n, outcome="no_output", usage=usage))
             messages = [first]
             log.info("coach attempt %d/%d failed: no_output", n, max_retries + 1)
             continue
@@ -336,28 +374,29 @@ def write_report(result: EngineResult, context: TraderContext | None = None,
             draft = DraftReport.model_validate_json(text)
         except ValidationError as e:
             errors = _schema_errors(e)
-            attempts.append(Attempt(n=n, outcome="schema_error", errors=errors))
+            attempts.append(Attempt(n=n, outcome="schema_error", errors=errors, usage=usage))
             messages = retry + [{"role": "user", "content": _error_feedback("schema errors", errors)}]
             log.info("coach attempt %d/%d failed: schema_error (%d errors)", n, max_retries + 1, len(errors))
             continue
         violations = check(draft, result)
         if violations:
-            attempts.append(Attempt(n=n, outcome="violations", violations=violations))
+            attempts.append(Attempt(n=n, outcome="violations", violations=violations, usage=usage))
             messages = retry + [{"role": "user", "content": _violation_feedback(violations)}]
             log.info("coach attempt %d/%d failed: %s", n, max_retries + 1, _codes(violations))
             continue
         try:
-            return resolve(draft, result)
+            report = resolve(draft, result)
+            return TracedReport(report, [*attempts, Attempt(n=n, outcome="passed", usage=usage)])
         except (UnknownRefError, ValueError) as e:  # check() should rule this out; never ship it if not
             errors = [f"{type(e).__name__}: {e}"]
-            attempts.append(Attempt(n=n, outcome="resolve_error", errors=errors))
+            attempts.append(Attempt(n=n, outcome="resolve_error", errors=errors, usage=usage))
             messages = retry + [{"role": "user", "content": _error_feedback("unresolvable", errors)}]
             log.info("coach attempt %d/%d failed: resolve_error", n, max_retries + 1)
 
     held = HeldReport(violations=attempts[-1].violations, attempts=attempts)
     log.warning("coach report held after %d attempts: outcomes %s; last violations %s",
                 len(attempts), dict(Counter(a.outcome for a in attempts)), _codes(held.violations))
-    return held
+    return TracedReport(held, attempts)
 
 
 def _codes(vs: list[Violation]) -> str:
