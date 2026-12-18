@@ -10,6 +10,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
     <>
       <nav aria-label="Main">
         <Link href="/">Trading Coach</Link>
+        <Link href="/settings/profile">Profile</Link>
         <Link href="/settings/accounts">Accounts</Link>
       </nav>
       {children}

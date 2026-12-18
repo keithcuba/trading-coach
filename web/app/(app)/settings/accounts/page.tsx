@@ -48,7 +48,14 @@ export default async function AccountsPage() {
       )}
 
       <h2>Add an account</h2>
-      <AccountForm label="Add account" idPrefix="new" submitLabel="Add account" action={createAccount} resetOnSave />
+      <AccountForm
+        label="Add account"
+        idPrefix="new"
+        submitLabel="Add account"
+        action={createAccount}
+        resetOnSave
+        defaultCommission={trader.defaultCommissionPerSide ? formatCommission(trader.defaultCommissionPerSide) : ""}
+      />
     </main>
   );
 }

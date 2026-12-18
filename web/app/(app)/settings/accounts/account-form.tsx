@@ -28,9 +28,12 @@ export function AccountForm(props: {
   onDelete?: () => Promise<void>;
   values?: Values;
   resetOnSave?: boolean;
+  /** Prefills the commission of a new account (the trader's profile default). */
+  defaultCommission?: string;
 }) {
-  const { label, idPrefix, submitLabel, action, onDelete, values = EMPTY, resetOnSave } = props;
+  const { label, idPrefix, submitLabel, action, onDelete, resetOnSave, defaultCommission = "" } = props;
   const [state, formAction, pending] = useActionState(action, {});
+  const values: Values = { ...(props.values ?? { ...EMPTY, commissionPerSide: defaultCommission }), ...state.values };
   const formRef = useRef<HTMLFormElement>(null);
   const errors: FieldErrors = state.errors ?? {};
   const errorCount = Object.keys(errors).length;
