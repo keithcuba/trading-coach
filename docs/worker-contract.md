@@ -122,9 +122,10 @@ Indexes: `jobs_queued_idx` (partial, `id WHERE status = 'queued'`) serves the
 claim; `jobs_running_locked_idx` (`locked_at WHERE status = 'running'`) serves
 the stale-lease sweep.
 
-### `plans`, `share_links` (—)
+### `plans`, `share_links`, `column_maps` (—)
 
-Web-only. `share_links.token_hash` is the SHA-256 of the share token; the token
+Web-only. `column_maps.map` is a saved `ColumnMap` JSON (header names only); the web sends it to
+`/preview` and `/analyze` as `column_map`. `share_links.token_hash` is the SHA-256 of the share token; the token
 is shown once and never stored.
 
 ## Accounts: the needs_accounts flow

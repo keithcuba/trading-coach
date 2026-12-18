@@ -242,9 +242,29 @@ export const shareLinks = pgTable(
   ],
 );
 
+/**
+ * A trader's saved column mappings for exports no parser recognises. `map` is
+ * the engine's ColumnMap JSON (coach_engine.parsers.base.ColumnMap, snake_case
+ * keys), sent to the worker as-is. Header names only: never row data.
+ */
+export const columnMaps = pgTable(
+  "column_maps",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    traderId: uuid("trader_id")
+      .notNull()
+      .references(() => traders.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    map: jsonb("map").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique("column_maps_trader_name_key").on(t.traderId, t.name)],
+);
+
 export type Trader = typeof traders.$inferSelect;
 export type Account = typeof accounts.$inferSelect;
 export type NewAccount = typeof accounts.$inferInsert;
 export type Fill = typeof fills.$inferSelect;
 export type Report = typeof reports.$inferSelect;
 export type Job = typeof jobs.$inferSelect;
+export type ColumnMapRow = typeof columnMaps.$inferSelect;
