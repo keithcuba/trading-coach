@@ -1,0 +1,242 @@
+"""POST /preview and POST /analyze (Task 21, worker side)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+from app import app
+from coach_engine.cli import main as cli_main
+from conftest import E2E_MAP, TOKEN
+
+AUTH = {"X-Worker-Token": TOKEN}
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+def _files(*paths: Path):
+    return [("files", (p.name, p.read_bytes(), "text/csv")) for p in paths]
+
+
+def _cli(tmp_path: Path, args: list[str], capsys) -> dict:
+    out = tmp_path / "cli.json"
+    assert cli_main(["analyze", *args, "-o", str(out)]) == 0, capsys.readouterr().err
+    return json.loads(out.read_text())
+
+
+def _ct_file(src: Path, dst: Path) -> Path:
+    """engine_e2e.csv as a Central-time platform would write it: every time an hour earlier."""
+    rows = list(csv.DictReader(src.open(newline="")))
+    for r in rows:
+        r["Time"] = (datetime.strptime(r["Time"], "%Y-%m-%d %H:%M:%S") - timedelta(hours=1)
+                     ).strftime("%Y-%m-%d %H:%M:%S")
+    with dst.open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    return dst
+
+
+# --- auth --------------------------------------------------------------------
+
+@pytest.mark.parametrize("headers", [{}, {"X-Worker-Token": "wrong"}, {"X-Worker-Token": ""}])
+def test_bad_token_is_401(client, e2e_csv, headers):
+    for path in ("/preview", "/analyze"):
+        r = client.post(path, files=_files(e2e_csv), data={"platform": "auto"}, headers=headers)
+        assert r.status_code == 401, path
+
+
+def test_unset_token_refuses_everything(client, e2e_csv, monkeypatch):
+    monkeypatch.delenv("WORKER_TOKEN")
+    r = client.post("/preview", files=_files(e2e_csv), headers={"X-Worker-Token": ""})
+    assert r.status_code == 401
+
+
+def test_health_needs_no_token(client):
+    assert client.get("/healthz").json() == {"ok": True}
+
+
+# --- preview -----------------------------------------------------------------
+
+def test_preview_matches_cli_tradovate(client, tradovate_csv, tmp_path, capsys):
+    r = client.post("/preview", files=_files(tradovate_csv), data={"platform": "auto"}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    p = r.json()
+    cli = _cli(tmp_path, [str(tradovate_csv), "--platform", "auto"], capsys)
+    assert p["status"] == "ok" and p["platform"] == "tradovate"
+    assert p["default_tz"] == "UTC"  # Parser.default_tz
+    assert p["n_trades"] == cli["meta"]["n_trades"]
+    assert p["date_range"] == {"from": cli["meta"]["date_from"], "to": cli["meta"]["date_to"]}
+    assert p["roots"] == cli["meta"]["roots"]
+    assert len(p["open_positions"]) == cli["meta"]["n_open_positions"]
+    rows = list(csv.DictReader(tradovate_csv.open(newline="")))
+    assert p["n_fills"] == sum(r["_active"].strip().lower() == "true" for r in rows)
+
+
+def test_preview_matches_cli_mapped(client, e2e_csv, tmp_path, capsys):
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP), "source_tz": "America/New_York"}
+    r = client.post("/preview", files=_files(e2e_csv), data=data, headers=AUTH)
+    assert r.status_code == 200, r.text
+    p = r.json()
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps(E2E_MAP))
+    cli = _cli(tmp_path, [str(e2e_csv), "--map", str(map_path), "--tz", "America/New_York",
+                          "--commission", "0.62"], capsys)
+    assert p["n_fills"] == 107
+    assert p["n_trades"] == cli["meta"]["n_trades"] == 51
+    assert p["date_range"] == {"from": cli["meta"]["date_from"], "to": cli["meta"]["date_to"]}
+    assert p["roots"] == cli["meta"]["roots"] == ["MES"]
+    assert p["open_positions"] == [{
+        "account": cli["open_positions"][0]["account"], "root": "MES", "expiry": "2026-03",
+        "direction": "long", "qty": 1, "since": cli["open_positions"][0]["since"]}]
+    assert p["accounts"] == ["APEX-50K-0001", "TOPSTEP-7731"]
+    assert p["unreadable_rows"] == []
+    assert p["tz_warning"] is None
+    assert p["source_tz"] == "America/New_York"
+
+
+def test_preview_lists_unreadable_rows(client, e2e_csv, tmp_path):
+    lines = e2e_csv.read_text().splitlines()
+    lines.insert(3, "APEX-50K-0001,NOPE 03-26,Buy,1,1.0,2026-03-02 09:35:00,0.62,X1")
+    bad = tmp_path / "bad.csv"
+    bad.write_text("\n".join(lines) + "\n")
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP), "source_tz": "America/New_York"}
+    p = client.post("/preview", files=_files(bad), data=data, headers=AUTH).json()
+    assert p["unreadable_rows"] == [{"file": "bad.csv", "rows": [3]}]
+    assert p["n_fills"] == 107
+
+
+def test_ct_file_warns_then_ct_repreview_clears(client, e2e_csv, tmp_path):
+    ct = _ct_file(e2e_csv, tmp_path / "ct.csv")
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP), "source_tz": "America/New_York"}
+    as_et = client.post("/preview", files=_files(ct), data=data, headers=AUTH).json()
+    assert as_et["tz_warning"] and "time zone" in as_et["tz_warning"]
+    assert as_et["tz_warning"] not in as_et["warnings"]  # shown once, as the cluster warning
+    as_ct = client.post("/preview", files=_files(ct), data={**data, "source_tz": "America/Chicago"},
+                        headers=AUTH).json()
+    assert as_ct["tz_warning"] is None
+    assert as_ct["source_tz"] == "America/Chicago"
+    # confirming CT shifts every entry by one hour, back onto the ET original
+    shift = timedelta(hours=1)
+    for key in ("first_fill_at", "last_fill_at"):
+        assert datetime.fromisoformat(as_ct[key]) - datetime.fromisoformat(as_et[key]) == shift
+    assert as_ct["n_trades"] == as_et["n_trades"] == 51
+
+
+def test_unknown_csv_goes_to_mapper_then_map_gives_preview(client, e2e_csv):
+    r = client.post("/preview", files=_files(e2e_csv), data={"platform": "auto"}, headers=AUTH)
+    assert r.status_code == 200
+    m = r.json()
+    assert m["status"] == "needs_mapping"
+    assert m["file"] == "engine_e2e.csv"
+    assert m["header"] == ["Account", "Instrument", "Action", "Quantity", "Fill Price", "Time",
+                           "Commission", "ExecId"]
+    assert m["map_fields"]["required"] == ["account", "symbol", "side", "qty", "price", "timestamp",
+                                           "timestamp_format", "side_values"]
+    # the client saves a ColumnMap and previews again with it
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP)}
+    p = client.post("/preview", files=_files(e2e_csv), data=data, headers=AUTH).json()
+    assert p["status"] == "ok" and p["n_trades"] == 51
+    assert p["default_tz"] == "America/New_York" and p["source_tz"] == "America/New_York"
+
+
+def test_map_missing_columns_is_422(client, e2e_csv):
+    bad = {**E2E_MAP, "price": "Avg Price"}
+    r = client.post("/preview", files=_files(e2e_csv),
+                    data={"platform": "mapped", "column_map": json.dumps(bad)}, headers=AUTH)
+    assert r.status_code == 422 and "Avg Price" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("data", [
+    {"platform": "mapped"},  # no map
+    {"platform": "mapped", "column_map": "{not json"},
+    {"platform": "ninja"},
+    {"platform": "auto", "source_tz": "Mars/Olympus"},
+])
+def test_bad_input_is_422(client, e2e_csv, data):
+    r = client.post("/preview", files=_files(e2e_csv), data=data, headers=AUTH)
+    assert r.status_code == 422, r.text
+
+
+def test_preview_merges_overlapping_files(client):
+    from conftest import ENGINE_FIXTURES
+    a = ENGINE_FIXTURES / "overlap_a.csv"
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP), "source_tz": "America/New_York"}
+    one = client.post("/preview", files=_files(a), data=data, headers=AUTH).json()
+    both = client.post("/preview", files=_files(a, a), data=data, headers=AUTH).json()  # exported twice
+    assert both["n_trades"] == one["n_trades"]
+    assert any("duplicate" in w for w in both["warnings"])
+
+
+def test_preview_has_no_database_dependency(client, e2e_csv, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "host=/nonexistent dbname=nope")
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP)}
+    assert client.post("/preview", files=_files(e2e_csv), data=data, headers=AUTH).status_code == 200
+
+
+# --- analyze: store the confirmed upload, queue the report job ---------------
+
+def _trader_and_upload(conn, platform="mapped", tz="America/New_York"):
+    tid = conn.execute("INSERT INTO traders (clerk_user_id) VALUES ('user_1') RETURNING id").fetchone()[0]
+    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz, status)"
+                       " VALUES (%s, %s, %s, 'pending') RETURNING id", (tid, platform, tz)).fetchone()[0]
+    return tid, uid
+
+
+def test_analyze_stores_encrypted_fills_and_queues_job(client, conn, e2e_csv):
+    tid, uid = _trader_and_upload(conn)
+    r = client.post("/analyze", files=_files(e2e_csv),
+                    data={"upload_id": str(uid), "column_map": json.dumps(E2E_MAP)}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["n_fills"] == 107
+    n, = conn.execute("SELECT count(*) FROM fills WHERE upload_id = %s", (uid,)).fetchone()
+    assert n == 107
+    for payload, fp in conn.execute("SELECT payload_enc, fingerprint FROM fills").fetchall():
+        raw = bytes(payload)
+        assert b"APEX" not in raw and b"TOPSTEP" not in raw and b"MES" not in raw and b"5001" not in raw
+        assert len(fp) == 64
+    names = {r[0] for r in conn.execute("SELECT external_name FROM accounts WHERE trader_id = %s", (tid,))}
+    assert names == {"APEX-50K-0001", "TOPSTEP-7731"}
+    status, warnings = conn.execute("SELECT status, warnings FROM uploads WHERE id = %s", (uid,)).fetchone()
+    assert status == "parsed" and isinstance(warnings, list)
+    kind, payload, jstatus, attempts = conn.execute(
+        "SELECT kind, payload, status, attempts FROM jobs WHERE id = %s", (out["job_id"],)).fetchone()
+    assert (kind, jstatus, attempts) == ("report", "queued", 0)
+    assert payload == {"trader_id": str(tid), "upload_id": str(uid), "report_id": out["report_id"],
+                       "report_kind": "initial"}
+    rstatus, = conn.execute("SELECT status FROM reports WHERE id = %s", (out["report_id"],)).fetchone()
+    assert rstatus == "pending"
+
+
+def test_analyze_twice_is_409_and_stores_nothing_new(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn)
+    data = {"upload_id": str(uid), "column_map": json.dumps(E2E_MAP)}
+    assert client.post("/analyze", files=_files(e2e_csv), data=data, headers=AUTH).status_code == 200
+    assert client.post("/analyze", files=_files(e2e_csv), data=data, headers=AUTH).status_code == 409
+    assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 107
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+
+
+def test_analyze_unknown_upload_is_404(client, conn, e2e_csv):
+    r = client.post("/analyze", files=_files(e2e_csv),
+                    data={"upload_id": "00000000-0000-0000-0000-000000000000",
+                          "column_map": json.dumps(E2E_MAP)}, headers=AUTH)
+    assert r.status_code == 404
+
+
+def test_analyze_unknown_format_returns_mapper(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn, platform="auto")
+    r = client.post("/analyze", files=_files(e2e_csv), data={"upload_id": str(uid)}, headers=AUTH)
+    assert r.status_code == 200 and r.json()["status"] == "needs_mapping"
+    assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 0
