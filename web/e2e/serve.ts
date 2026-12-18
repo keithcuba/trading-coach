@@ -12,7 +12,8 @@ Object.assign(process.env, E2E_ENV);
 const url = process.env.E2E_DATABASE_URL ?? startTestDb("tc_e2e");
 await migrateDatabase(url);
 
-const next = spawn("pnpm", ["exec", "next", "dev", "--port", process.env.E2E_PORT ?? "3100"], {
+const port = process.env.E2E_PORT ?? "3100";
+const next = spawn("pnpm", ["exec", "next", "dev", "--port", port], {
   stdio: "inherit",
   // Clerk keys blanked (not just unset) so next dev doesn't load them from a
   // local .env file: the test provider refuses to run beside Clerk keys.
@@ -20,6 +21,8 @@ const next = spawn("pnpm", ["exec", "next", "dev", "--port", process.env.E2E_POR
     ...process.env,
     DATABASE_URL: url,
     E2E_AUTH: "1",
+    // The PDF route prints pages from this origin (lib/pdf.ts).
+    APP_ORIGIN: `http://127.0.0.1:${port}`,
     NEXT_TELEMETRY_DISABLED: "1",
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "",
     CLERK_SECRET_KEY: "",

@@ -1,0 +1,107 @@
+/**
+ * Fixed words for the report page: names for field ids, rule sentences and
+ * confidence chips. No number is formatted here; a rule's own parameter (a
+ * count of trades, minutes, an R multiple, a clock time) is printed exactly as
+ * the engine wrote it in the rule spec.
+ */
+import type { ConfidenceLabel, RuleSpec } from "@/lib/report-types";
+
+const LEAF_LABELS: Record<string, string> = {
+  net: "Net P&L",
+  gross: "Gross P&L",
+  win_rate: "Win rate",
+  avg_win: "Average win",
+  avg_loss: "Average loss",
+  median_win: "Median win",
+  median_loss: "Median loss",
+  avg_win_pts: "Average win (points per contract)",
+  avg_loss_pts: "Average loss (points per contract)",
+  median_win_pts: "Median win (points per contract)",
+  median_loss_pts: "Median loss (points per contract)",
+  rr_achieved: "Reward to risk achieved",
+  expectancy: "Expectancy per trade",
+  expectancy_per_contract: "Expectancy per contract",
+  breakeven_wr: "Break-even win rate after costs",
+  profit_factor: "Profit factor",
+  costs: "Costs",
+  cost_share_of_gross: "Costs as a share of gross",
+  max_drawdown: "Max drawdown",
+  longest_losing_streak: "Longest losing streak",
+  trades_per_day: "Trades per day",
+  n: "Trades",
+  n_trades: "Closed trades",
+  n_days: "Trading days",
+  n_wins: "Wins",
+  n_losses: "Losses",
+  n_scratches: "Scratches",
+  r_usd: "1R",
+  max_dd_eod: "Max drawdown (end of day)",
+  max_dd_realized: "Max drawdown (realized)",
+  est_intraday_trailing: "Intraday trailing drawdown (estimate, may understate)",
+};
+
+function humanize(token: string): string {
+  const s = token.replace(/[_-]+/g, " ").trim();
+  return s ? s[0].toUpperCase() + s.slice(1) : token;
+}
+
+/** A name for a where-you-stand field id, e.g. "core.win_rate" -> "Win rate". */
+export function statLabel(fieldId: string): string {
+  const parts = fieldId.split(".");
+  const leaf = parts[parts.length - 1];
+  const name = LEAF_LABELS[leaf] ?? humanize(leaf);
+  // Per-account fields carry the engine's alias (ACC1), never a real name.
+  if (parts[0] === "acct" && parts.length > 2) return `${name} · ${parts[1]}`;
+  return name;
+}
+
+/** A name for a next-100 target id, e.g. "target.win_rate" -> "Win rate". */
+export function targetLabel(targetId: string): string {
+  const leaf = targetId.replace(/^target\./, "");
+  return LEAF_LABELS[leaf] ?? humanize(leaf);
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+const hhmm = (t: string | undefined) => (t ?? "").slice(0, 5);
+
+/** The rule as a sentence. Parameters are printed as written in the spec. */
+export function ruleText(rule: RuleSpec): string {
+  switch (rule.kind) {
+    case "cap_per_day":
+      if (rule.n !== undefined) return `At most ${rule.n} ${plural(rule.n, "trade", "trades")} a day`;
+      break;
+    case "daily_stop":
+      if (rule.r_multiple !== undefined) return `Stop for the day once you are down ${String(rule.r_multiple)}R`;
+      break;
+    case "skip_window":
+      if (rule.start && rule.end) return `No new trades from ${hhmm(rule.start)} to ${hhmm(rule.end)} ET`;
+      break;
+    case "no_size_up_after_loss":
+      return "Don't size up after a loss";
+    case "cooldown":
+      if (rule.minutes !== undefined)
+        return `After a losing trade, wait ${rule.minutes} ${plural(rule.minutes, "minute", "minutes")} before the next entry`;
+      break;
+    case "max_size":
+      if (rule.n !== undefined) return `Trade at most ${rule.n} ${plural(rule.n, "contract", "contracts")}`;
+      break;
+  }
+  return humanize(rule.kind);
+}
+
+export const CONFIDENCE_TEXT: Record<ConfidenceLabel, string> = {
+  strong: "Strong",
+  worth_testing: "Worth testing",
+  too_early: "Too early to tell",
+  none: "Not clear",
+};
+
+export function confidenceText(label: ConfidenceLabel | undefined): string {
+  return label ? CONFIDENCE_TEXT[label] : "Confidence not available";
+}
+
+export const HELD_MESSAGE = "Your report needs a manual check; we'll email you.";
+export const FAILED_MESSAGE = "We couldn't finish this report. Please try uploading again, or contact support.";
+export const PENDING_MESSAGE = "Your report is being written. This page refreshes on its own.";
+/** Shown when a stored report somehow lacks its footer (final wording: Task 27). */
+export const FOOTER = "Not investment advice.";
