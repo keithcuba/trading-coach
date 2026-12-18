@@ -13,7 +13,7 @@ from this directory:
 |---|---|---|
 | `WORKER_TOKEN` | app | shared secret; the web app sends it as `X-Worker-Token` (unset = every call refused) |
 | `DATABASE_URL` | app (/analyze), jobs | Postgres conninfo or URL |
-| `WORKER_MASTER_KEY` | app, jobs | base64 of 32 random bytes; wraps the data keys (dev/test `LocalKeyWrapper`) |
+| `ENCRYPTION_MASTER_KEY` | app, jobs | base64 of 32 random bytes; wraps the data keys (envelope v1, `docs/encryption-format.md`); same value as the web app |
 | `ANTHROPIC_API_KEY` | jobs | the coach writer's client |
 | `COACH_MODEL` | jobs | optional model override (engine default otherwise) |
 | `JOB_POLL_SECONDS` | jobs | idle poll interval, default 2 |

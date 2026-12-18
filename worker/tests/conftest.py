@@ -92,7 +92,7 @@ def conn(dsn):
 @pytest.fixture(autouse=True)
 def worker_env(monkeypatch):
     monkeypatch.setenv("WORKER_TOKEN", TOKEN)
-    monkeypatch.setenv("WORKER_MASTER_KEY", base64.b64encode(b"k" * 32).decode())
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", base64.b64encode(b"k" * 32).decode())
     monkeypatch.delenv("COACH_MODEL", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 

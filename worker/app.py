@@ -166,13 +166,12 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
                                      " RETURNING id", (trader_id, name)).fetchone()
             account_ids[name] = found[0]
 
-        env = default_envelope()  # one data key for this upload's fills
-        aad = jobs.fill_aad(trader_id)
+        env = default_envelope()
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO fills (upload_id, account_id, payload_enc, fingerprint, fill_id)"
                 " VALUES (%s, %s, %s, %s, %s)",
-                [(upload_id, account_ids[f.account], env.encrypt(f.model_dump_json().encode(), aad),
+                [(upload_id, account_ids[f.account], env.seal(f.model_dump_json().encode(), "fills", trader_id),
                   fill_fingerprint(f), f.fill_id) for f in parsed.fills])
 
         warnings = list(parsed.warnings)

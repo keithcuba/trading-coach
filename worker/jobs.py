@@ -17,7 +17,7 @@ Job kind 'report', payload {trader_id, report_id, report_kind, upload_id}:
 Idempotent: a job whose report is already ready or held is marked done without
 calling the model again, and the store and the done mark commit together.
 
-Run the poller:  uv run python jobs.py   (env DATABASE_URL, WORKER_MASTER_KEY,
+Run the poller:  uv run python jobs.py   (env DATABASE_URL, ENCRYPTION_MASTER_KEY,
 ANTHROPIC_API_KEY; optional COACH_MODEL, JOB_POLL_SECONDS).
 """
 
@@ -58,14 +58,6 @@ class Job:
     kind: str
     payload: dict[str, Any]
     attempts: int
-
-
-def fill_aad(trader_id: str) -> bytes:
-    return f"fill:{trader_id}".encode()
-
-
-def result_aad(trader_id: str) -> bytes:
-    return f"engine_result:{trader_id}".encode()
 
 
 # --- queue -------------------------------------------------------------------
@@ -116,10 +108,9 @@ def _load_fills(conn: psycopg.Connection, trader_id: str, env: Envelope) -> tupl
            ORDER BY u.created_at, u.id""", (trader_id,)).fetchall()
     by_upload: dict[Any, list[Fill]] = {}
     upload_warnings: dict[Any, list] = {}
-    aad = fill_aad(trader_id)
     for upload_id, warnings, blob in rows:
         by_upload.setdefault(upload_id, []).append(
-            Fill.model_validate_json(env.decrypt(bytes(blob), aad)))
+            Fill.model_validate_json(env.open(bytes(blob), "fills", trader_id)))
         upload_warnings[upload_id] = warnings or []
     fills: list[Fill] = []
     warnings: list[WarningItem] = []
@@ -191,7 +182,7 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
         status, body = "ready", report.model_dump(mode="json")
     else:
         status, body = "held", held_json(report)
-    enc = env.encrypt(result.to_json().encode(), result_aad(trader_id))
+    enc = env.seal(result.to_json().encode(), "reports", trader_id)
     with conn.transaction():
         if report_id:
             conn.execute("UPDATE reports SET status = %s, report_json = %s, engine_result_enc = %s"

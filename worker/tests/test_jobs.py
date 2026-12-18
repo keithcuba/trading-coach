@@ -63,7 +63,7 @@ def _job(conn, jid: int):
 
 def _decrypt_result(blob: bytes, tid: str) -> EngineResult:
     env = Envelope(LocalKeyWrapper.from_env())
-    return EngineResult.model_validate_json(env.decrypt(bytes(blob), f"engine_result:{tid}".encode()))
+    return EngineResult.model_validate_json(env.open(bytes(blob), "reports", tid))
 
 
 @pytest.fixture
