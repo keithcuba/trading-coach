@@ -20,6 +20,18 @@ describe("safeRedirectPath", () => {
       "javascript:alert(1)",
       "/sign-in",
       "/sign-in/factor-one",
+      "/.//evil.example",
+      "/a/..//evil.example",
+      "/%2e%2e//evil.example",
+      "/%2E%2e//evil.example",
+      "/./\\evil.example",
+      "/%5cevil.example",
+      "/%2fevil.example",
+      "/%73ign-in",
+      "/%73ign-in/factor-one",
+      "/%53ign-in",
+      "/a/../sign-in",
+      "/%zz",
       "/" + "a".repeat(600),
     ]) {
       expect(safeRedirectPath(bad), String(bad)).toBe(DEFAULT_AFTER_SIGN_IN);
