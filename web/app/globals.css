@@ -1,0 +1,18 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+body { margin: 0; }
+main { max-width: 48rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+nav { display: flex; gap: 1rem; padding: 0.75rem 1rem; border-bottom: 1px solid #8884; }
+fieldset { border: 1px solid #8886; border-radius: 6px; margin: 0 0 1rem; padding: 1rem; }
+legend { font-weight: 600; padding: 0 0.25rem; }
+.field { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.75rem; }
+.field input, .field select { font: inherit; padding: 0.35rem 0.5rem; max-width: 20rem; }
+.hint { font-size: 0.875rem; opacity: 0.8; }
+.error { color: #c00; font-size: 0.875rem; }
+.actions { display: flex; gap: 0.5rem; align-items: center; }
+button { font: inherit; padding: 0.35rem 0.9rem; cursor: pointer; }
+:focus-visible { outline: 3px solid #36f; outline-offset: 2px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
