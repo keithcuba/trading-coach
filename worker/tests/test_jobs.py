@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import psycopg
@@ -125,29 +126,84 @@ def test_encrypted_payloads_are_not_plaintext(dsn, conn, ready):
         assert b"APEX" not in bytes(blob) and b"price" not in bytes(blob)
 
 
-def test_failing_job_records_error_and_attempts(dsn, conn):
+def _report_job_without_fills(conn) -> tuple[str, int]:
     tid = _trader(conn)
-    rid = conn.execute("INSERT INTO reports (trader_id, kind, status) VALUES (%s, 'initial', 'pending')"
-                       " RETURNING id", (tid,)).fetchone()[0]
+    rid = conn.execute("INSERT INTO reports (trader_id, kind) VALUES (%s, 'initial') RETURNING id",
+                       (tid,)).fetchone()[0]
     uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz) VALUES (%s, 'mapped', 'UTC')"
                        " RETURNING id", (tid,)).fetchone()[0]
     jid = jobs.enqueue(conn, tid, "report", {"upload_id": str(uid), "report_id": str(rid),
                                              "report_kind": "initial"})
+    return str(rid), jid
+
+
+def test_permanent_failure_fails_at_once_with_a_code(dsn, conn):
+    rid, jid = _report_job_without_fills(conn)
+    assert jobs.run_one(dsn, client=FakeClient([])) == jid
+    assert _job(conn, jid) == ("failed", 1, "no_fills:JobError")
+    assert conn.execute("SELECT locked_at FROM jobs WHERE id = %s", (jid,)).fetchone()[0] is None
+    assert jobs.run_one(dsn, client=FakeClient([])) is None  # not claimed again
+    assert _report(conn, rid)[0] == "failed"
+
+
+def test_engine_error_is_permanent_and_never_names_an_account(dsn, conn, ready, monkeypatch):
+    tid, out = ready
+
+    def bad(*a, **k):
+        raise ValueError("No commission per side for account 'APEX-50K-0001'")
+
+    monkeypatch.setattr(jobs, "analyze", bad)
+    jobs.run_one(dsn, client=FakeClient([]))
+    status, attempts, error = _job(conn, out["job_id"])
+    assert (status, attempts, error) == ("failed", 1, "engine_error:ValueError")
+    assert _report(conn, out["report_id"])[0] == "failed"
+
+
+def test_transient_failure_is_retried_then_fails(dsn, conn, ready, monkeypatch):
+    tid, out = ready
+
+    def down(*a, **k):
+        raise psycopg.OperationalError("server closed the connection for APEX-50K-0001")
+
+    monkeypatch.setattr(jobs, "analyze", down)
     for n in range(1, jobs.MAX_ATTEMPTS + 1):
-        assert jobs.run_one(dsn, client=FakeClient([])) == jid
-        status, attempts, error = _job(conn, jid)
-        assert attempts == n
-        assert error and "no fills" in error
+        assert jobs.run_one(dsn, client=FakeClient([])) == out["job_id"]
+        status, attempts, error = _job(conn, out["job_id"])
+        assert attempts == n and error == "db_unavailable:OperationalError"
         assert status == ("failed" if n == jobs.MAX_ATTEMPTS else "queued")
-    assert jobs.run_one(dsn, client=FakeClient([])) is None  # given up: not claimed again
-    assert _report(conn, str(rid))[0] == "failed"
+        assert _report(conn, out["report_id"])[0] == ("failed" if n == jobs.MAX_ATTEMPTS else "pending")
+
+
+@pytest.mark.parametrize("exc,code,transient", [
+    (jobs.JobError("x", code="bad_payload"), "bad_payload", False),
+    (ValueError("x"), "engine_error", False),
+    (psycopg.OperationalError("x"), "db_unavailable", True),
+    (psycopg.errors.UniqueViolation("x"), "db_error", False),
+    (ConnectionError("x"), "network", True),
+    (TimeoutError("x"), "network", True),
+    (KeyError("x"), "internal_error", False),
+])
+def test_error_classification(exc, code, transient):
+    assert jobs.classify(exc) == (code, transient)
+
+
+def test_model_errors_are_classified():
+    import anthropic
+    import httpx
+    req = httpx.Request("POST", "https://example.invalid")
+    overloaded = anthropic.InternalServerError("overloaded", response=httpx.Response(529, request=req), body=None)
+    limited = anthropic.RateLimitError("slow down", response=httpx.Response(429, request=req), body=None)
+    bad = anthropic.BadRequestError("bad", response=httpx.Response(400, request=req), body=None)
+    assert jobs.classify(overloaded) == ("model_unavailable", True)
+    assert jobs.classify(limited) == ("model_unavailable", True)
+    assert jobs.classify(anthropic.APIConnectionError(request=req)) == ("model_unavailable", True)
+    assert jobs.classify(bad) == ("model_error", False)
 
 
 def test_unknown_job_kind_fails(dsn, conn):
     jid = jobs.enqueue(conn, _trader(conn), "nope", {})
     jobs.run_one(dsn, client=FakeClient([]))
-    status, attempts, error = _job(conn, jid)
-    assert attempts == 1 and "unknown job kind" in error
+    assert _job(conn, jid) == ("failed", 1, "unknown_kind:JobError")
 
 
 def test_job_is_idempotent(dsn, conn, ready):
@@ -167,13 +223,12 @@ def test_store_failure_rolls_back_report_and_job(dsn, conn, ready, monkeypatch):
     tid, out = ready
 
     def boom(*a, **k):
-        raise RuntimeError("disk full")
+        raise psycopg.OperationalError("disk full")
 
-    monkeypatch.setattr(jobs, "_mark_done", boom)
+    monkeypatch.setattr(jobs, "_finish", boom)
     jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
     assert _report(conn, out["report_id"])[0] == "pending"  # the report write rolled back with it
-    status, attempts, error = _job(conn, out["job_id"])
-    assert (status, attempts) == ("queued", 1) and "disk full" in error
+    assert _job(conn, out["job_id"]) == ("queued", 1, "db_unavailable:OperationalError")
 
 
 def test_overlapping_uploads_are_deduped(dsn, conn, ready, e2e_csv):
@@ -240,8 +295,8 @@ def test_two_workers_never_take_the_same_job(dsn, conn):
         t.join()
     flat = [i for t in taken for i in t]
     assert sorted(flat) == ids  # every job once, none twice
-    rows = conn.execute("SELECT status, attempts FROM jobs").fetchall()
-    assert set(rows) == {("running", 1)}
+    rows = conn.execute("SELECT status, attempts, locked_at IS NOT NULL FROM jobs").fetchall()
+    assert set(rows) == {("running", 1, True)}
 
 
 # --- contract: level, ids-only payloads, report_enc ------------------------------
@@ -285,13 +340,138 @@ def test_report_of_another_trader_is_refused(dsn, conn, ready):
     other = _trader(conn, accounts=False, clerk_user_id="user_2")
     conn.execute("UPDATE jobs SET trader_id = %s WHERE id = %s", (other, out["job_id"]))
     jobs.run_one(dsn, client=FakeClient([]))
-    status, attempts, error = _job(conn, out["job_id"])
-    assert status != "done" and error
-    assert _report(conn, out["report_id"])[0] == "pending"
+    assert _job(conn, out["job_id"]) == ("failed", 1, "report_not_found:JobError")
+    assert _report(conn, out["report_id"])[0] == "pending"  # not this trader's to fail
 
 
 def test_payload_without_ids_fails(dsn, conn):
     jid = jobs.enqueue(conn, _trader(conn), "report", {"report_kind": "initial"})
     jobs.run_one(dsn, client=FakeClient([]))
-    status, attempts, error = _job(conn, jid)
-    assert status != "done" and error
+    assert _job(conn, jid) == ("failed", 1, "bad_payload:JobError")
+
+
+# --- the job lease (docs/worker-contract.md "Job lease") -------------------------
+
+def _set(conn, jid: int, **cols) -> None:
+    sets = ", ".join(f"{k} = {v}" for k, v in cols.items())
+    conn.execute(f"UPDATE jobs SET {sets} WHERE id = %s", (jid,))
+
+
+def test_claim_takes_a_lease_with_the_attempt_as_token(dsn, conn):
+    tid = _trader(conn)
+    jid = jobs.enqueue(conn, tid, "report", {})
+    job = jobs.claim(conn)
+    assert (job.id, job.trader_id, job.attempts) == (jid, tid, 1)
+    status, locked = conn.execute("SELECT status, locked_at FROM jobs WHERE id = %s", (jid,)).fetchone()
+    assert status == "running" and locked is not None
+
+
+def test_heartbeat_refreshes_only_its_own_lease(dsn, conn):
+    jid = jobs.enqueue(conn, _trader(conn), "report", {})
+    job = jobs.claim(conn)
+    _set(conn, jid, locked_at="now() - interval '1 hour'")
+    assert jobs.heartbeat(conn, job) is True
+    assert conn.execute("SELECT locked_at > now() - interval '1 minute' FROM jobs").fetchone()[0]
+    _set(conn, jid, attempts="attempts + 1")  # reclaimed by another worker
+    assert jobs.heartbeat(conn, job) is False
+
+
+def test_heartbeat_thread_beats_and_notices_a_lost_lease(dsn, conn):
+    jid = jobs.enqueue(conn, _trader(conn), "report", {})
+    job = jobs.claim(conn)
+    _set(conn, jid, locked_at="now() - interval '1 hour'")
+    hb = jobs.Heartbeat(dsn, job, interval=0.02)
+    hb.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not conn.execute("SELECT locked_at > now() - interval '1 minute' FROM jobs").fetchone()[0]:
+            assert time.monotonic() < deadline, "no heartbeat"
+            time.sleep(0.02)
+        hb.check()  # still ours
+        _set(conn, jid, attempts="attempts + 1")
+        assert hb.lost.wait(5)
+        with pytest.raises(jobs.LeaseLost):
+            hb.check()
+    finally:
+        hb.stop()
+
+
+def test_lost_lease_rolls_back_the_store(dsn, conn, ready, monkeypatch):
+    tid, out = ready
+    real = jobs.write_report
+
+    def stolen(*a, **k):
+        # the lease expires mid-call; the sweep requeues and another worker claims it
+        conn.execute("UPDATE jobs SET attempts = attempts + 1, locked_at = now() WHERE id = %s",
+                     (out["job_id"],))
+        return real(*a, **k)
+
+    monkeypatch.setattr(jobs, "write_report", stolen)
+    assert jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)])) == out["job_id"]
+    assert _report(conn, out["report_id"])[:2] == ("pending", None)  # nothing stored
+    assert _job(conn, out["job_id"]) == ("running", 2, None)  # the new owner's lease, untouched
+
+
+def test_lost_lease_found_by_heartbeat_stops_before_the_model(dsn, conn, ready, monkeypatch):
+    tid, out = ready
+    real = jobs.analyze
+
+    def analyze_then_lose(*a, **k):
+        r = real(*a, **k)
+        conn.execute("UPDATE jobs SET attempts = attempts + 1 WHERE id = %s", (out["job_id"],))
+        time.sleep(0.3)  # several heartbeats
+        return r
+
+    monkeypatch.setattr(jobs, "analyze", analyze_then_lose)
+    fake = FakeClient([reply(CLEAN_DRAFT)])
+    jobs.run_one(dsn, client=fake, heartbeat_seconds=0.02)
+    assert fake.requests == []
+    assert _report(conn, out["report_id"])[0] == "pending"
+
+
+def test_stale_running_job_is_requeued_and_finishes(dsn, conn, ready):
+    tid, out = ready
+    job = jobs.claim(conn)  # a worker claims it, then dies
+    assert job.id == out["job_id"]
+    assert jobs.run_one(dsn, client=FakeClient([])) is None  # lease still fresh: nobody steals it
+    _set(conn, job.id, locked_at="now() - interval '11 minutes'")
+    assert jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)])) == job.id
+    assert _job(conn, job.id) == ("done", 2, None)
+    assert _report(conn, out["report_id"])[0] == "ready"
+
+
+def test_stale_job_out_of_attempts_fails_with_its_report(dsn, conn, ready):
+    tid, out = ready
+    jobs.claim(conn)
+    _set(conn, out["job_id"], attempts=str(jobs.MAX_ATTEMPTS), locked_at="now() - interval '11 minutes'")
+    assert jobs.run_one(dsn, client=FakeClient([])) is None
+    assert _job(conn, out["job_id"]) == ("failed", jobs.MAX_ATTEMPTS, "lease_expired")
+    assert conn.execute("SELECT locked_at FROM jobs").fetchone()[0] is None
+    assert _report(conn, out["report_id"])[0] == "failed"
+
+
+def test_sweep_leaves_fresh_leases_alone(dsn, conn):
+    tid = _trader(conn)
+    a = jobs.enqueue(conn, tid, "report", {})
+    b = jobs.enqueue(conn, tid, "report", {})
+    jobs.claim(conn)
+    jobs.claim(conn)
+    _set(conn, a, locked_at="now() - interval '11 minutes'")
+    assert jobs.sweep_stale(conn, lease_seconds=600) == [a]
+    assert conn.execute("SELECT id, status FROM jobs ORDER BY id").fetchall() == [(a, "queued"), (b, "running")]
+
+
+def test_failure_that_cannot_be_recorded_is_recovered_by_the_sweep(dsn, conn, monkeypatch):
+    rid, jid = _report_job_without_fills(conn)
+    real = jobs._record_failure
+
+    def db_gone(*a, **k):
+        raise psycopg.OperationalError("connection lost")
+
+    monkeypatch.setattr(jobs, "_record_failure", db_gone)
+    assert jobs.run_one(dsn, client=FakeClient([])) == jid  # does not raise
+    assert _job(conn, jid)[0] == "running"
+    monkeypatch.setattr(jobs, "_record_failure", real)
+    _set(conn, jid, locked_at="now() - interval '11 minutes'")
+    jobs.run_one(dsn, client=FakeClient([]))
+    assert _job(conn, jid) == ("failed", 2, "no_fills:JobError")

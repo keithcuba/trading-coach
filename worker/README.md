@@ -18,6 +18,7 @@ from this directory:
 | `ANTHROPIC_API_KEY` | jobs | the coach writer's client |
 | `COACH_MODEL` | jobs | optional model override (engine default otherwise) |
 | `JOB_POLL_SECONDS` | jobs | idle poll interval, default 2 |
+| `JOB_LEASE_SECONDS` | jobs | job lease, default 600; heartbeats every third of it |
 
 Generate a master key: `python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`.
 
@@ -30,9 +31,10 @@ Generate a master key: `python -c "import os,base64;print(base64.b64encode(os.ur
 2. On confirm, web stores the confirmed `source_tz` on the upload and sends the files
    to `POST /analyze`: fills are stored encrypted, a `pending` report and a `report`
    job are created. Web polls the report row (`pending` -> `ready` | `held` | `failed`).
-3. `jobs.py` claims jobs with `FOR UPDATE SKIP LOCKED`, runs dedupe -> analyze ->
-   write_report, and stores the encrypted `EngineResult` with the `ResolvedReport`.
-   A held report stores status `held` and outcome codes only (no numbers).
+3. `jobs.py` sweeps stale leases, claims jobs with `FOR UPDATE SKIP LOCKED` under a
+   lease (heartbeat, lease-guarded finish), runs dedupe -> analyze -> write_report,
+   and stores the encrypted `EngineResult` and report (`report_enc`). A held report
+   stores status `held` and outcome codes only (no numbers).
 
 See the module docstrings of `app.py` and `jobs.py` for request and payload shapes.
 
