@@ -4,6 +4,10 @@
         [--commission <usd/side> | --commission ACC=<usd/side> ...]
         [--account-kind ACC=eval ...] [--stated-stop-pts 5 | --stated-stop-pts MES=5 ...]
         [--level-hint new|experienced] [-o result.json]
+    coach-engine report RESULT_JSON [--context C] [--previous R] [--model M] [--out PATH]
+        (see coach_engine.report_cli)
+    coach-engine compare RESULT_JSON [--model M ...] [--runs N] [--out golden/model_choice.md]
+        (see coach_engine.compare)
 
 --platform mapped (the default) needs --map and --tz. A named platform parser
 (e.g. tradovate) or `auto` (pick each file's parser from its header) needs
@@ -12,7 +16,7 @@ states its zone (tradovate: UTC timestamps) ignores it.
 
 Files are parsed in order and deduped into one history. The full EngineResult
 JSON goes to -o, or to stdout. Bad input exits with status 1 and a one-line
-message on stderr (argparse usage errors exit with 2).
+message on stderr; so do argparse usage errors (exit 2 is `report`'s "held").
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
+from coach_engine import compare, report_cli
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.ingest import dedupe
 from coach_engine.models import AccountInfo, Fill
@@ -176,9 +181,17 @@ def _analyze(args: argparse.Namespace) -> str:
     return result.to_json()
 
 
+class _Parser(argparse.ArgumentParser):
+    """Usage errors exit 1, like bad input (2 means a held report)."""
+
+    def error(self, message: str):  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="coach-engine", description="Trading coach stats engine")
-    sub = ap.add_subparsers(dest="command", required=True)
+    ap = _Parser(prog="coach-engine", description="Trading coach stats engine")
+    sub = ap.add_subparsers(dest="command", required=True, parser_class=_Parser)
     a = sub.add_parser("analyze", help="fills CSV(s) -> EngineResult JSON")
     a.add_argument("csv", nargs="+", help="fills export(s), parsed then deduped in order")
     a.add_argument("--platform", default="mapped",
@@ -195,11 +208,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="intended stop in points, defines 1R; repeatable")
     a.add_argument("--level-hint", choices=["new", "experienced"])
     a.add_argument("-o", "--output", help="write the JSON here instead of stdout")
+    report_cli.add_parser(sub)
+    compare.add_parser(sub)
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command != "analyze":
+        return args.func(args)
     try:
         text = _analyze(args)
         if args.output:

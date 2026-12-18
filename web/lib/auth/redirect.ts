@@ -13,7 +13,13 @@ export function safeRedirectPath(value: unknown): string {
   try {
     const url = new URL(value, "http://same.invalid");
     if (url.origin !== "http://same.invalid") return DEFAULT_AFTER_SIGN_IN;
-    if (url.pathname === "/sign-in" || url.pathname.startsWith("/sign-in/")) return DEFAULT_AFTER_SIGN_IN;
+    // Judge the normalised path (dot-segments resolved), not just the raw input:
+    // "/.//evil.example" normalises to "//evil.example".
+    const decoded = decodeURIComponent(url.pathname).toLowerCase();
+    for (const p of [url.pathname, decoded]) {
+      if (p.startsWith("//") || p.startsWith("/\\") || p.includes("\\")) return DEFAULT_AFTER_SIGN_IN;
+    }
+    if (decoded === "/sign-in" || decoded.startsWith("/sign-in/")) return DEFAULT_AFTER_SIGN_IN;
     return `${url.pathname}${url.search}${url.hash}`;
   } catch {
     return DEFAULT_AFTER_SIGN_IN;
