@@ -1,0 +1,212 @@
+# Worker contract
+
+The web app (Next.js, `web/`) and the Python worker (FastAPI + job poller)
+share one Postgres database. This document says which tables, columns and
+status words the worker reads and writes, how accounts get created, how jobs
+are leased, and which secrets both sides need.
+
+**Source of truth.** `web/db/schema.ts` and the migrations generated from it
+(`web/drizzle/*.sql`) define the database (progress.md "Ruling
+(integration)"). The worker builds its test database by applying those
+migrations in order, never from a hand-written mirror. Enum values live in
+`web/db/enums.ts`. If this document and the schema disagree, the schema wins
+and this document gets fixed.
+
+Encrypted columns follow `docs/encryption-format.md` (envelope v1, AAD bound to
+`"<table>:<trader_id>"`). Both sides test against `web/lib/crypto.vectors.json`.
+
+## Secrets and settings
+
+| Variable                | Web | Worker | Value                                                                   |
+|-------------------------|-----|--------|-------------------------------------------------------------------------|
+| `DATABASE_URL`          | ✓   | ✓      | The shared Postgres.                                                    |
+| `ENCRYPTION_MASTER_KEY` | ✓   | ✓      | Base64 of 32 random bytes; the KEK for envelopes. Same value on both.   |
+| `FINGERPRINT_KEY`       | ✓   | ✓      | Base64 of 32 random bytes; the HMAC key for `fills.fingerprint`. Same value on both. The web only needs it if it ever writes fills. |
+| `WORKER_TOKEN`          | ✓   | ✓      | Shared secret. The web sends it as `X-Worker-Token`; the worker compares in constant time and refuses every call when it is unset. |
+| `WORKER_URL`            | ✓   |        | The worker's base URL.                                                  |
+
+Neither key may be rotated casually: rotating `ENCRYPTION_MASTER_KEY` follows
+the plan in `docs/encryption-format.md`; rotating `FINGERPRINT_KEY` means
+recomputing every stored fingerprint (decrypt each fill, re-run the engine's
+`fill_fingerprint`, HMAC with the new key), or cross-upload dedupe stops
+matching.
+
+## Tables
+
+Ids are uuids printed in canonical lowercase form, except `jobs.id` (bigint).
+"W" = the worker writes it, "R" = the worker only reads it, "—" = the worker
+doesn't touch it.
+
+### `traders` (R)
+
+| Column                        | Worker use                                                              |
+|-------------------------------|-------------------------------------------------------------------------|
+| `id`                          | The trader. Part of every envelope context.                             |
+| `tz`                          | The trader's own time zone. Not the upload's source time zone.          |
+| `stated_stop_pts`             | 1R in points, when given (engine input).                                |
+| `level`                       | `new` \| `experienced` \| **NULL**. NULL means "let the engine decide from the record size": pass `level_hint=None`. Pass `"new"` only when the column says so, because the engine makes `new` sticky. |
+| `platform`, `default_commission_per_side` | — (profile settings for the web forms).                     |
+
+### `accounts` (R)
+
+The worker never inserts accounts (see "needs_accounts" below).
+
+| Column                | Worker use                                                                     |
+|-----------------------|--------------------------------------------------------------------------------|
+| `id`, `trader_id`     | Matched by `(trader_id, external_name)`, which is unique.                       |
+| `external_name`       | The account name exactly as it appears in the platform export.                  |
+| `kind`                | `live` \| `eval` \| `funded` \| `sim` → `AccountInfo.kind`, same words.          |
+| `commission_per_side` | NOT NULL, numeric(10,4), USD per contract per side → `AccountInfo.commission_per_side`. Used only for fills that carry no commission. |
+| `drawdown_limit`      | numeric(12,2) USD or NULL → `AccountInfo.drawdown_limit_usd`.                    |
+| `drawdown_type`       | `eod` \| `intraday_trailing` \| `static` or NULL → `AccountInfo.drawdown_type`. Set exactly when `drawdown_limit` is set (CHECK). |
+
+Numeric columns come back as `Decimal`; never convert them to float.
+
+### `uploads` (R, W status/warnings)
+
+The web creates the row (status `pending`) before calling `/analyze`.
+
+| Column      | Who | Meaning                                                                      |
+|-------------|-----|------------------------------------------------------------------------------|
+| `platform`  | R   | `auto`, `mapped`, or a parser name. Mixed-platform uploads are stored as `auto`. |
+| `source_tz` | R   | IANA zone the trader confirmed at preview.                                   |
+| `status`    | W   | `pending` → `parsed` (worker, in the transaction that stores the fills). `failed` is set by the web when `/analyze` rejects the files (HTTP 422). `needs_mapping` and `needs_accounts` answers leave it `pending`. |
+| `warnings`  | W   | jsonb list of `{message, file}` written with `parsed`. Messages must not name accounts. |
+
+### `fills` (W, R)
+
+| Column        | Value                                                                        |
+|---------------|------------------------------------------------------------------------------|
+| `trader_id`   | The upload's trader. **Composite foreign keys** `(upload_id, trader_id)` → `uploads(id, trader_id)` and `(account_id, trader_id)` → `accounts(id, trader_id)` make the database refuse a fill whose upload or account belongs to another trader. |
+| `upload_id`, `account_id` | As above.                                                        |
+| `payload_enc` | Envelope of the engine `Fill` JSON (`fill.model_dump_json()`), context `fills:<trader_id>`. **One fresh data key per fill**: never seal several records under one DEK. |
+| `fingerprint` | Lowercase hex of `HMAC-SHA256(key = base64decode(FINGERPRINT_KEY), msg = coach_engine.ingest.fill_fingerprint(fill).encode("utf-8"))`. 64 hex chars, enforced by a CHECK. Not unique: repeated identical fills are legal. |
+| `fill_id`     | The platform's fill id, or NULL.                                             |
+
+Fingerprint known answer (also in `web/lib/fingerprint.test.ts`): key =
+bytes 0x00..0x1f, message =
+`9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08` →
+`899b80d4f5dd4f7e0febf0715dc7716176c274cf655704989002030cd3ea01cb`.
+
+Python:
+
+```python
+hmac.new(fingerprint_key, fill_fingerprint(f).encode(), hashlib.sha256).hexdigest()
+```
+
+### `reports` (W)
+
+| Column              | Value                                                                    |
+|---------------------|--------------------------------------------------------------------------|
+| `kind`              | `initial` \| `cycle` (Postgres enum; pass the plain string).              |
+| `status`            | `pending` (created by `/analyze`) → `ready` \| `held` \| `failed` (job).  |
+| `engine_result_enc` | Envelope of the `EngineResult` JSON, context `reports:<trader_id>`.       |
+| `report_enc`        | Envelope of the report JSON, context `reports:<trader_id>`. `ready`: the ResolvedReport. `held`: outcome codes only, no numbers, no draft text. NULL while `pending` and on `failed`. |
+
+There is no plaintext report column. The web decrypts `report_enc` to render.
+
+### `jobs` (W)
+
+| Column      | Value                                                                        |
+|-------------|------------------------------------------------------------------------------|
+| `id`        | bigint identity: increases with insertion, so `ORDER BY id` is FIFO.          |
+| `trader_id` | The job's trader; deleting the trader deletes the job (cascade).              |
+| `kind`      | `report`.                                                                     |
+| `payload`   | jsonb, **ids and the report kind only**: `{"upload_id", "report_id", "report_kind"}`. Never account names, fills or numbers. |
+| `status`    | `queued` → `running` → `done` \| `failed`; `running` → `queued` on a lost lease (below). |
+| `attempts`  | Incremented at each claim.                                                    |
+| `locked_at` | The lease's start: set at claim and on each heartbeat, NULL in every other status. A CHECK enforces `(status = 'running') = (locked_at IS NOT NULL)`. |
+| `error`     | A short code and the exception type (e.g. `engine_error:ValueError`). Never a message: engine messages can name accounts. |
+
+Indexes: `jobs_queued_idx` (partial, `id WHERE status = 'queued'`) serves the
+claim; `jobs_running_locked_idx` (`locked_at WHERE status = 'running'`) serves
+the stale-lease sweep.
+
+### `plans`, `share_links` (—)
+
+Web-only. `share_links.token_hash` is the SHA-256 of the share token; the token
+is shown once and never stored.
+
+## Accounts: the needs_accounts flow
+
+(progress.md "Ruling (accounts flow)".) Accounts are never guessed.
+
+1. `/preview` returns `accounts`, the account names found in the files. The web
+   may compare them with the trader's accounts and ask about new ones up front.
+2. `/analyze` (`upload_id`, files, …) looks up every account name in the parsed
+   fills by `(trader_id, external_name)` **before storing anything**. If any
+   is missing, it stores nothing (no fills, no status change, no report, no
+   job) and answers HTTP 200:
+
+   ```json
+   {"status": "needs_accounts", "upload_id": "<uuid>", "accounts": ["APEX-123456-07", "TV-SIM-2"]}
+   ```
+
+   `accounts` lists the unknown names, sorted, each exactly as in the export.
+3. The web shows a form for each name: kind (live / prop evaluation / prop
+   funded / sim), commission per side (prefilled from the trader's
+   `default_commission_per_side`), and an optional drawdown limit and type. It
+   inserts the `accounts` rows.
+4. The web calls `/analyze` again with the same `upload_id` and files. The
+   upload is still `pending`, so this is not a 409.
+
+The `needs_accounts` body contains account names; the web shows it only to
+the trader who owns the upload and never logs it.
+
+## Job lease
+
+- **Claim** (one statement, its own transaction):
+
+  ```sql
+  UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_at = now()
+   WHERE id = (SELECT id FROM jobs WHERE status = 'queued'
+                ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+  RETURNING id, trader_id, kind, payload, attempts, locked_at;
+  ```
+
+  The worker keeps the returned `attempts` as its **lease token**: every claim
+  increments it, so it identifies this claim exactly. (Don't use `locked_at`
+  as the token: drivers that round timestamps to milliseconds would never
+  match it.)
+- **Heartbeat.** During long steps (model calls) the worker refreshes the lease
+  every `LEASE / 3` or so:
+  `UPDATE jobs SET locked_at = now() WHERE id = $1 AND status = 'running' AND attempts = $2 RETURNING id`.
+  No row back means the lease was lost: stop work and roll back.
+- **Finish.** Storing the report and marking the job `done` commit in one
+  transaction, guarded by the lease:
+  `UPDATE jobs SET status = 'done', locked_at = NULL, error = NULL WHERE id = $1 AND status = 'running' AND attempts = $2`.
+  Zero rows → another worker owns the job now; roll back the whole
+  transaction. Failures set `status = 'failed'` (or `queued` for a retry),
+  `locked_at = NULL`, `error = '<code>:<ExceptionType>'` under the same guard,
+  and a final failure sets the report `failed` if it is still `pending`.
+- **Stale jobs.** A worker that dies (crash, OOM, SIGKILL on deploy) leaves its
+  job `running`. Every poll first runs:
+
+  ```sql
+  UPDATE jobs SET status = CASE WHEN attempts >= $max_attempts THEN 'failed'::job_status
+                                ELSE 'queued'::job_status END,
+                  locked_at = NULL,
+                  error = CASE WHEN attempts >= $max_attempts THEN 'lease_expired' ELSE error END
+   WHERE status = 'running' AND locked_at < now() - $lease::interval;
+  ```
+
+  and marks the reports of jobs it failed as `failed` (if still `pending`).
+  Requeued jobs keep their attempt count, so a job that always crashes the
+  worker stops after `max_attempts`. `LEASE` must exceed the longest gap
+  between heartbeats; 10 minutes with heartbeats is a safe default.
+- **Idempotency.** A claimed job whose report is already `ready` or `held` is
+  marked `done` without calling the model.
+- Deterministic failures (bad input, engine `ValueError`) go straight to
+  `failed`; only transient errors (database, network, model overload) are
+  requeued.
+
+## Encryption contexts used
+
+| Column                      | Context                |
+|-----------------------------|------------------------|
+| `fills.payload_enc`         | `fills:<trader_id>`    |
+| `reports.engine_result_enc` | `reports:<trader_id>`  |
+| `reports.report_enc`        | `reports:<trader_id>`  |
+
+`<trader_id>` is `str(uuid)` of the row's own `trader_id`, read from the row
+(for `fills`, the `trader_id` column), not from the job payload.
