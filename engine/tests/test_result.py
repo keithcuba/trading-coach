@@ -667,12 +667,12 @@ def test_r_per_root_registered():
 def test_stated_stop_for_a_non_primary_root_is_used():
     r = analyze(_mes_and_mnq([[-4, 5]] * 2), infos(ACCT), stated_stop_pts={"MNQ": D(10)})
     assert (r.meta.r_usd, r.meta.r_source) == (D("13.74"), "median_loss")  # MES, primary
-    assert r.meta.r["MNQ"].model_dump() == {"usd": D(20), "source": "stated"}  # 10 pts x $2
+    assert r.meta.r["MNQ"].model_dump(include={"usd", "source"}) == {"usd": D(20), "source": "stated"}  # 10 pts x $2
 
 
 def test_root_with_no_stop_and_no_loss_has_no_r():
     r = analyze(_mes_and_mnq([[3, 5]] * 2), infos(ACCT))
-    assert r.meta.r["MNQ"].model_dump() == {"usd": None, "source": "none"}
+    assert r.meta.r["MNQ"].model_dump(include={"usd", "source"}) == {"usd": None, "source": "none"}
     assert "meta.r.MNQ.usd" not in r.registry.fields
     assert r.registry.fields["meta.r.MNQ.source"].value == "none"
     assert any("no stated stop and no losing trade on MNQ" in w for w in r.llm_view()["warnings"])

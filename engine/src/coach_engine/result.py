@@ -49,12 +49,13 @@ from coach_engine.decisions import group_decisions
 from coach_engine.drawdown import account_drawdown
 from coach_engine.ids import FIELD_ID, safe_token, sim_ref, starter_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
-from coach_engine.models import AccountInfo, Decision, Fill
+from coach_engine.models import AccountInfo, Decision, Fill, Order
 from coach_engine.reconstruct import build_trades
-from coach_engine.segments import OTHER, Segment, build_segments, loss_followups
+from coach_engine.segments import OTHER, RBasis, Segment, build_segments, loss_followups
 from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
 from coach_engine.targets import target_candidates
+from coach_engine.true_r import RootStops, match_stops, order_stop_r
 
 NEW_TRADER_N = 30  # spec 9.6: "new" under about 30 decisions
 WEIGHTS = {"strong": Decimal(1), "worth_testing": Decimal("0.5")}
@@ -116,7 +117,7 @@ _KINDS: dict[str, Kind] = {
     **dict.fromkeys((
         "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
-        "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss",
+        "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss", "n_matched",
     ), "count"),
     "rr_achieved": "ratio",
     **dict.fromkeys(("profit_factor", "trades_per_day"), "num"),
@@ -167,16 +168,22 @@ def _register(reg: FieldRegistry, prefix: str, data: dict[str, Any],
 
 # --- result sections --------------------------------------------------------
 
-RSource = Literal["stated", "median_loss", "none"]
+RSource = Literal["order_stop", "stated", "median_loss", "none"]
 
 
 class RootR(BaseModel):
-    """1R for one root, in dollars per contract (spec 6). "stated": the trader's stop
-    in points x the root's point value; "median_loss": |median net per contract| over
-    the root's losing decisions; "none": neither, so the root has no R and its
-    decisions count 0 toward R-based day measures (a warning says so)."""
+    """1R for one root, in dollars per contract (spec 6). "order_stop": at least 80%
+    of the root's trades matched a protective stop in the order history (true_r): each
+    matched decision is measured against its own planned risk, and usd is their median
+    (used for the rest); "stated": the trader's stop in points x the root's point
+    value; "median_loss": |median net per contract| over the root's losing decisions;
+    "none": none of these, so the root has no R and its decisions count 0 toward
+    R-based day measures (a warning says so). n_matched / n_trades: trades with a
+    matched stop, of the root's trades, set only when an order history was given."""
     usd: Decimal | None
     source: RSource
+    n_matched: int | None = None
+    n_trades: int | None = None
 
 
 class Meta(BaseModel):
@@ -189,7 +196,7 @@ class Meta(BaseModel):
     roots: list[str]
     primary_root: str
     r_usd: Decimal  # the primary root's 1R (dollars per contract)
-    r_source: Literal["stated", "median_loss"]
+    r_source: Literal["order_stop", "stated", "median_loss"]
     stated_stop_pts: Decimal | None  # the primary root's
     r: dict[str, RootR]  # 1R per traded root: meta.r.<root>.usd / .source
     level: Level
@@ -465,9 +472,21 @@ def _root_r(ds: list[Decision], root: str, stated: dict[str, Decimal] | None) ->
 
 
 def _r_by_root(ds: list[Decision], roots: list[str], primary: str,
-               stated: dict[str, Decimal] | None) -> dict[str, RootR]:
-    """1R per traded root. The primary root must have one; analyze raises otherwise."""
-    out = {root: _root_r(ds, root, stated) for root in roots}
+               stated: dict[str, Decimal] | None,
+               stops: dict[str, RootStops] | None = None) -> dict[str, RootR]:
+    """1R per traded root: its order stops where they qualify (true_r), else _root_r.
+    The primary root must have one; analyze raises otherwise."""
+    out: dict[str, RootR] = {}
+    for root in roots:
+        rs = (stops or {}).get(root)
+        if rs is not None and rs.qualifies:
+            out[root] = RootR(usd=rs.root_r, source="order_stop", n_matched=rs.n_matched,
+                              n_trades=rs.n_trades)
+            continue
+        out[root] = _root_r(ds, root, stated)
+        if rs is not None:
+            out[root] = out[root].model_copy(update={"n_matched": rs.n_matched,
+                                                     "n_trades": rs.n_trades})
     if out[primary].usd is None:
         raise ValueError(f"need a stated stop or at least one loss to set 1R "
                          f"(on {primary}, the root with the most decisions)")
@@ -608,6 +627,7 @@ def analyze(
     level_hint: str | None = None,
     commission_per_side: dict[str, Decimal] | None = None,
     input_warnings: list[WarningItem] | None = None,
+    orders: list[Order] | None = None,
 ) -> EngineResult:
     """Run the engine over fills and return the EngineResult.
 
@@ -620,6 +640,11 @@ def analyze(
     input warning or listed in `accounts` gets an alias (ACC1, ... for the fills'
     accounts, then the warnings' others, then the rest), and every real name inside
     a warning message is replaced by its alias.
+
+    `orders` (an order history, parsers.orders) upgrades R to true R (true_r): each
+    trade's protective stop is matched, and a root where at least 80% of its trades
+    matched uses r_source "order_stop", ahead of a stated stop. None (no order
+    history) leaves R as above.
     """
     names = sorted({f.account for f in fills})
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
@@ -628,6 +653,8 @@ def analyze(
     alias = {a: f"ACC{i}" for i, a in enumerate([*names, *warned, *others], start=1)}
 
     trades, open_pos = build_trades(fills, _per_side(fills, infos, commission_per_side))
+    if orders is not None:
+        trades = match_stops(trades, orders)
     ds = group_decisions(trades, infos)
     if not ds:
         raise ValueError("no closed trades to analyze (positions still open, or only sim accounts)")
@@ -637,8 +664,13 @@ def analyze(
 
     roots = Counter(d.root for d in ds)
     primary = min(roots, key=lambda r: (-roots[r], r))
-    r_info = _r_by_root(ds, sorted(roots), primary, stated_stop_pts)
-    r_map = {root: x.usd for root, x in r_info.items() if x.usd is not None}
+    stops = order_stop_r(ds, trades) if orders is not None else {}
+    r_info = _r_by_root(ds, sorted(roots), primary, stated_stop_pts, stops)
+    r_map = RBasis(
+        {root: x.usd for root, x in r_info.items() if x.usd is not None},
+        {did: r for root, rs in stops.items() if r_info[root].source == "order_stop"
+         for did, r in rs.by_decision.items()},
+    )
 
     followed, sized_up = loss_followups(ds)
     core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,
@@ -662,8 +694,12 @@ def analyze(
     segments = [s for s in all_segments
                 if not strict or s.confidence.label in shown or s.confidence.label == "too_early"]
     stated_primary = (stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None
+    # the trader's own stop on the primary root: stated, else the median matched order stop
+    own_stop_pts = stated_primary
+    if r_info[primary].source == "order_stop":
+        own_stop_pts = r_map[primary] / CONTRACT_SPECS[primary].point_value
     # the starter plan (level new); its daily stop needs the trader's own stop on the primary root
-    starter = starter_rules(stated_primary) if level == "new" else []
+    starter = starter_rules(own_stop_pts) if level == "new" else []
     # level new: the first-50 goal only; targets built from so few trades are noise (spec 9.6)
     candidates = [starter_target(starter)] if level == "new" else target_candidates(core, sims_raw)
     targets = [
@@ -709,7 +745,13 @@ def analyze(
             "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
         for root, x in r_info.items() if x.source == "none"
     ]
-    if level == "new" and stated_primary is None:
+    warnings += [
+        WarningItem(message=(
+            f"order history: a protective stop matched {x.n_matched} of {x.n_trades} trades on "
+            f"{root}, under 80%, so R on {root} keeps the {x.source.replace('_', ' ')} source."))
+        for root, x in r_info.items() if x.n_trades is not None and x.source != "order_stop"
+    ]
+    if level == "new" and own_stop_pts is None:
         warnings.append(WarningItem(message=(
             f"no stated stop on {primary}, so the starter plan has no daily stop: it is set in R "
             "from the trader's own stop, and the engine never sets one. State a stop to add it.")))

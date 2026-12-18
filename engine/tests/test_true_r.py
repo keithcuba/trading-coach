@@ -1,0 +1,373 @@
+"""Task 29b: true R from order history (spec 6). Synthetic data only."""
+
+import itertools
+import json
+from datetime import date, datetime, timedelta
+from decimal import Decimal as D
+from pathlib import Path
+
+import pytest
+
+from coach_engine.cli import main
+from coach_engine.contracts import parse_symbol
+from coach_engine.models import Fill, Order
+from coach_engine.parsers.orders import OrderColumnMap, parse_orders
+from coach_engine.reconstruct import build_trades
+from coach_engine.result import Field, analyze
+from coach_engine.timeutil import ET
+from coach_engine.true_r import MATCH_SHARE, match_stops
+
+FIX = Path(__file__).parent / "fixtures"
+ACCT = "ALPHA-ACCT-55821"
+T0 = datetime(2026, 3, 2, 9, 35, tzinfo=ET)
+_FILL_N = itertools.count(1)
+
+
+def fill(side, qty, price, ts, *, acct=ACCT, symbol="MES 03-26") -> Fill:
+    root, expiry = parse_symbol(symbol)
+    return Fill(account=acct, symbol=symbol, root=root, expiry=expiry, side=side, qty=qty,
+                price=D(str(price)), ts=ts, commission=D("0.62") * qty, fill_id=f"FX-{next(_FILL_N):05d}")
+
+
+def stop(side, price, placed, *, acct=ACCT, symbol="MES 03-26", type_="stop",
+         status="working", order_id=None) -> Order:
+    root, expiry = parse_symbol(symbol)
+    return Order(account=acct, symbol=symbol, root=root, expiry=expiry, side=side, type=type_,
+                 stop_price=D(str(price)) if price is not None else None, status=status,
+                 placed_ts=placed, order_id=order_id)
+
+
+def one_trade(fills):
+    trades, open_pos = build_trades(fills, {})
+    assert not open_pos and len(trades) == 1
+    return trades[0]
+
+
+def long_trade(entry=5000, exit_=5006, qty=1, start=T0, minutes=4, **kw):
+    return one_trade([fill("B", qty, entry, start, **kw),
+                      fill("S", qty, exit_, start + timedelta(minutes=minutes), **kw)])
+
+
+# --- the brief's three ------------------------------------------------------------
+
+def test_matched_stop_gives_r_true():
+    t = long_trade()  # long 1 MES at 5000, out at 5006: net 6 x 5 - 1.24 = 28.76
+    (m,) = match_stops([t], [stop("S", "4996", T0 + timedelta(seconds=2))])
+    assert m.stop_price == D("4996")
+    assert m.planned_risk_usd == D(20)  # 4 pts x $5 x 1 contract
+    assert m.r_true == D("28.76") / D(20)
+    assert isinstance(m.r_true, D) and isinstance(m.planned_risk_usd, D)
+
+
+def test_unmatched_trade_has_no_r_true():
+    t = long_trade()
+    (m,) = match_stops([t], [])
+    assert (m.stop_price, m.planned_risk_usd, m.r_true) == (None, None, None)
+    # wrong side, wrong type, other account, other root, rejected: none of them is the stop
+    orders = [
+        stop("B", "4996", T0 + timedelta(seconds=2)),
+        stop("S", "4996", T0 + timedelta(seconds=2), type_="limit"),
+        stop("S", "4996", T0 + timedelta(seconds=2), acct="BRAVO-ACCT-90417"),
+        stop("S", "21000", T0 + timedelta(seconds=2), symbol="MNQ 03-26"),
+        stop("S", "4996", T0 + timedelta(seconds=2), status="rejected"),
+    ]
+    (m,) = match_stops([t], orders)
+    assert m.r_true is None
+
+
+def test_moved_stop_uses_last_price_before_exit():
+    t = long_trade()
+    orders = [
+        stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1", status="cancelled"),
+        stop("S", "4998", T0 + timedelta(minutes=1), order_id="O2", status="cancelled"),
+        # placed after the exit: not this trade's stop
+        stop("S", "4990", T0 + timedelta(minutes=5), order_id="O3"),
+    ]
+    (m,) = match_stops([t], list(reversed(orders)))  # input order does not matter
+    assert m.stop_price == D("4998")
+    assert m.planned_risk_usd == D(10)
+    assert m.r_true == D("28.76") / D(10)
+
+
+def test_moved_stop_same_order_id_rows():
+    # a modify shown as another row of the same order, at the time the new price took effect
+    t = long_trade()
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1"),
+              stop("S", "4997", T0 + timedelta(minutes=2), order_id="O1")]
+    (m,) = match_stops([t], orders)
+    assert m.stop_price == D("4997")
+
+
+# --- timing --------------------------------------------------------------------
+
+def test_stop_placed_before_entry_or_after_exit_not_matched():
+    t = long_trade()
+    before = stop("S", "4996", T0 - timedelta(seconds=1))
+    at_exit = stop("S", "4996", T0 + timedelta(minutes=4))
+    after = stop("S", "4996", T0 + timedelta(minutes=4, seconds=1))
+    (m,) = match_stops([t], [before, at_exit, after])
+    assert m.r_true is None
+    at_entry = stop("S", "4996", T0)
+    (m,) = match_stops([t], [at_entry])
+    assert m.planned_risk_usd == D(20)
+
+
+def test_stop_at_or_through_entry_is_no_planned_risk():
+    # moved to break-even (or into profit) before the exit: no risk left to measure
+    t = long_trade()
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2)),
+              stop("S", "5000", T0 + timedelta(minutes=3))]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd, m.r_true) == (None, None, None)
+
+
+# --- scale-in and partial fills ---------------------------------------------------
+
+def test_scale_in_uses_the_positions_stop():
+    # buy 1 at 5000, add 1 at 5002, partial exits 1 at 5008 and 1 at 5010: one trade, max qty 2
+    fills = [fill("B", 1, 5000, T0), fill("B", 1, 5002, T0 + timedelta(minutes=1)),
+             fill("S", 1, 5008, T0 + timedelta(minutes=3)), fill("S", 1, 5010, T0 + timedelta(minutes=4))]
+    t = one_trade(fills)
+    assert t.max_qty == 2
+    # the stop was placed after the first fill and moved after the add (one stop for the position)
+    orders = [stop("S", "4996", T0 + timedelta(seconds=1)),
+              stop("S", "4997", T0 + timedelta(minutes=1, seconds=1))]
+    (m,) = match_stops([t], orders)
+    # average entry 5001, stop 4997: 4 pts x $5 x 2 contracts
+    assert m.stop_price == D("4997")
+    assert m.planned_risk_usd == D(40)
+    assert m.r_true == t.net_usd / D(40)
+
+
+def test_short_trade_stop_is_a_buy_above():
+    t = one_trade([fill("S", 2, 5000, T0), fill("B", 2, 4995, T0 + timedelta(minutes=2))])
+    (m,) = match_stops([t], [stop("B", "5003.25", T0 + timedelta(seconds=1), type_="stop_limit")])
+    assert m.planned_risk_usd == D("3.25") * 5 * 2
+    assert m.r_true == t.net_usd / D("32.5")
+
+
+def test_multi_root_matches_each_root_separately():
+    es = long_trade()
+    nq = long_trade(entry=21000, exit_=20990, symbol="MNQ 03-26", start=T0 + timedelta(minutes=10))
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2)),
+              stop("S", "20980", T0 + timedelta(minutes=10, seconds=2), symbol="MNQ 03-26",
+                   type_="trailing_stop")]
+    m_es, m_nq = match_stops([es, nq], orders)
+    assert m_es.planned_risk_usd == D(20)
+    assert m_nq.planned_risk_usd == D(40)  # 20 pts x $2
+    assert m_nq.r_true == nq.net_usd / D(40)
+
+
+# --- parser --------------------------------------------------------------------
+
+@pytest.fixture
+def ocmap() -> OrderColumnMap:
+    return OrderColumnMap(
+        account="Account", symbol="Instrument", side="Action", type="Type", stop_price="Stop Price",
+        placed="Placed", status="Status", cancelled="Cancelled", filled="Filled", order_id="OrderId",
+        timestamp_format="%Y-%m-%d %H:%M:%S", side_values={"Buy": "B", "Sell": "S"},
+        type_values={"Stop": "stop", "StopLimit": "stop_limit", "Limit": "limit", "Market": "market"},
+        status_values={"Filled": "filled", "Cancelled": "cancelled", "Working": "working",
+                       "Rejected": "rejected"},
+    )
+
+
+def test_parse_orders_fixture(ocmap):
+    res = parse_orders(FIX / "orders_basic.csv", ocmap, "America/New_York")
+    assert [o.order_id for o in res.orders] == ["O1", "O2", "O3", "O5", "O8"]
+    o1 = res.orders[0]
+    assert (o1.account, o1.root, o1.expiry, o1.side, o1.type, o1.status) == (
+        "SIM1", "MES", "2026-03", "S", "stop", "filled")
+    assert o1.stop_price == D("4996.25") and isinstance(o1.stop_price, D)
+    assert o1.placed_ts == datetime(2026, 3, 2, 9, 35, 12, tzinfo=ET)
+    assert o1.filled_ts == datetime(2026, 3, 2, 9, 41, 2, tzinfo=ET) and o1.cancelled_ts is None
+    assert res.orders[1].stop_price is None and res.orders[1].type == "limit"
+    assert res.orders[2].type == "stop_limit" and res.orders[2].cancelled_ts is not None
+    assert res.orders[3].type == "other"  # an unmapped type is kept, never a stop
+    assert res.orders[4].status == "rejected"
+    # bad stop price, unknown side, a stop type without a stop price
+    assert res.unreadable_rows == [4, 6, 7]
+    assert res.warnings == ["3 order row(s) could not be read and were skipped."]
+
+
+def test_parse_orders_missing_column(ocmap, tmp_path):
+    p = tmp_path / "o.csv"
+    p.write_text("Account,Instrument\nA,MES 03-26\n")
+    with pytest.raises(ValueError, match="Columns not found"):
+        parse_orders(p, ocmap, "America/New_York")
+
+
+# --- analyze: the 80% rule ----------------------------------------------------------
+
+def _history(n_days=6, per_day=(5, -4, -3), qty=1):
+    """Long MES round trips, 30 min apart from 09:35, exit 4 min after entry; per_day in points."""
+    fills, entries = [], []
+    day = date(2026, 3, 2)
+    for _ in range(n_days):
+        for j, pts in enumerate(per_day):
+            t = datetime(day.year, day.month, day.day, 9, 35, tzinfo=ET) + timedelta(minutes=30 * j)
+            fills += [fill("B", qty, 5000, t), fill("S", qty, 5000 + pts, t + timedelta(minutes=4))]
+            entries.append(t)
+        day += timedelta(days=1)
+        while day.weekday() >= 5:
+            day += timedelta(days=1)
+    return fills, entries
+
+
+def _stops_for(entries, n, pts="2"):
+    """A sell stop `pts` under 5000 for the first n entries, placed 1 s after entry."""
+    return [stop("S", D(5000) - D(pts), t + timedelta(seconds=1)) for t in entries[:n]]
+
+
+def test_share_threshold_is_80_percent():
+    assert MATCH_SHARE == D("0.8")
+
+
+def test_order_stop_used_at_80_percent():
+    fills, entries = _history(n_days=5)  # 15 trades
+    r = analyze(fills, {}, orders=_stops_for(entries, 12))  # 12/15 = 80%
+    root_r = r.meta.r["MES"]
+    assert root_r.source == "order_stop" and r.meta.r_source == "order_stop"
+    assert root_r.usd == D(10) and isinstance(root_r.usd, D)  # median risk per contract: 2 pts x $5
+    assert (root_r.n_matched, root_r.n_trades) == (12, 15)
+    f = r.registry.fields
+    assert f["meta.r_source"] == Field(value="order_stop", kind="text")
+    assert f["meta.r.MES.source"] == Field(value="order_stop", kind="text")
+    assert f["meta.r.MES.usd"] == Field(value=D(10), kind="usd")
+    assert f["meta.r.MES.n_matched"] == Field(value=12, kind="count")
+    assert f["meta.r.MES.n_trades"] == Field(value=15, kind="count")
+    assert not any("order history" in w.message for w in r.warnings)
+
+
+def test_existing_source_kept_below_80_percent():
+    fills, entries = _history(n_days=5)
+    r = analyze(fills, {}, orders=_stops_for(entries, 11))  # 11/15 < 80%
+    root_r = r.meta.r["MES"]
+    assert root_r.source == "median_loss" and r.meta.r_source == "median_loss"
+    assert (root_r.n_matched, root_r.n_trades) == (11, 15)
+    assert r.registry.fields["meta.r.MES.n_matched"] == Field(value=11, kind="count")
+    stated = analyze(fills, {}, stated_stop_pts={"MES": D(3)}, orders=_stops_for(entries, 11))
+    assert (stated.meta.r["MES"].source, stated.meta.r["MES"].usd) == ("stated", D(15))
+    assert any("order history" in w.message and "11 of 15" in w.message for w in r.warnings)
+
+
+def test_no_orders_leaves_r_untouched():
+    fills, _ = _history(n_days=5)
+    base = analyze(fills, {})
+    assert base.meta.r["MES"].n_matched is None and "meta.r.MES.n_matched" not in base.registry.fields
+    assert analyze(fills, {}, orders=[]).meta.r["MES"].source == "median_loss"
+
+
+def test_order_stop_beats_stated_stop():
+    fills, entries = _history(n_days=5)
+    r = analyze(fills, {}, stated_stop_pts={"MES": D(3)}, orders=_stops_for(entries, 15))
+    assert r.meta.r["MES"].source == "order_stop" and r.meta.r_usd == D(10)
+    assert r.meta.stated_stop_pts is None  # the stated stop is not the R in use
+
+
+def test_segments_measure_each_decision_against_its_own_stop():
+    # day: -3, +5, -4 pts (nets -16.24, 23.76, -21.24). Median-loss 1R is $18.74/contract, so
+    # after the -3 trade the day is -0.87R: not down 1R. With 1-pt stops ($5 risk) it is -3.25R.
+    fills, entries = _history(n_days=5, per_day=(-3, 5, -4))
+    base = analyze(fills, {})
+    assert base.meta.r["MES"].usd == D("18.74")
+    assert "seg.day_state.day_down_1r" not in {s.ref for s in base.segments}
+    r = analyze(fills, {}, orders=_stops_for(entries, 15, pts="1"))
+    seg = {s.ref: s for s in r.segments}["seg.day_state.day_down_1r"]
+    assert seg.metrics.n == 5
+    # per-decision stops win over the root's median: a wide stop on the -3 trades keeps the day above -1R
+    wide = [stop("S", "4990" if i % 3 == 0 else "4999", t + timedelta(seconds=1))
+            for i, t in enumerate(entries)]
+    r2 = analyze(fills, {}, orders=wide)
+    assert r2.meta.r["MES"].usd == D(5)  # median of 50, 5, 5, ... per contract
+    assert "seg.day_state.day_down_1r" not in {s.ref for s in r2.segments}
+
+
+def test_multi_root_threshold_is_per_root():
+    fills, entries = _history(n_days=5)
+    nq_fills, nq_entries = [], []
+    for i, t in enumerate(entries[:6]):
+        t2 = t + timedelta(minutes=10)
+        pts = -10 if i % 2 else 8
+        nq_fills += [fill("B", 1, 21000, t2, symbol="MNQ 03-26"),
+                     fill("S", 1, 21000 + pts, t2 + timedelta(minutes=2), symbol="MNQ 03-26")]
+        nq_entries.append(t2)
+    nq_stops = [stop("S", "20990", t + timedelta(seconds=1), symbol="MNQ 03-26") for t in nq_entries[:4]]
+    r = analyze(fills + nq_fills, {}, orders=_stops_for(entries, 15) + nq_stops)
+    assert r.meta.r["MES"].source == "order_stop"
+    assert r.meta.r["MNQ"].source == "median_loss"  # 4/6 matched
+    assert (r.meta.r["MNQ"].n_matched, r.meta.r["MNQ"].n_trades) == (4, 6)
+
+
+def test_copied_trades_count_per_account():
+    fills, entries = _history(n_days=5)
+    copy = [f.model_copy(update={"account": "BRAVO-ACCT-90417", "ts": f.ts + timedelta(seconds=1),
+                                 "fill_id": f"C{f.fill_id}"}) for f in fills]
+    # stops on ALPHA only: 15 of 30 trades
+    r = analyze(fills + copy, {}, orders=_stops_for(entries, 15))
+    assert (r.meta.r["MES"].n_matched, r.meta.r["MES"].n_trades) == (15, 30)
+    assert r.meta.r["MES"].source == "median_loss"
+
+
+def test_starter_daily_stop_from_order_stop():
+    fills, entries = _history(n_days=3)  # 9 decisions: level new
+    r = analyze(fills, {}, orders=_stops_for(entries, 9))
+    assert r.meta.level == "new" and r.meta.r_source == "order_stop"
+    assert "starter.daily_stop.2" in {s.ref for s in r.starter}
+    assert not any("starter plan has no daily stop" in w.message for w in r.warnings)
+
+
+def test_llm_view_has_no_account_names_with_orders():
+    fills, entries = _history(n_days=5)
+    r = analyze(fills, {}, orders=_stops_for(entries, 11))
+    assert ACCT not in json.dumps(r.llm_view())
+
+
+# --- CLI -------------------------------------------------------------------------
+
+FILL_MAP = {
+    "account": "Account", "symbol": "Instrument", "side": "Action", "qty": "Quantity",
+    "price": "Fill Price", "timestamp": "Time", "commission": "Commission",
+    "timestamp_format": "%Y-%m-%d %H:%M:%S", "side_values": {"Buy": "B", "Sell": "S"},
+}
+
+
+def _write_cli_inputs(tmp_path, n_stops):
+    fills, entries = _history(n_days=5)
+    rows = ["Account,Instrument,Action,Quantity,Fill Price,Time,Commission"]
+    rows += [f"{f.account},{f.symbol},{'Buy' if f.side == 'B' else 'Sell'},{f.qty},{f.price},"
+             f"{f.ts:%Y-%m-%d %H:%M:%S},{f.commission}" for f in fills]
+    (tmp_path / "fills.csv").write_text("\n".join(rows) + "\n")
+    orows = ["OrderId,Account,Instrument,Action,Type,Stop Price,Status,Placed,Cancelled,Filled"]
+    orows += [f"S{i},{ACCT},MES 03-26,Sell,Stop,4998,Cancelled,"
+              f"{(t + timedelta(seconds=1)):%Y-%m-%d %H:%M:%S},,"
+              for i, t in enumerate(entries[:n_stops])]
+    (tmp_path / "orders.csv").write_text("\n".join(orows) + "\n")
+    (tmp_path / "map.json").write_text(json.dumps(FILL_MAP))
+
+
+def _cli(tmp_path, ocmap, capsys, *extra):
+    (tmp_path / "omap.json").write_text(ocmap.model_dump_json())
+    code = main(["analyze", str(tmp_path / "fills.csv"), "--map", str(tmp_path / "map.json"),
+                 "--tz", "America/New_York", *extra])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_cli_orders(tmp_path, ocmap, capsys):
+    _write_cli_inputs(tmp_path, 15)
+    code, out, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "orders.csv"),
+                          "--orders-map", str(tmp_path / "omap.json"))
+    assert code == 0, err
+    data = json.loads(out)
+    assert data["meta"]["r_source"] == "order_stop"
+    assert data["meta"]["r"]["MES"]["n_matched"] == 15
+
+
+def test_cli_orders_needs_a_map(tmp_path, ocmap, capsys):
+    _write_cli_inputs(tmp_path, 15)
+    code, _, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "orders.csv"))
+    assert code == 1 and "--orders-map is required with --orders" in err
+    code, _, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "missing.csv"),
+                        "--orders-map", str(tmp_path / "omap.json"))
+    assert code == 1 and "file not found" in err
