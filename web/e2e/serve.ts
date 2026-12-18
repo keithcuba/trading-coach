@@ -1,18 +1,48 @@
 /**
- * Playwright webServer: a fresh, migrated throwaway database, then `next dev`
- * with the test auth provider on (E2E_AUTH=1). Dev mode, because the test
- * provider refuses to run under NODE_ENV=production.
+ * Playwright webServer: a fresh, migrated throwaway database, the real Python
+ * worker (../worker, `uv run uvicorn`) on that database, then `next dev` with
+ * the test auth provider on (E2E_AUTH=1). Dev mode, because the test provider
+ * refuses to run under NODE_ENV=production. The worker's job poller is not
+ * started: reports stay pending, which is all the upload tests need.
+ * Set E2E_WORKER_URL to use a worker you started yourself.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import path from "node:path";
 import { migrateDatabase } from "../db/migrate";
 import { startTestDb, stopTestDb } from "../test/db-cluster";
-import { E2E_ENV } from "./env";
+import { E2E_ENV, E2E_WORKER_PORT } from "./env";
 
 Object.assign(process.env, E2E_ENV);
 const url = process.env.E2E_DATABASE_URL ?? startTestDb("tc_e2e");
 await migrateDatabase(url);
 
-const next = spawn("pnpm", ["exec", "next", "dev", "--port", process.env.E2E_PORT ?? "3100"], {
+let worker: ChildProcess | null = null;
+if (!process.env.E2E_WORKER_URL) {
+  worker = spawn("uv", ["run", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", E2E_WORKER_PORT], {
+    cwd: path.join(import.meta.dirname, "..", "..", "worker"),
+    stdio: "inherit",
+    env: { ...process.env, DATABASE_URL: url },
+  });
+}
+
+async function waitForWorker(timeoutMs = 120_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (worker?.exitCode != null) throw new Error(`worker exited with code ${worker.exitCode}`);
+    try {
+      if ((await fetch(`${E2E_ENV.WORKER_URL}/healthz`)).ok) return;
+    } catch {
+      // not up yet
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error("worker did not start");
+}
+await waitForWorker();
+
+// --hostname: the dev server only serves its client scripts to the host it was started with
+// (allowedDevOrigins); without it the browser at 127.0.0.1 never hydrates.
+const next = spawn("pnpm", ["exec", "next", "dev", "--hostname", "127.0.0.1", "--port", process.env.E2E_PORT ?? "3100"], {
   stdio: "inherit",
   // Clerk keys blanked (not just unset) so next dev doesn't load them from a
   // local .env file: the test provider refuses to run beside Clerk keys.
@@ -30,11 +60,13 @@ let stopping = false;
 const stop = () => {
   if (stopping) return;
   stopping = true;
+  worker?.kill("SIGTERM");
   next.kill("SIGTERM");
 };
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
 next.on("exit", (code) => {
+  worker?.kill("SIGTERM");
   if (!process.env.E2E_DATABASE_URL) stopTestDb();
   process.exit(code ?? 0);
 });

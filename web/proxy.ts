@@ -3,7 +3,7 @@ import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server
 import { TEST_AUTH_COOKIE, authMode } from "@/lib/auth/guard";
 
 // Routes in app/(app). Add new top-level (app) segments here.
-const isProtected = createRouteMatcher(["/settings(.*)"]);
+const isProtected = createRouteMatcher(["/settings(.*)", "/upload(.*)"]);
 
 const clerk = clerkMiddleware(async (auth, req) => {
   if (isProtected(req)) await auth.protect();

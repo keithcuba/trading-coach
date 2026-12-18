@@ -21,7 +21,9 @@ export function ProfileForm({ timeZones, values: saved }: { timeZones: string[];
     ) : null;
 
   return (
-    <form action={formAction} aria-label="Profile" noValidate>
+    // Keyed on the echoed values: React resets a form after its action, and a reset
+    // select goes back to its first-render default, losing what was submitted.
+    <form key={JSON.stringify(values)} action={formAction} aria-label="Profile" noValidate>
       <fieldset disabled={pending}>
         <legend>Profile</legend>
 
