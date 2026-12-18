@@ -199,6 +199,26 @@ def test_model_errors_are_classified():
     assert jobs.classify(limited) == ("model_unavailable", True)
     assert jobs.classify(anthropic.APIConnectionError(request=req)) == ("model_unavailable", True)
     assert jobs.classify(bad) == ("model_error", False)
+    timeout = anthropic.APITimeoutError(request=req)
+    http503 = anthropic.APIStatusError("down", response=httpx.Response(503, request=req), body=None)
+    assert jobs.classify(timeout) == ("model_unavailable", True)
+    assert jobs.classify(anthropic.RequestTimeoutError("t", response=httpx.Response(408, request=req), body=None)) \
+        == ("model_unavailable", True)
+    assert jobs.classify(http503) == ("model_unavailable", True)
+
+
+def test_model_timeout_is_retried_not_failed(dsn, conn, ready):
+    import anthropic
+    import httpx
+    tid, out = ready
+
+    def timeout(_kwargs):
+        raise anthropic.APITimeoutError(request=httpx.Request("POST", "https://example.invalid"))
+
+    assert jobs.run_one(dsn, client=FakeClient([timeout])) == out["job_id"]
+    status, attempts, error = _job(conn, out["job_id"])
+    assert (status, attempts) == ("queued", 1)
+    assert error == "model_unavailable:APITimeoutError"
 
 
 def test_unknown_job_kind_fails(dsn, conn):
@@ -395,6 +415,33 @@ def test_heartbeat_thread_beats_and_notices_a_lost_lease(dsn, conn):
             hb.check()
     finally:
         hb.stop()
+
+
+def test_heartbeat_thread_survives_any_error(dsn, conn, monkeypatch, caplog):
+    jid = jobs.enqueue(conn, _trader(conn), "report", {})
+    job = jobs.claim(conn)
+    _set(conn, jid, locked_at="now() - interval '1 hour'")
+    calls = []
+    real = jobs.heartbeat
+
+    def flaky(c, j):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("secret account name")
+        return real(c, j)
+
+    monkeypatch.setattr(jobs, "heartbeat", flaky)
+    hb = jobs.Heartbeat(dsn, job, interval=0.02)
+    hb.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not conn.execute("SELECT locked_at > now() - interval '1 minute' FROM jobs").fetchone()[0]:
+            assert time.monotonic() < deadline, "no heartbeat after the error"
+            time.sleep(0.02)
+        assert hb._thread.is_alive()
+    finally:
+        hb.stop()
+    assert "RuntimeError" in caplog.text and "secret account name" not in caplog.text
 
 
 def test_lost_lease_rolls_back_the_store(dsn, conn, ready, monkeypatch):

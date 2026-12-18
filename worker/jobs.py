@@ -150,7 +150,7 @@ class Heartbeat:
                     if not heartbeat(conn, self.job):
                         self.lost.set()
                         return
-                except psycopg.Error as exc:  # try again next beat; the finish guard is the backstop
+                except Exception as exc:  # any error: try again next beat; the finish guard is the backstop
                     log.warning("job %s heartbeat failed: %s", self.job.id, type(exc).__name__)
                     if conn is not None:
                         conn.close()
@@ -219,8 +219,13 @@ def classify(exc: BaseException) -> tuple[str, bool]:
     if isinstance(exc, psycopg.Error):
         return "db_error", False
     if anthropic is not None:
+        # APITimeoutError is an APIConnectionError; a 408/409/429/5xx status is the
+        # API asking the caller to try again (the SDK's own retry set)
         if isinstance(exc, (anthropic.APIConnectionError, anthropic.RateLimitError,
-                            anthropic.InternalServerError)):
+                            anthropic.InternalServerError, anthropic.RequestTimeoutError,
+                            anthropic.ConflictError)):
+            return "model_unavailable", True
+        if isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 500:
             return "model_unavailable", True
         if isinstance(exc, anthropic.APIError):
             return "model_error", False
