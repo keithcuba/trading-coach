@@ -120,10 +120,11 @@ def test_held_report_never_stores_numbers(dsn, conn, ready):
 def test_encrypted_payloads_are_not_plaintext(dsn, conn, ready):
     jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
     enc, renc = (bytes(x) for x in conn.execute("SELECT engine_result_enc, report_enc FROM reports").fetchone())
-    for needle in (b"APEX", b"TOPSTEP", b"core.net", b"n_trades", b"MES", b"headline"):
+    # needles of 6+ bytes: random ciphertext of this size holds a given 3-byte run by chance
+    for needle in (b"APEX-50K", b"TOPSTEP-7731", b"core.net", b"n_trades", b'"MES"', b"headline"):
         assert needle not in enc and needle not in renc
     for (blob,) in conn.execute("SELECT payload_enc FROM fills").fetchall():
-        assert b"APEX" not in bytes(blob) and b"price" not in bytes(blob)
+        assert b"APEX-50K" not in bytes(blob) and b'"price"' not in bytes(blob)
 
 
 def _report_job_without_fills(conn) -> tuple[str, int]:
@@ -415,13 +416,20 @@ def test_lost_lease_rolls_back_the_store(dsn, conn, ready, monkeypatch):
 def test_lost_lease_found_by_heartbeat_stops_before_the_model(dsn, conn, ready, monkeypatch):
     tid, out = ready
     real = jobs.analyze
+    beats: list[jobs.Heartbeat] = []
+
+    class Seen(jobs.Heartbeat):
+        def start(self):
+            beats.append(self)
+            super().start()
 
     def analyze_then_lose(*a, **k):
         r = real(*a, **k)
         conn.execute("UPDATE jobs SET attempts = attempts + 1 WHERE id = %s", (out["job_id"],))
-        time.sleep(0.3)  # several heartbeats
+        assert beats[0].lost.wait(10)  # the next heartbeat finds the lease gone
         return r
 
+    monkeypatch.setattr(jobs, "Heartbeat", Seen)
     monkeypatch.setattr(jobs, "analyze", analyze_then_lose)
     fake = FakeClient([reply(CLEAN_DRAFT)])
     jobs.run_one(dsn, client=fake, heartbeat_seconds=0.02)

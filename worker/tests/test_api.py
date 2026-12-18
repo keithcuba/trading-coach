@@ -224,7 +224,8 @@ def test_analyze_stores_encrypted_fills_and_queues_job(client, conn, e2e_csv):
     for trader_id, payload, fp in rows:
         assert trader_id == tid
         raw = bytes(payload)
-        assert b"APEX" not in raw and b"TOPSTEP" not in raw and b"MES" not in raw and b"5001" not in raw
+        # 6+ byte needles: short ones turn up in random ciphertext by chance
+        assert b"APEX-50K" not in raw and b"TOPSTEP-7731" not in raw and b'"symbol"' not in raw
         headers.add(raw[:64])  # version, wrapper id, L, wrapped key
         fill = Fill.model_validate_json(env.open(raw, "fills", str(tid)))
         assert fp == keyed_fingerprint(fill_fingerprint(fill), FINGERPRINT_KEY) != fill_fingerprint(fill)
