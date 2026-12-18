@@ -2,7 +2,8 @@
  * AES-256-GCM envelope encryption for fills and engine results.
  *
  * The byte format is a contract with the Python worker and is defined in
- * docs/encryption-format.md. Known-answer vectors: lib/crypto.vectors.json.
+ * docs/encryption-format.md. Every envelope is bound to "<table>:<trader_id>"
+ * (EnvelopeContext). Known-answer vectors: lib/crypto.vectors.json.
  */
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
@@ -15,6 +16,29 @@ const NONCE_LEN = 12;
 const TAG_LEN = 16;
 const HEADER_FIXED = 4; // version, wrapper id, uint16 wrapped-key length
 const DEK_WRAP_AAD = Buffer.from("tc-dek-v1", "ascii");
+
+/**
+ * Who a record belongs to. It is appended to the payload's associated data as
+ * UTF-8 "<table>:<trader_id>", so an envelope moved to another table or another
+ * trader's row fails to decrypt. Not stored in the envelope: the reader
+ * rebuilds it from the row it read.
+ */
+export interface EnvelopeContext {
+  /** The table holding the envelope, e.g. "fills" or "reports". */
+  table: string;
+  /** The owning trader's id: a lowercase, hyphenated uuid, as Postgres prints it. */
+  traderId: string;
+}
+
+const TABLE_RE = /^[a-z][a-z0-9_]*$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The context bytes: UTF-8 "<table>:<trader_id>". Rejects anything that could be spelled two ways. */
+export function contextBytes(ctx: EnvelopeContext): Buffer {
+  if (!TABLE_RE.test(ctx.table)) throw new Error(`bad envelope context table ${JSON.stringify(ctx.table)}`);
+  if (!UUID_RE.test(ctx.traderId)) throw new Error("envelope context trader id must be a lowercase uuid");
+  return Buffer.from(`${ctx.table}:${ctx.traderId}`, "utf8");
+}
 
 /** Wraps and unwraps per-record data keys with a master key that never leaves it. */
 export interface KeyWrapper {
@@ -102,8 +126,9 @@ export function sealEnvelope(parts: {
   dataKey: Buffer;
   nonce: Buffer;
   plaintext: Uint8Array;
+  context: EnvelopeContext;
 }): Buffer {
-  const { wrapperId, wrappedKey, dataKey, nonce, plaintext } = parts;
+  const { wrapperId, wrappedKey, dataKey, nonce, plaintext, context } = parts;
   if (dataKey.length !== KEY_LEN) throw new Error("data key must be 32 bytes");
   if (nonce.length !== NONCE_LEN) throw new Error("nonce must be 12 bytes");
   if (wrappedKey.length > 0xffff) throw new Error("wrapped key too long");
@@ -111,21 +136,25 @@ export function sealEnvelope(parts: {
   header[0] = ENVELOPE_VERSION;
   header[1] = wrapperId;
   header.writeUInt16BE(wrappedKey.length, 2);
-  const aad = Buffer.concat([header, wrappedKey]);
-  return Buffer.concat([aad, nonce, gcmEncrypt(dataKey, nonce, plaintext, aad)]);
+  const stored = Buffer.concat([header, wrappedKey]);
+  const aad = Buffer.concat([stored, contextBytes(context)]);
+  return Buffer.concat([stored, nonce, gcmEncrypt(dataKey, nonce, plaintext, aad)]);
 }
 
-export async function encrypt(plaintext: Uint8Array, wrapper: KeyWrapper): Promise<Buffer> {
+/** Seal one record under a fresh data key. Every call wraps a new key: never share one across records. */
+export async function encrypt(plaintext: Uint8Array, wrapper: KeyWrapper, context: EnvelopeContext): Promise<Buffer> {
+  contextBytes(context); // validate before spending a wrap
   const dataKey = randomBytes(KEY_LEN);
   try {
     const wrappedKey = await wrapper.wrap(dataKey);
-    return sealEnvelope({ wrapperId: wrapper.id, wrappedKey, dataKey, nonce: randomBytes(NONCE_LEN), plaintext });
+    return sealEnvelope({ wrapperId: wrapper.id, wrappedKey, dataKey, nonce: randomBytes(NONCE_LEN), plaintext, context });
   } finally {
     dataKey.fill(0);
   }
 }
 
-export async function decrypt(envelope: Buffer, wrapper: KeyWrapper): Promise<Buffer> {
+export async function decrypt(envelope: Buffer, wrapper: KeyWrapper, context: EnvelopeContext): Promise<Buffer> {
+  const ctx = contextBytes(context);
   if (envelope.length < HEADER_FIXED) throw new Error("envelope too short");
   if (envelope[0] !== ENVELOPE_VERSION) throw new Error(`unsupported envelope version ${envelope[0]}`);
   if (envelope[1] !== wrapper.id) throw new Error(`envelope wrapper ${envelope[1]} does not match key wrapper ${wrapper.id}`);
@@ -136,7 +165,7 @@ export async function decrypt(envelope: Buffer, wrapper: KeyWrapper): Promise<Bu
   const dataKey = await wrapper.unwrap(envelope.subarray(HEADER_FIXED, headerEnd));
   try {
     if (dataKey.length !== KEY_LEN) throw new Error("bad data key");
-    const aad = envelope.subarray(0, headerEnd);
+    const aad = Buffer.concat([envelope.subarray(0, headerEnd), ctx]);
     const nonce = envelope.subarray(headerEnd, headerEnd + NONCE_LEN);
     return gcmDecrypt(dataKey, nonce, envelope.subarray(headerEnd + NONCE_LEN), aad);
   } finally {
@@ -144,10 +173,10 @@ export async function decrypt(envelope: Buffer, wrapper: KeyWrapper): Promise<Bu
   }
 }
 
-export async function encryptJson(value: unknown, wrapper: KeyWrapper): Promise<Buffer> {
-  return encrypt(Buffer.from(JSON.stringify(value), "utf8"), wrapper);
+export async function encryptJson(value: unknown, wrapper: KeyWrapper, context: EnvelopeContext): Promise<Buffer> {
+  return encrypt(Buffer.from(JSON.stringify(value), "utf8"), wrapper, context);
 }
 
-export async function decryptJson<T = unknown>(envelope: Buffer, wrapper: KeyWrapper): Promise<T> {
-  return JSON.parse((await decrypt(envelope, wrapper)).toString("utf8")) as T;
+export async function decryptJson<T = unknown>(envelope: Buffer, wrapper: KeyWrapper, context: EnvelopeContext): Promise<T> {
+  return JSON.parse((await decrypt(envelope, wrapper, context)).toString("utf8")) as T;
 }

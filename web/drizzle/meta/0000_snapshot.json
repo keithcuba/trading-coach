@@ -1,5 +1,5 @@
 {
-  "id": "c0992aca-f35b-4a19-95b4-a6516d397a4e",
+  "id": "3635bd62-9f06-404b-8e8d-f08300534a11",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -79,6 +79,14 @@
             "trader_id",
             "external_name"
           ]
+        },
+        "accounts_id_trader_key": {
+          "name": "accounts_id_trader_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "id",
+            "trader_id"
+          ]
         }
       },
       "policies": {},
@@ -108,6 +116,12 @@
           "primaryKey": true,
           "notNull": true,
           "default": "gen_random_uuid()"
+        },
+        "trader_id": {
+          "name": "trader_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
         },
         "upload_id": {
           "name": "upload_id",
@@ -161,15 +175,45 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "fills_upload_idx": {
+          "name": "fills_upload_idx",
+          "columns": [
+            {
+              "expression": "upload_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "fills_trader_idx": {
+          "name": "fills_trader_idx",
+          "columns": [
+            {
+              "expression": "trader_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
-        "fills_upload_id_uploads_id_fk": {
-          "name": "fills_upload_id_uploads_id_fk",
+        "fills_trader_id_traders_id_fk": {
+          "name": "fills_trader_id_traders_id_fk",
           "tableFrom": "fills",
-          "tableTo": "uploads",
+          "tableTo": "traders",
           "columnsFrom": [
-            "upload_id"
+            "trader_id"
           ],
           "columnsTo": [
             "id"
@@ -177,15 +221,32 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "fills_account_id_accounts_id_fk": {
-          "name": "fills_account_id_accounts_id_fk",
+        "fills_upload_trader_fk": {
+          "name": "fills_upload_trader_fk",
+          "tableFrom": "fills",
+          "tableTo": "uploads",
+          "columnsFrom": [
+            "upload_id",
+            "trader_id"
+          ],
+          "columnsTo": [
+            "id",
+            "trader_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "fills_account_trader_fk": {
+          "name": "fills_account_trader_fk",
           "tableFrom": "fills",
           "tableTo": "accounts",
           "columnsFrom": [
-            "account_id"
+            "account_id",
+            "trader_id"
           ],
           "columnsTo": [
-            "id"
+            "id",
+            "trader_id"
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
@@ -194,7 +255,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "fills_fingerprint_hmac_hex": {
+          "name": "fills_fingerprint_hmac_hex",
+          "value": "\"fills\".\"fingerprint\" ~ '^[0-9a-f]{64}$'"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.jobs": {
@@ -203,10 +269,26 @@
       "columns": {
         "id": {
           "name": "id",
-          "type": "uuid",
+          "type": "bigint",
           "primaryKey": true,
           "notNull": true,
-          "default": "gen_random_uuid()"
+          "identity": {
+            "type": "always",
+            "name": "jobs_id_seq",
+            "schema": "public",
+            "increment": "1",
+            "startWith": "1",
+            "minValue": "1",
+            "maxValue": "9223372036854775807",
+            "cache": "1",
+            "cycle": false
+          }
+        },
+        "trader_id": {
+          "name": "trader_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
         },
         "kind": {
           "name": "kind",
@@ -218,11 +300,13 @@
           "name": "payload",
           "type": "jsonb",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "status": {
           "name": "status",
-          "type": "text",
+          "type": "job_status",
+          "typeSchema": "public",
           "primaryKey": false,
           "notNull": true,
           "default": "'queued'"
@@ -234,19 +318,99 @@
           "notNull": true,
           "default": 0
         },
+        "locked_at": {
+          "name": "locked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "error": {
           "name": "error",
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         }
       },
-      "indexes": {},
-      "foreignKeys": {},
+      "indexes": {
+        "jobs_queued_idx": {
+          "name": "jobs_queued_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"jobs\".\"status\" = 'queued'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "jobs_running_locked_idx": {
+          "name": "jobs_running_locked_idx",
+          "columns": [
+            {
+              "expression": "locked_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"jobs\".\"status\" = 'running'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "jobs_trader_idx": {
+          "name": "jobs_trader_idx",
+          "columns": [
+            {
+              "expression": "trader_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "jobs_trader_id_traders_id_fk": {
+          "name": "jobs_trader_id_traders_id_fk",
+          "tableFrom": "jobs",
+          "tableTo": "traders",
+          "columnsFrom": [
+            "trader_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "jobs_locked_iff_running": {
+          "name": "jobs_locked_iff_running",
+          "value": "(\"jobs\".\"status\" = 'running') = (\"jobs\".\"locked_at\" IS NOT NULL)"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.plans": {
@@ -352,17 +516,19 @@
           "primaryKey": false,
           "notNull": false
         },
-        "report_json": {
-          "name": "report_json",
-          "type": "jsonb",
+        "report_enc": {
+          "name": "report_enc",
+          "type": "bytea",
           "primaryKey": false,
           "notNull": false
         },
         "status": {
           "name": "status",
-          "type": "text",
+          "type": "report_status",
+          "typeSchema": "public",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'pending'"
         },
         "created_at": {
           "name": "created_at",
@@ -372,7 +538,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "reports_trader_idx": {
+          "name": "reports_trader_idx",
+          "columns": [
+            {
+              "expression": "trader_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "reports_trader_id_traders_id_fk": {
           "name": "reports_trader_id_traders_id_fk",
@@ -411,11 +593,18 @@
           "primaryKey": false,
           "notNull": true
         },
-        "token": {
-          "name": "token",
-          "type": "text",
+        "token_hash": {
+          "name": "token_hash",
+          "type": "bytea",
           "primaryKey": false,
           "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         },
         "revoked_at": {
           "name": "revoked_at",
@@ -424,7 +613,23 @@
           "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "share_links_report_idx": {
+          "name": "share_links_report_idx",
+          "columns": [
+            {
+              "expression": "report_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "share_links_report_id_reports_id_fk": {
           "name": "share_links_report_id_reports_id_fk",
@@ -442,16 +647,21 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "share_links_token_unique": {
-          "name": "share_links_token_unique",
+        "share_links_token_hash_unique": {
+          "name": "share_links_token_hash_unique",
           "nullsNotDistinct": false,
           "columns": [
-            "token"
+            "token_hash"
           ]
         }
       },
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "share_links_token_hash_sha256": {
+          "name": "share_links_token_hash_sha256",
+          "value": "octet_length(\"share_links\".\"token_hash\") = 32"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.traders": {
@@ -478,6 +688,19 @@
           "notNull": true,
           "default": "'America/New_York'"
         },
+        "platform": {
+          "name": "platform",
+          "type": "platform",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "default_commission_per_side": {
+          "name": "default_commission_per_side",
+          "type": "numeric(10, 4)",
+          "primaryKey": false,
+          "notNull": false
+        },
         "stated_stop_pts": {
           "name": "stated_stop_pts",
           "type": "numeric(10, 2)",
@@ -489,8 +712,7 @@
           "type": "trader_level",
           "typeSchema": "public",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'new'"
+          "notNull": false
         }
       },
       "indexes": {},
@@ -506,7 +728,16 @@
         }
       },
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "traders_default_commission_nonnegative": {
+          "name": "traders_default_commission_nonnegative",
+          "value": "\"traders\".\"default_commission_per_side\" IS NULL OR \"traders\".\"default_commission_per_side\" >= 0"
+        },
+        "traders_stated_stop_positive": {
+          "name": "traders_stated_stop_positive",
+          "value": "\"traders\".\"stated_stop_pts\" IS NULL OR \"traders\".\"stated_stop_pts\" > 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.uploads": {
@@ -540,9 +771,11 @@
         },
         "status": {
           "name": "status",
-          "type": "text",
+          "type": "upload_status",
+          "typeSchema": "public",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'pending'"
         },
         "warnings": {
           "name": "warnings",
@@ -559,7 +792,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "uploads_trader_idx": {
+          "name": "uploads_trader_idx",
+          "columns": [
+            {
+              "expression": "trader_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "uploads_trader_id_traders_id_fk": {
           "name": "uploads_trader_id_traders_id_fk",
@@ -576,7 +825,16 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "uploads_id_trader_key": {
+          "name": "uploads_id_trader_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "id",
+            "trader_id"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -589,6 +847,7 @@
       "values": [
         "live",
         "eval",
+        "funded",
         "sim"
       ]
     },
@@ -597,7 +856,28 @@
       "schema": "public",
       "values": [
         "eod",
-        "intraday_trailing"
+        "intraday_trailing",
+        "static"
+      ]
+    },
+    "public.job_status": {
+      "name": "job_status",
+      "schema": "public",
+      "values": [
+        "queued",
+        "running",
+        "done",
+        "failed"
+      ]
+    },
+    "public.platform": {
+      "name": "platform",
+      "schema": "public",
+      "values": [
+        "tradovate",
+        "ninjatrader",
+        "rithmic",
+        "other"
       ]
     },
     "public.report_kind": {
@@ -608,12 +888,31 @@
         "cycle"
       ]
     },
+    "public.report_status": {
+      "name": "report_status",
+      "schema": "public",
+      "values": [
+        "pending",
+        "ready",
+        "held",
+        "failed"
+      ]
+    },
     "public.trader_level": {
       "name": "trader_level",
       "schema": "public",
       "values": [
         "new",
         "experienced"
+      ]
+    },
+    "public.upload_status": {
+      "name": "upload_status",
+      "schema": "public",
+      "values": [
+        "pending",
+        "parsed",
+        "failed"
       ]
     }
   },

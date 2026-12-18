@@ -1,21 +1,26 @@
 import { z } from "zod";
+import { ACCOUNT_KINDS, DRAWDOWN_TYPES, type AccountKind, type DrawdownType } from "@/db/enums";
 
-export const ACCOUNT_KINDS = ["live", "eval", "sim"] as const;
-export const DRAWDOWN_TYPES = ["eod", "intraday_trailing"] as const;
+export { ACCOUNT_KINDS, DRAWDOWN_TYPES };
 
-export const ACCOUNT_KIND_LABELS: Record<(typeof ACCOUNT_KINDS)[number], string> = {
+export const ACCOUNT_KIND_LABELS: Record<AccountKind, string> = {
   live: "Live",
   eval: "Prop evaluation",
+  funded: "Prop funded",
   sim: "Sim",
 };
-export const DRAWDOWN_TYPE_LABELS: Record<(typeof DRAWDOWN_TYPES)[number], string> = {
+export const DRAWDOWN_TYPE_LABELS: Record<DrawdownType, string> = {
   eod: "End of day",
   intraday_trailing: "Intraday trailing",
+  static: "Static (fixed floor)",
 };
 
-const blankToNull = (v: unknown) => (typeof v === "string" && v.trim() === "" ? null : v);
+export const blankToNull = (v: unknown) => (typeof v === "string" && v.trim() === "" ? null : v);
 // "$2,000" -> "2000". Money stays a decimal string all the way to Postgres numeric.
-const cleanMoney = (v: unknown) => (typeof v === "string" ? v.trim().replace(/^\$/, "").replaceAll(",", "") : v);
+export const cleanMoney = (v: unknown) => (typeof v === "string" ? v.trim().replace(/^\$/, "").replaceAll(",", "") : v);
+
+/** Commission per contract per side: a decimal with up to 4 places, as a string for numeric. */
+export const COMMISSION_RE = /^\d{1,5}(\.\d{1,4})?$/;
 
 export const accountInput = z
   .object({
@@ -24,12 +29,12 @@ export const accountInput = z
       .trim()
       .min(1, "Enter the account name as it appears in your platform's export.")
       .max(100, "Keep the name under 100 characters."),
-    kind: z.enum(ACCOUNT_KINDS, { error: "Choose live, prop evaluation or sim." }),
+    kind: z.enum(ACCOUNT_KINDS, { error: "Choose live, prop evaluation, prop funded or sim." }),
     commissionPerSide: z.preprocess(
       cleanMoney,
       z
         .string({ error: "Enter the commission per contract, per side (e.g. 0.35)." })
-        .regex(/^\d{1,5}(\.\d{1,4})?$/, "Enter the commission per contract, per side (e.g. 0.35), up to 4 decimals."),
+        .regex(COMMISSION_RE, "Enter the commission per contract, per side (e.g. 0.35), up to 4 decimals."),
     ),
     drawdownLimit: z.preprocess(
       (v) => blankToNull(cleanMoney(v)),
@@ -41,7 +46,7 @@ export const accountInput = z
     ),
     drawdownType: z.preprocess(
       blankToNull,
-      z.enum(DRAWDOWN_TYPES, { error: "Choose end of day or intraday trailing." }).nullable(),
+      z.enum(DRAWDOWN_TYPES, { error: "Choose end of day, intraday trailing or static." }).nullable(),
     ),
   })
   .superRefine((a, ctx) => {
@@ -52,6 +57,9 @@ export const accountInput = z
       ctx.addIssue({ code: "custom", path: ["drawdownLimit"], message: "Enter the drawdown limit, or clear the drawdown type." });
     }
   });
+
+/** Bound record ids from the page: anything else is a tampered or stale form. */
+export const recordId = z.uuid();
 
 export type AccountInput = z.infer<typeof accountInput>;
 export type FieldErrors = Partial<Record<keyof AccountInput | "form", string>>;

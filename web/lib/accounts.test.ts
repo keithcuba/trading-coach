@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatCommission, parseAccountForm } from "./accounts";
+import { ACCOUNT_KINDS, ACCOUNT_KIND_LABELS, DRAWDOWN_TYPES, DRAWDOWN_TYPE_LABELS, formatCommission, parseAccountForm, recordId } from "./accounts";
 
 function form(fields: Record<string, string>): FormData {
   const fd = new FormData();
@@ -34,6 +34,20 @@ describe("parseAccountForm", () => {
     expect(r.ok).toBe(true);
   });
 
+  it("accepts every account kind, prop funded included, and every drawdown type, static included", () => {
+    expect(ACCOUNT_KINDS).toEqual(["live", "eval", "funded", "sim"]);
+    expect(DRAWDOWN_TYPES).toEqual(["eod", "intraday_trailing", "static"]);
+    for (const kind of ACCOUNT_KINDS) {
+      expect(parseAccountForm(form({ ...base, kind })).ok, kind).toBe(true);
+      expect(ACCOUNT_KIND_LABELS[kind]).toBeTruthy();
+    }
+    for (const drawdownType of DRAWDOWN_TYPES) {
+      expect(parseAccountForm(form({ ...base, kind: "funded", drawdownLimit: "2500", drawdownType })).ok, drawdownType).toBe(true);
+      expect(DRAWDOWN_TYPE_LABELS[drawdownType]).toBeTruthy();
+    }
+    expect(ACCOUNT_KIND_LABELS.funded).toBe("Prop funded");
+  });
+
   const bad: [string, Record<string, string>, string][] = [
     ["empty name", { externalName: "   " }, "externalName"],
     ["overlong name", { externalName: "x".repeat(101) }, "externalName"],
@@ -56,6 +70,15 @@ describe("parseAccountForm", () => {
       if (!r.ok) expect(Object.keys(r.errors)).toContain(field);
     });
   }
+});
+
+describe("recordId", () => {
+  it("accepts database uuids and refuses anything else", () => {
+    expect(recordId.safeParse("3f2b8c1e-7d4a-4b6e-9a01-5c8d2e7f6a10").success).toBe(true);
+    for (const bad of ["", "1", "not-a-uuid", "3f2b8c1e-7d4a-4b6e-9a01-5c8d2e7f6a1", "3f2b8c1e7d4a4b6e9a015c8d2e7f6a10'; --"]) {
+      expect(recordId.safeParse(bad).success, bad).toBe(false);
+    }
+  });
 });
 
 describe("formatCommission", () => {

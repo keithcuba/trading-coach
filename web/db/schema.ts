@@ -1,7 +1,16 @@
+/**
+ * The database schema: the single source of truth for the web app AND the
+ * Python worker (progress.md "Ruling (integration)"). The worker builds its
+ * test database from the migrations generated from this file; what it reads
+ * and writes is listed in docs/worker-contract.md. Enum values live in
+ * ./enums.ts.
+ */
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   check,
   customType,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -13,8 +22,21 @@ import {
   unique,
   uuid,
 } from "drizzle-orm/pg-core";
+import {
+  ACCOUNT_KINDS,
+  DRAWDOWN_TYPES,
+  JOB_STATUSES,
+  PLATFORMS,
+  REPORT_KINDS,
+  REPORT_STATUSES,
+  TRADER_LEVELS,
+  UPLOAD_STATUSES,
+} from "./enums";
 
-/** Raw bytes. Encrypted columns hold envelopes (docs/encryption-format.md). */
+/**
+ * Raw bytes. Encrypted columns hold envelopes (docs/encryption-format.md),
+ * sealed with the context "<table>:<trader_id>".
+ */
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType: () => "bytea",
 });
@@ -22,19 +44,41 @@ const bytea = customType<{ data: Buffer; driverData: Buffer }>({
 // Money and points are numeric (exact decimal), never float. Drizzle returns
 // them as strings so no precision is lost on the way in or out.
 const money = (name: string) => numeric(name, { precision: 12, scale: 2 });
+// Per contract, per side. Four decimals: some brokers charge e.g. $0.395.
+const commission = (name: string) => numeric(name, { precision: 10, scale: 4 });
 
-export const traderLevel = pgEnum("trader_level", ["new", "experienced"]);
-export const accountKind = pgEnum("account_kind", ["live", "eval", "sim"]);
-export const drawdownType = pgEnum("drawdown_type", ["eod", "intraday_trailing"]);
-export const reportKind = pgEnum("report_kind", ["initial", "cycle"]);
+export const traderLevel = pgEnum("trader_level", TRADER_LEVELS);
+export const accountKind = pgEnum("account_kind", ACCOUNT_KINDS);
+export const drawdownType = pgEnum("drawdown_type", DRAWDOWN_TYPES);
+export const reportKind = pgEnum("report_kind", REPORT_KINDS);
+export const platform = pgEnum("platform", PLATFORMS);
+export const uploadStatus = pgEnum("upload_status", UPLOAD_STATUSES);
+export const reportStatus = pgEnum("report_status", REPORT_STATUSES);
+export const jobStatus = pgEnum("job_status", JOB_STATUSES);
 
-export const traders = pgTable("traders", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  clerkUserId: text("clerk_user_id").notNull().unique(),
-  tz: text("tz").notNull().default("America/New_York"),
-  statedStopPts: numeric("stated_stop_pts", { precision: 10, scale: 2 }),
-  level: traderLevel("level").notNull().default("new"),
-});
+export const traders = pgTable(
+  "traders",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    clerkUserId: text("clerk_user_id").notNull().unique(),
+    /** IANA time zone the trader lives in (spec §8.1, default US Eastern). */
+    tz: text("tz").notNull().default("America/New_York"),
+    /** Broker/platform; prefills the upload's platform. Null = not said. */
+    platform: platform("platform"),
+    /** Prefills new accounts' commission per side. Null = no default given. */
+    defaultCommissionPerSide: commission("default_commission_per_side"),
+    statedStopPts: numeric("stated_stop_pts", { precision: 10, scale: 2 }),
+    /** Null = let the engine decide from the record size; "new" is sticky in the engine. */
+    level: traderLevel("level"),
+  },
+  (t) => [
+    check(
+      "traders_default_commission_nonnegative",
+      sql`${t.defaultCommissionPerSide} IS NULL OR ${t.defaultCommissionPerSide} >= 0`,
+    ),
+    check("traders_stated_stop_positive", sql`${t.statedStopPts} IS NULL OR ${t.statedStopPts} > 0`),
+  ],
+);
 
 export const accounts = pgTable(
   "accounts",
@@ -45,60 +89,97 @@ export const accounts = pgTable(
       .references(() => traders.id, { onDelete: "cascade" }),
     externalName: text("external_name").notNull(),
     kind: accountKind("kind").notNull(),
-    // Per contract, per side. Four decimals: some brokers charge e.g. $0.395.
-    commissionPerSide: numeric("commission_per_side", { precision: 10, scale: 4 }).notNull(),
+    /** Used only for fills whose export carries no commission. */
+    commissionPerSide: commission("commission_per_side").notNull(),
     drawdownLimit: money("drawdown_limit"),
     drawdownType: drawdownType("drawdown_type"),
   },
   (t) => [
     unique("accounts_trader_external_name_key").on(t.traderId, t.externalName),
+    // Target of fills' composite foreign key: a fill's account belongs to the fill's trader.
+    unique("accounts_id_trader_key").on(t.id, t.traderId),
     check("accounts_commission_nonnegative", sql`${t.commissionPerSide} >= 0`),
     check("accounts_drawdown_limit_positive", sql`${t.drawdownLimit} IS NULL OR ${t.drawdownLimit} > 0`),
     check("accounts_drawdown_pair", sql`(${t.drawdownLimit} IS NULL) = (${t.drawdownType} IS NULL)`),
   ],
 );
 
-export const uploads = pgTable("uploads", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  traderId: uuid("trader_id")
-    .notNull()
-    .references(() => traders.id, { onDelete: "cascade" }),
-  platform: text("platform").notNull(),
-  sourceTz: text("source_tz").notNull(),
-  status: text("status").notNull(),
-  warnings: jsonb("warnings").notNull().default([]),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const uploads = pgTable(
+  "uploads",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    traderId: uuid("trader_id")
+      .notNull()
+      .references(() => traders.id, { onDelete: "cascade" }),
+    /** "auto", "mapped" or a parser name (the worker's /analyze platform). */
+    platform: text("platform").notNull(),
+    sourceTz: text("source_tz").notNull(),
+    status: uploadStatus("status").notNull().default("pending"),
+    warnings: jsonb("warnings").notNull().default([]),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // Target of fills' composite foreign key: a fill's upload belongs to the fill's trader.
+    unique("uploads_id_trader_key").on(t.id, t.traderId),
+    index("uploads_trader_idx").on(t.traderId),
+  ],
+);
 
 export const fills = pgTable(
   "fills",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    uploadId: uuid("upload_id")
+    traderId: uuid("trader_id")
       .notNull()
-      .references(() => uploads.id, { onDelete: "cascade" }),
-    accountId: uuid("account_id")
-      .notNull()
-      .references(() => accounts.id, { onDelete: "cascade" }),
+      .references(() => traders.id, { onDelete: "cascade" }),
+    uploadId: uuid("upload_id").notNull(),
+    accountId: uuid("account_id").notNull(),
+    /** Envelope of the engine's Fill JSON, context "fills:<trader_id>". */
     payloadEnc: bytea("payload_enc").notNull(),
+    /**
+     * Lowercase hex HMAC-SHA256, key = FINGERPRINT_KEY (base64, 32 bytes),
+     * message = UTF-8 of coach_engine.ingest.fill_fingerprint(fill). Keyed so
+     * the low-entropy fill fields can't be brute-forced from the database.
+     */
     fingerprint: text("fingerprint").notNull(),
     fillId: text("fill_id"),
   },
-  // Not unique: genuinely repeated identical fills are legal (engine ingest.dedupe).
-  (t) => [index("fills_account_fingerprint_idx").on(t.accountId, t.fingerprint)],
+  (t) => [
+    foreignKey({
+      name: "fills_upload_trader_fk",
+      columns: [t.uploadId, t.traderId],
+      foreignColumns: [uploads.id, uploads.traderId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "fills_account_trader_fk",
+      columns: [t.accountId, t.traderId],
+      foreignColumns: [accounts.id, accounts.traderId],
+    }).onDelete("cascade"),
+    check("fills_fingerprint_hmac_hex", sql`${t.fingerprint} ~ '^[0-9a-f]{64}$'`),
+    // Not unique: genuinely repeated identical fills are legal (engine ingest.dedupe).
+    index("fills_account_fingerprint_idx").on(t.accountId, t.fingerprint),
+    index("fills_upload_idx").on(t.uploadId),
+    index("fills_trader_idx").on(t.traderId),
+  ],
 );
 
-export const reports = pgTable("reports", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  traderId: uuid("trader_id")
-    .notNull()
-    .references(() => traders.id, { onDelete: "cascade" }),
-  kind: reportKind("kind").notNull(),
-  engineResultEnc: bytea("engine_result_enc"),
-  reportJson: jsonb("report_json"),
-  status: text("status").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const reports = pgTable(
+  "reports",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    traderId: uuid("trader_id")
+      .notNull()
+      .references(() => traders.id, { onDelete: "cascade" }),
+    kind: reportKind("kind").notNull(),
+    /** Envelope of the EngineResult JSON, context "reports:<trader_id>". */
+    engineResultEnc: bytea("engine_result_enc"),
+    /** Envelope of the ResolvedReport JSON (held: outcome codes only), context "reports:<trader_id>". */
+    reportEnc: bytea("report_enc"),
+    status: reportStatus("status").notNull().default("pending"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("reports_trader_idx").on(t.traderId)],
+);
 
 export const plans = pgTable(
   "plans",
@@ -115,25 +196,55 @@ export const plans = pgTable(
   (t) => [unique("plans_trader_cycle_key").on(t.traderId, t.cycleNo)],
 );
 
-export const jobs = pgTable("jobs", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  kind: text("kind").notNull(),
-  payload: jsonb("payload").notNull(),
-  status: text("status").notNull().default("queued"),
-  attempts: integer("attempts").notNull().default(0),
-  error: text("error"),
-});
+export const jobs = pgTable(
+  "jobs",
+  {
+    // Increases with insertion, so the worker takes queued jobs FIFO by id.
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    traderId: uuid("trader_id")
+      .notNull()
+      .references(() => traders.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    /** Ids and the report kind only; never trader data. */
+    payload: jsonb("payload").notNull().default({}),
+    status: jobStatus("status").notNull().default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    /** When the running worker claimed (or last refreshed) it; the lease. Null unless running. */
+    lockedAt: timestamp("locked_at", { withTimezone: true }),
+    /** An error code and exception type; never a message that can name accounts. */
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // The lease is set exactly while a worker holds the job.
+    check("jobs_locked_iff_running", sql`(${t.status} = 'running') = (${t.lockedAt} IS NOT NULL)`),
+    index("jobs_queued_idx").on(t.id).where(sql`${t.status} = 'queued'`),
+    index("jobs_running_locked_idx").on(t.lockedAt).where(sql`${t.status} = 'running'`),
+    index("jobs_trader_idx").on(t.traderId),
+  ],
+);
 
-export const shareLinks = pgTable("share_links", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  reportId: uuid("report_id")
-    .notNull()
-    .references(() => reports.id, { onDelete: "cascade" }),
-  token: text("token").notNull().unique(),
-  revokedAt: timestamp("revoked_at", { withTimezone: true }),
-});
+export const shareLinks = pgTable(
+  "share_links",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    reportId: uuid("report_id")
+      .notNull()
+      .references(() => reports.id, { onDelete: "cascade" }),
+    /** SHA-256 of the token. The token itself is shown once and never stored. */
+    tokenHash: bytea("token_hash").notNull().unique(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [
+    check("share_links_token_hash_sha256", sql`octet_length(${t.tokenHash}) = 32`),
+    index("share_links_report_idx").on(t.reportId),
+  ],
+);
 
 export type Trader = typeof traders.$inferSelect;
 export type Account = typeof accounts.$inferSelect;
 export type NewAccount = typeof accounts.$inferInsert;
 export type Fill = typeof fills.$inferSelect;
+export type Report = typeof reports.$inferSelect;
+export type Job = typeof jobs.$inferSelect;
