@@ -693,3 +693,80 @@ def test_previous_report_with_a_name_in_an_id_is_dropped(result):
     assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
     sent = json.dumps(client.requests[0]["messages"], default=str)
     assert "QUOKKA-LEDGER-73104" not in sent and "Previous report" not in sent
+
+
+# --- report CLI track: usage per attempt ------------------------------------------
+
+def _usage_reply(text, stop_reason="end_turn", inp=100, out=50, cache_write=0, cache_read=0):
+    r = _reply(text, stop_reason)
+    r.usage = SimpleNamespace(input_tokens=inp, output_tokens=out,
+                              cache_creation_input_tokens=cache_write, cache_read_input_tokens=cache_read)
+    return r
+
+
+def test_traced_records_every_attempt_with_usage(result):
+    from coach_engine.coach.writer import Usage, write_report_traced
+
+    client = FakeClient([_usage_reply(_digit_json(), inp=1000, out=200, cache_write=900),
+                         _usage_reply(_clean_json(), inp=30, out=210, cache_read=900)])
+    traced = write_report_traced(result, None, None, client=client)
+    assert isinstance(traced.report, ResolvedReport)
+    assert traced.report == resolve(DraftReport.model_validate_json(_clean_json()), result)
+    assert [a.outcome for a in traced.attempts] == ["violations", "passed"]
+    assert [a.n for a in traced.attempts] == [1, 2]
+    assert traced.attempts[0].usage == Usage(input_tokens=1000, output_tokens=200,
+                                             cache_creation_input_tokens=900, cache_read_input_tokens=0)
+    assert traced.attempts[1].usage == Usage(input_tokens=30, output_tokens=210,
+                                             cache_creation_input_tokens=0, cache_read_input_tokens=900)
+    assert traced.attempts[1].violations == [] and traced.attempts[1].errors == []
+
+
+def test_traced_held_matches_write_report_and_carries_usage(result):
+    from coach_engine.coach.writer import write_report_traced
+
+    replies = [_usage_reply(None, "refusal", inp=10, out=0), _usage_reply("nope", inp=11, out=1),
+               _usage_reply(_digit_json(), inp=12, out=2)]
+    traced = write_report_traced(result, None, None, client=FakeClient(replies))
+    assert isinstance(traced.report, HeldReport)
+    assert traced.attempts == traced.report.attempts
+    assert [a.outcome for a in traced.attempts] == ["refusal", "schema_error", "violations"]
+    assert [a.usage.input_tokens for a in traced.attempts] == [10, 11, 12]
+    # write_report returns the same held report
+    held = write_report(result, None, None, client=FakeClient(replies))
+    assert held == traced.report
+
+
+def test_usage_is_none_when_the_reply_has_none(result):
+    from coach_engine.coach.writer import write_report_traced
+
+    traced = write_report_traced(result, None, None, client=FakeClient([_reply(_clean_json())]))
+    assert [a.outcome for a in traced.attempts] == ["passed"]
+    assert traced.attempts[0].usage is None
+
+
+def test_usage_missing_cache_fields_count_as_zero(result):
+    from coach_engine.coach.writer import Usage, write_report_traced
+
+    r = _reply(_clean_json())
+    r.usage = SimpleNamespace(input_tokens=5, output_tokens=7, cache_creation_input_tokens=None)
+    traced = write_report_traced(result, None, None, client=FakeClient([r]))
+    assert traced.attempts[0].usage == Usage(input_tokens=5, output_tokens=7)
+
+
+def test_real_sdk_usage_reaches_the_attempt(result, monkeypatch):
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    from coach_engine.coach.writer import write_report_traced
+
+    def handler(request):
+        body = json.loads(request.content)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               content=_sse(body["model"], _clean_json()))
+
+    client = anthropic.Anthropic(api_key="test-key", max_retries=0,
+                                 http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
+    traced = write_report_traced(result, None, None, client=client)
+    assert isinstance(traced.report, ResolvedReport)
+    # _sse: message_start usage input 1 / output 1, message_delta output 2
+    assert traced.attempts[0].usage.input_tokens == 1
+    assert traced.attempts[0].usage.output_tokens == 2
