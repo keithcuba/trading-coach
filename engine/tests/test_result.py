@@ -109,7 +109,7 @@ def _expected_ids(data: dict) -> list[tuple[str, object]]:
 
     walk("meta", data["meta"])
     walk("core", data["core"])
-    for section in ("segments", "findings", "sims", "targets", "not_sure_yet", "accounts",
+    for section in ("segments", "findings", "sims", "targets", "not_sure_yet", "starter", "accounts",
                     "open_positions"):
         for item in data[section]:
             walk(item["ref"], {k: v for k, v in item.items() if k != "ref"})
@@ -225,23 +225,27 @@ def test_kinds(big):
     assert k["core.net"] == k["core.avg_loss"] == k["meta.r_usd"] == k["find.1.impact"] == "usd"
     assert k["core.avg_win_pts"] == "pts"
     assert k["core.n"] == k["seg.nth.1.n"] == k["sim.cap_per_day.2.n_affected"] == "count"
-    assert k["core.rr_achieved"] == k["core.profit_factor"] == "ratio"
+    assert k["core.rr_achieved"] == "ratio"
+    assert k["core.profit_factor"] == "num"  # a plain multiple, not "x:1"
     assert k["core.median_hold_s"] == "time"
     assert k["meta.date_from"] == "date"
     assert k["meta.r_source"] == k["seg.nth.1.label"] == k["sim.cap_per_day.2.rule.kind"] == "text"
     assert k["target.win_rate.target"] == "pct"
-    # trades_per_day is an average of counts, so it can be fractional: a ratio, not a count
-    assert k["core.trades_per_day"] == k["seg.nth.1.trades_per_day"] == "ratio"
+    # trades_per_day is an average of counts, so it can be fractional: a plain number, not a count
+    assert k["core.trades_per_day"] == k["seg.nth.1.trades_per_day"] == "num"
     assert big.core.trades_per_day != big.core.trades_per_day.to_integral_value()
     if "target.trades_per_day.target" in k:
-        assert k["target.trades_per_day.target"] == k["target.trades_per_day.baseline"] == "ratio"
+        assert k["target.trades_per_day.target"] == k["target.trades_per_day.baseline"] == "num"
+    # a daily stop's threshold is in R
+    r_ids = [f for f in k if f.startswith("sim.daily_stop.") and f.endswith(".rule.r_multiple")]
+    assert r_ids and all(k[f] == "r" for f in r_ids)
 
 
-def test_trades_per_day_target_kind_is_ratio(big):
+def test_trades_per_day_target_kind_is_num(big):
     t = next((t for t in big.targets if t.metric_id == "trades_per_day"), None)
     assert t is not None, "fixture should produce a trades_per_day target"
-    assert big.registry.fields["target.trades_per_day.baseline"].kind == "ratio"
-    assert big.registry.fields["target.trades_per_day.target"].kind == "ratio"
+    assert big.registry.fields["target.trades_per_day.baseline"].kind == "num"
+    assert big.registry.fields["target.trades_per_day.target"].kind == "num"
 
 
 def test_every_target_input_resolves(big):
@@ -607,7 +611,7 @@ def test_llm_view_is_json_safe(big):
     view = big.llm_view()
     assert json.loads(json.dumps(view)) == view
     assert set(view) == {"meta", "core", "segments", "findings", "sims", "targets",
-                         "not_sure_yet", "accounts", "open_positions", "warnings", "fields"}
+                         "not_sure_yet", "starter", "accounts", "open_positions", "warnings", "fields"}
     assert view["fields"]["core.n"] == {"value": big.core.n, "kind": "count"}
     assert view["meta"]["date_from"] == big.meta.date_from.isoformat()
 
@@ -618,7 +622,11 @@ def test_no_decisions_is_a_clear_error():
         analyze(fills, infos(ACCT, kind="sim"))
 
 
-def test_multi_root_core_has_no_points_but_root_segments_do():
+def test_multi_root_core_has_no_points_but_root_segments_do(monkeypatch):
+    # 12 decisions is level new, which shows strong segments only; this test is about
+    # the root cuts themselves, so it runs at the full (experienced) level
+    import coach_engine.result as result_mod
+    monkeypatch.setattr(result_mod, "NEW_TRADER_N", 0)
     mes = make_fills([[4, -2, -3, 1]] * 2)
     mnq = make_fills([[-4, 5]] * 2, symbol="MNQ 03-26")
     for f in mnq:

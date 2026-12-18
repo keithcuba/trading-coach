@@ -1,0 +1,274 @@
+# Checker word lists (spec §9.4). SEED LIST: the lawyer review (Task 27) replaces it.
+#
+# Every pattern is a Python regex, matched case-insensitively and word-bounded:
+# the checker wraps each one in (?<!\w)(?:...)(?!\w), so write the phrase itself.
+# Phrase the patterns as recommendations, never as single ordinary words, so
+# coaching text such as "short hold time" or "long losing streak" passes.
+#
+# Numbers (bare_digit): every decimal digit run, every other character with a
+# Unicode numeric value (½ Ⅲ ₂ ² ⑤ …, found by unicodedata.numeric() in the
+# checker, not listed here) and every number word below.
+# Ordinals ("third trade", "first half") are allowed by controller ruling: they
+# name a position, not a count or amount, and are not checked.
+
+# Fixed labels that may hold a digit or a number word outside a {field.id} ref.
+# Literal text (not regex), matched as whole phrases, case-insensitively.
+fixed_labels:
+  - "next 100 trades"   # only with "trades": "next 100 days" is a number (T16 M3)
+  - "first 50 trades"   # the new-trader goal (§9.6)
+  - "1R"
+  - "first half"        # the halves of the history behind a confidence label (§9.2)
+  - "second half"
+  - "earlier half"
+  - "later half"
+  - "double down"
+  - "doubled down"
+  - "doubling down"
+  # "one" as a pronoun or idiom, not a count. Whole phrases only; anything with a
+  # noun after it that must still flag ("this one trade", "no one loss") is in
+  # one_labels below.
+  - "one of"
+  - "one another"
+  - "at one point"
+  - "one-off"
+  - "one-on-one"
+  - "one's"
+
+# Labels for "one" that depend on what comes after it: Python regexes, matched
+# case-insensitively like fixed_labels (not preceded by a word character or ".",
+# not followed by a word character). Controller ruling: fail closed. A false
+# positive only makes the writer rephrase; a false negative shows the trader an
+# invented number. So a label holds only when the words after it can't be a count:
+#   {end}       end of text, or punctuation other than "-" ("this one-trade" flags)
+#   {followers} one of one_followers, a verb or subject that ends the noun phrase
+one_labels:
+  # "This one cost you", "Which one?"; not "this one trade", "that one more trade",
+  # "any one window"
+  - '(?:this|that|which|the|each|any) one(?={end}|\s+(?:{followers})\b)'
+  # "No one is perfect", "No one."; not "no one trade", "no one window", "no one loss"
+  - 'no one(?={end}|\s+(?:{followers})\b)'
+  # "One day" (as in "one day you will") has no label: "One day off per week" and
+  # "One day only" are counts, so every "one day" flags and the writer rephrases.
+  # "Review them one by one." but not "one by one trade" or "one by one each morning"
+  - 'one by one(?={end})'
+
+# Words after "this/that/which/the/each/any one" or "no one" that keep it a pronoun.
+one_followers: [is, was, cost, costs, hurt, hurts, matters, mattered, did, does, stands, stood,
+                helped, helps, worked, works, made, makes, had, has, will, would, can, could,
+                should, you, I, we]
+
+# Number words are numbers the model invented, the same as digits (bare_digit).
+# "one" is a number word too ("stop after one loss"); its pronoun uses are the
+# fixed labels above. "someone", "anyone", "everyone" are single words and never match.
+number_words:
+  - zero
+  - one
+  - two
+  - three
+  - four
+  - five
+  - six
+  - seven
+  - eight
+  - nine
+  - ten
+  - eleven
+  - twelve
+  - thirteen
+  - fourteen
+  - fifteen
+  - sixteen
+  - seventeen
+  - eighteen
+  - nineteen
+  - twenty
+  - thirty
+  - forty
+  - fifty
+  - sixty
+  - seventy
+  - eighty
+  - ninety
+  - hundreds?
+  - thousands?
+  - millions?
+  - dozens?
+  - half
+  # fractions: "a third of", "a quarter of"; "two thirds" flags on "two". Ordinals
+  # ("a third trade", "the third quarter") have no "of" and stay allowed.
+  - '(?:a|an|one) (?:third|quarter|fifth|tenth)s? of'
+  - thirds
+  - quarters
+  # multipliers. "double-check" / "double check" is not a number; "double down"
+  # and its forms are fixed labels above. "halves" is left out: "both halves of
+  # your history" names the confidence check's halves.
+  - 'doubl(?:e|es|ed|ing)(?![- ]?check)'
+  - 'tripl(?:e|es|ed|ing)'
+  - 'quadrupl(?:e|es|ed|ing)'
+  - 'halve|halved|halving'
+  - '(?:two|three|four|five|six|seven|eight|nine|ten|twelve|twenty|hundred|thousand|many|multi|several)-?fold'
+  - twice
+  - thrice
+  - 'per ?cent(?:age)?s?'
+
+# Money sign against verb (phase 2 final review C1; structural ruling). Every list
+# below is regex, matched case-insensitively and word-bounded.
+#
+# The sign guarantee is in the data, not in these words: {id|abs} is allowed only
+# on a loss-like usd field holding a loss (impact, costs, drawdowns > 0), and every
+# other figure renders signed (checker codes abs_not_allowed, signed_loss). These
+# lists are an extra guard, verb_contradicts_sign: every direction a usd ref gets
+# from its words is compared with the value's real direction.
+#
+# A usd ref has a direction when, in the same clause before it, a direction_word
+# comes with only direction_fillers and the punctuation , : ; — – - ( ) between
+# ("lost, in total, {x|abs}", "lost money: {x|abs}"), or when a direction_after
+# noun follows it right away, optionally after net/total/overall ("a {x} loss",
+# "{x} in the red"). A sentence end (. ! ?) or any other word breaks the clause.
+# Where several phrases end at the same place the longest wins, so "added up to"
+# is a filler, not "up", and "cut your losses" is a gain. Sums ("added up to") are
+# fillers: they carry no direction of their own.
+# A direction word right after a counterfactual ("would have saved you", "would
+# likely have lost") reads the raw value: a sim delta, or a loss-like field (impact,
+# costs) that would have been avoided, is a gain when it is positive.
+direction_words:
+  loss: [lost, lose, loses, losing, 'cost', costs, costing, 'gave back', 'give back', 'gives back',
+         'giving back', 'given back', 'gave up', 'give up', 'gives up', 'giving up', 'given up',
+         dropped, drop, drops, dropping, bled, bleed, bleeds, bleeding, shed, sheds, sank, burned,
+         burnt, hurt, hurts, down, loss, losses, 'wiped out', took, paid, pay, pays, paying, spent,
+         spend, spends, 'losers?', 'in the red',
+         'losing (?:days?|trades?|sessions?|weeks?|months?|streaks?|windows?|stretch(?:es)?)']
+  gain: [made, make, makes, making, gained, gain, gains, gaining, earned, earn, earns, earning, won,
+         win, wins, winning, saved, save, saves, saving, added, add, adds, adding, banked, pocketed,
+         recovered, up, profit, profits, helped, help, helps, 'winners?', 'in the green',
+         'winning (?:days?|trades?|sessions?|weeks?|months?|streaks?|windows?|stretch(?:es)?)',
+         '(?:cut|cuts|cutting|reduced?|reduces|reducing|trimm?(?:ed|ing|s)?) (?:your |the )?(?:losses|loss|costs|drawdowns?)']
+direction_fillers: [you, yourself, us, them, me, about, around, roughly, nearly, almost, over, under,
+                    only, just, another, extra, further, a, an, total, of, more, less, than, at,
+                    least, most, close, to, some, back, still, already, in, all, overall, money,
+                    worth, by, is, was, were, are,
+                    'add(?:s|ed)? up to']
+# Direction nouns right after a ref: "a {find.2.net|abs} loss", "{x|abs} in the green".
+direction_after:
+  loss: ['loss(?:es)?', 'in the red']
+  gain: ['gains?', 'profits?', 'in the green']
+# A direction word right after one of these is a counterfactual (see above). Up to a
+# couple of hedges may sit between "would" and "have" ("would likely have saved").
+counterfactual: ["(?:would|could|might|you'd)(?:\\s+(?:likely|probably|possibly|also|still|easily|even|really|actually|certainly|definitely)){0,2}(?:\\s+have|'ve)?"]
+
+# Instruments, in one place: {instruments} in a market_language pattern stands
+# for this list as one alternation (regex, matched case-insensitively).
+instruments:
+  - ES
+  - MES
+  - NQ
+  - MNQ
+  - YM
+  - MYM
+  - RTY
+  - M2K
+  - CL
+  - MCL
+  - NG
+  - GC
+  - MGC
+  - SI
+  - SIL
+  - HG
+  - ZB
+  - ZN
+  - ZF
+  - ZT
+  - 6E
+  - 6J
+  - 6B
+  - BTC
+  - MBT
+  - ETH
+  - crude
+  - oil
+  - gold
+  - silver
+  - copper
+  - bonds
+  - treasuries
+  - nasdaq
+  - s&p
+  - dow
+  - russell
+  - euro
+  - yen
+  - bitcoin
+
+# Buy/sell/long/short recommendations, price direction, instrument picks (§5, §9.3).
+# Direction words need a market object after them ("short the rally", "long ES"),
+# so "how long the losers stay open", "cut short the session" and "you sold
+# winners early" pass. (?![-\w]) keeps "short-tempered" out. Instrument picks
+# are command forms only, so "when trading MES you lost more" passes.
+market_language:
+  - '(?:go|going|goes|get|getting) (?:long|short)(?![-\w])'
+  - '(?:buy|buying|sell|selling|short|shorting|long) (?:the )?(?:{instruments})(?![-\w])'
+  - 'buy(?:ing)? (?:the |some |more )?(?:dips?|breakouts?|pullbacks?|lows?|weakness|calls|puts|market|open|close|news)(?![-\w])'
+  - 'sell(?:ing)? (?:the |into (?:the )?)?(?:rally|rallies|rips?|pops?|strength|highs?|breakdowns?|market|open|close|news)(?![-\w])'
+  - 'short(?:ing)? (?:(?:the )?(?:market|rally|rallies|rips?|pops?|strength|highs?)|the (?:open|close))(?![-\w])'
+  - 'long (?:(?:the )?(?:market|dips?|pullbacks?|weakness|lows?)|the (?:open|close))(?![-\w])'
+  - 'fad(?:e|ing) (?:the )?(?:rally|rallies|moves?|pops?|rips?|dips?|gaps?|open|close|highs?|lows?|strength|weakness|market|{instruments})(?![-\w])'
+  - "(?:{instruments}) (?:is|are|will|should|looks?|could|might|may) (?:going to |about to |likely to |set to |to )?(?:rally|rise|fall|drop|go (?:up|down)|break(?: out| down)?|bounce|tank|crash|climb|dump|pump|rip)"
+  - "(?:going|about) to (?:rally|crash|tank|break (?:out|down))"
+  - "(?:higher|lower) prices"
+  - "(?:the )?(?:price|prices|market|markets|futures|index|indices) (?:will|is going to|are going to|should|must|is about to|are about to|has to|is headed|is heading)"
+  - "bull(?:ish)?|bear(?:ish)?"
+  - "(?:support|resistance) (?:level|zone|line)s?"
+  # buy/sell at a price condition (phase 2 final review I5): "Buy above VWAP",
+  # "Sell when price hits resistance", "Buying above VWAP". Fail closed (ruling R2):
+  # the present tense flags after "you" as well ("You buy at the open", "Traders
+  # like you buy at the open"): a description and an instruction read the same, so
+  # the writer says it in the past tense ("You bought at the open more often").
+  # "after" is exempt only before the trader's own result, for a gerund subject
+  # ("Selling after a loss was your most common mistake"); "Selling after a red
+  # day" flags, and every imperative flags by the clause-initial pattern below.
+  - '(?:buy|buys|buying|sell|sells|selling) (?:above|below|at|when|on|near|under|over|if|once|after(?! (?:a |an |your |each |every |that )?(?:loss|losses|loser|losers|win|wins|winner|winners|(?:losing|winning) (?:days?|trades?|streaks?|sessions?|weeks?))(?!\w)))(?![-\w])'
+  # Ruling R2: a clause-initial imperative Buy / Sell / Short / Go long / Go short
+  # always flags, whatever follows ("Buy after a red day", "After a red day, buy",
+  # "Then sell", "Never buy after a gap"). A clause starts the text or follows
+  # . ! ? ; : , ( — – or a line break, optionally with a connective or adverb
+  # before the verb. "Short" as an adjective ("Short trades lost more", "Short
+  # holds") and "Buy/Sell orders" pass; past tense ("you bought", "you sold
+  # winners early") and gerund subjects ("Selling after a loss was...") never match.
+  - '(?:^|(?<=[.!?;:,(\n\u2014\u2013]))\s*(?:(?:and|then|so|but|or|just|always|never|only|simply|now|instead|please|do|don''t|do not|first|next|also)\s+)*(?:buy|sell|go\s+long|go\s+short|short(?!\s+(?:trades?|holds?|hold\s+times?|positions?|sides?|term|winners?|losers?|runs?|streaks?|sessions?|days?|breaks?|windows?|entries|periods?|ones?|and\s+long|or\s+long|time)(?!\w)))(?!\s+(?:orders?|trades?|sides?|fills?|entries|positions?)(?!\w))(?![-\w])'
+  # Ruling R2: advice framed as a condition, anywhere in a sentence: "If you buy
+  # above VWAP, you lose", "When you sell into strength". Past tense passes ("when
+  # you sold winners early").
+  - '(?:if|when|whenever|once|before|until|unless|as soon as) you (?:(?:only|just|always|never|usually|often|ever|do|don''t) )?(?:buy|sell|short|go long|go short)(?![-\w])'
+  - '(?:price|prices|the market) (?:hits|reaches|touches|breaks|crosses|tests|gets to)'
+  - "(?:rally|rallies|sell-?off|crash|breakout|breakdown) (?:is|will|coming|ahead)"
+  - "(?:switch(?:ing)? to|focus(?:ing)? on|stick(?:ing)? (?:to|with)|move to|moving to|trade only|only trade) (?:only )?(?:the )?(?:{instruments})"
+  - '(?:^|(?<=[.!?;:,] )|(?<=\n))trade (?:only )?(?:the )?(?:{instruments})'
+
+# Stop-size, profit-target and setup/entry rules: out of v1 (§4). "daily stop",
+# "stated stop" and "target win rate" are allowed and must not match.
+banned_rule_kind:
+  - "stop[- ]?loss(?:es)?"
+  - "stop (?:size|distance|placement|width)"
+  - "(?:wider|tighter|wide|tight|smaller|bigger|larger|mental) stops?"
+  # "hard stop for the day" / "for the session" is a daily stop, not a stop size (T16 M1)
+  - "hard stops?(?! for the (?:day|session))"
+  - "(?:move|moving|widen|widening|tighten|tightening|trail|trailing|raise|lower|place|placing|set|setting) (?:your |the |a )?stops?"
+  - "trailing stops?"
+  - "break-?even stops?"
+  - "(?:profit|price|exit) targets?"
+  - "take[- ]profits?"
+  # "took" left out (residual N3): "You took profits too early" describes the
+  # trader's past exits; "Stop taking profits early" still flags
+  - "(?:take|takes|taking) (?:your |the |some |a |partial )?profits?"
+  - "profit[- ]taking"
+  - "scal(?:e|es|ing)[- ]?outs?"
+  # stops, exits and profits placed at a price location (phase 2 final review I5):
+  # "a stop under the swing low", "exit at the high"; "stop at the end of your
+  # window" and "daily stop at 1R" pass
+  - "(?:stops?|exits?|exiting|profits?|targets?) (?:at|under|below|above|beyond|behind|near|past|over) (?:the |a |your |that )?(?:(?:swing|prior|previous|recent|day'?s|session|opening|morning|last|key) )?(?:high|low|highs|lows|level|support|resistance|vwap|range|bar|candle|wick|pullback|breakout|retest)s?"
+  # entry signals: "Enter on the pullback", "Wait for a breakout before entering"
+  - "(?:enter|enters|entering|entry|entries|get in|getting in) (?:on|at|after|into|near|above|below|off) (?:the |a |your )?(?:pullbacks?|breakouts?|breaks?|retests?|dips?|bounces?|reversals?|confirmation|highs?|lows?|levels?|support|resistance|vwap)"
+  - "wait(?:s|ing)? for (?:a |the )?(?:pullbacks?|breakouts?|break(?:down)?s?|retests?|dips?|bounces?|confirmation|reversals?)"
+  - "setups?|set-ups?"
+  - "entry (?:location|signal|trigger|point|setup|pattern|criteria)s?"

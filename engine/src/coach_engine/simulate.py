@@ -19,9 +19,17 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, computed_field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PositiveInt,
+    computed_field,
+    model_validator,
+)
 
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import Decision
@@ -35,7 +43,21 @@ ZERO = Decimal(0)
 # --- rule specs -------------------------------------------------------------
 
 class _Rule(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    """A rule spec. Unknown keys are rejected. The computed `id` that model_dump()
+    writes is accepted back on input, but only when it equals the rule's own id."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _own_id(cls, data: Any, handler: ModelWrapValidatorHandler[_Rule]) -> _Rule:
+        given = None
+        if isinstance(data, dict) and "id" in data:
+            data = dict(data)
+            given = data.pop("id")
+        rule = handler(data)
+        if given is not None and given != rule.id:  # type: ignore[attr-defined]
+            raise ValueError(f"id {given!r} does not match the rule's own id")
+        return rule
 
 
 def _num(x: Decimal) -> str:
@@ -76,6 +98,11 @@ class SkipWindow(_Rule):
 
     @model_validator(mode="after")
     def _ordered(self) -> SkipWindow:
+        # the id keeps hours and minutes only (_hhmm): a window with seconds, or a
+        # time zone, would share its sim id with a different window
+        for t in (self.start, self.end):
+            if t.second or t.microsecond or t.tzinfo is not None:
+                raise ValueError("skip window times must be whole minutes with no time zone (HH:MM)")
         if self.start >= self.end:
             raise ValueError("skip window start must be before end")
         return self
