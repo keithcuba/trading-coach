@@ -6,23 +6,26 @@ other), counts the attempt, runs it, then either stores the result and marks the
 done in one transaction, or records the error and requeues it (failed after
 MAX_ATTEMPTS).
 
-Job kind 'report', payload {trader_id, report_id, report_kind, upload_id}:
+Job kind 'report', payload {upload_id, report_id, report_kind} (ids only; the trader
+is the jobs.trader_id column):
     1. load every fill the trader has uploaded, decrypt, dedupe/merge upload by
        upload in upload order (coach_engine.ingest.dedupe, as the CLI does per file)
     2. coach_engine.result.analyze, with the trader's accounts and settings
     3. coach_engine.coach.writer.write_report (a cycle report gets the previous one)
-    4. store: the report row gets the encrypted EngineResult and the ResolvedReport,
-       or status 'held' with outcome codes only (no numbers, no draft text)
+    4. store: the report row gets the encrypted EngineResult (engine_result_enc) and
+       the encrypted ResolvedReport (report_enc), or status 'held' with report_enc =
+       outcome codes only (no numbers, no draft text)
 
 Idempotent: a job whose report is already ready or held is marked done without
 calling the model again, and the store and the done mark commit together.
 
-Run the poller:  uv run python jobs.py   (env DATABASE_URL, ENCRYPTION_MASTER_KEY,
+Run the poller:  uv run python jobs.py   (env DATABASE_URL, ENCRYPTION_MASTER_KEY, FINGERPRINT_KEY,
 ANTHROPIC_API_KEY; optional COACH_MODEL, JOB_POLL_SECONDS).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -55,6 +58,7 @@ class JobError(RuntimeError):
 @dataclass(frozen=True)
 class Job:
     id: int
+    trader_id: str
     kind: str
     payload: dict[str, Any]
     attempts: int
@@ -62,9 +66,10 @@ class Job:
 
 # --- queue -------------------------------------------------------------------
 
-def enqueue(conn: psycopg.Connection, kind: str, payload: dict[str, Any]) -> int:
-    return conn.execute("INSERT INTO jobs (kind, payload) VALUES (%s, %s) RETURNING id",
-                        (kind, Jsonb(payload))).fetchone()[0]
+def enqueue(conn: psycopg.Connection, trader_id: str, kind: str, payload: dict[str, Any]) -> int:
+    """Queue a job. payload holds ids and the report kind only (docs/worker-contract.md)."""
+    return conn.execute("INSERT INTO jobs (trader_id, kind, payload) VALUES (%s, %s, %s) RETURNING id",
+                        (trader_id, kind, Jsonb(payload))).fetchone()[0]
 
 
 def claim(conn: psycopg.Connection) -> Job | None:
@@ -75,22 +80,25 @@ def claim(conn: psycopg.Connection) -> Job | None:
     """
     with conn.transaction():
         row = conn.execute(
-            """UPDATE jobs SET status = 'running', attempts = attempts + 1
+            """UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_at = now()
                WHERE id = (SELECT id FROM jobs WHERE status = 'queued'
                            ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-               RETURNING id, kind, payload, attempts""").fetchone()
-    return Job(*row) if row else None
+               RETURNING id, trader_id, kind, payload, attempts""").fetchone()
+    if row is None:
+        return None
+    jid, trader_id, kind, payload, attempts = row
+    return Job(id=jid, trader_id=str(trader_id), kind=kind, payload=payload, attempts=attempts)
 
 
 def _mark_done(conn: psycopg.Connection, job_id: int) -> None:
-    conn.execute("UPDATE jobs SET status = 'done', error = NULL WHERE id = %s", (job_id,))
+    conn.execute("UPDATE jobs SET status = 'done', locked_at = NULL, error = NULL WHERE id = %s", (job_id,))
 
 
 def _record_failure(conn: psycopg.Connection, job: Job, exc: BaseException) -> None:
     final = job.attempts >= MAX_ATTEMPTS
     error = f"{type(exc).__name__}: {exc}"[:ERROR_MAX]
     with conn.transaction():
-        conn.execute("UPDATE jobs SET status = %s, error = %s WHERE id = %s",
+        conn.execute("UPDATE jobs SET status = %s, locked_at = NULL, error = %s WHERE id = %s",
                      ("failed" if final else "queued", error, job.id))
         report_id = job.payload.get("report_id") if job.kind == "report" else None
         if final and report_id:
@@ -132,12 +140,15 @@ def _accounts(conn: psycopg.Connection, trader_id: str) -> dict[str, AccountInfo
             for name, kind, cps, dd, dd_type in rows}
 
 
-def _previous(conn: psycopg.Connection, trader_id: str, report_id: str | None) -> ResolvedReport | None:
+def _previous(conn: psycopg.Connection, trader_id: str, report_id: str,
+              env: Envelope) -> ResolvedReport | None:
     row = conn.execute(
-        """SELECT report_json FROM reports
-           WHERE trader_id = %s AND status = 'ready' AND id IS DISTINCT FROM %s
-           ORDER BY created_at DESC LIMIT 1""", (trader_id, report_id)).fetchone()
-    return ResolvedReport.model_validate(row[0]) if row else None
+        """SELECT report_enc FROM reports
+           WHERE trader_id = %s AND status = 'ready' AND id <> %s AND report_enc IS NOT NULL
+           ORDER BY created_at DESC, id DESC LIMIT 1""", (trader_id, report_id)).fetchone()
+    if row is None:
+        return None
+    return ResolvedReport.model_validate_json(env.open(bytes(row[0]), "reports", trader_id))
 
 
 def held_json(held: HeldReport) -> dict[str, Any]:
@@ -149,24 +160,23 @@ def held_json(held: HeldReport) -> dict[str, Any]:
 
 def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
                    envelope: Envelope | None = None) -> None:
+    trader_id = job.trader_id  # from the jobs row, never the payload
     p = job.payload
-    trader_id = p.get("trader_id")
-    if not trader_id:
-        raise JobError("payload has no trader_id")
-    report_id = p.get("report_id")
+    report_id, upload_id = p.get("report_id"), p.get("upload_id")
     kind = p.get("report_kind", "initial")
-    if report_id:
-        row = conn.execute("SELECT status FROM reports WHERE id = %s AND trader_id = %s",
-                           (report_id, trader_id)).fetchone()
-        if row is None:
-            raise JobError("report not found for this trader")
-        if row[0] in ("ready", "held"):  # stored by an earlier run of this job
-            _mark_done(conn, job.id)
-            return
+    if not report_id or not upload_id:
+        raise JobError("payload needs upload_id and report_id")
+    row = conn.execute("SELECT status FROM reports WHERE id = %s AND trader_id = %s",
+                       (report_id, trader_id)).fetchone()
+    if row is None:
+        raise JobError("report not found for this trader")
+    if row[0] in ("ready", "held"):  # stored by an earlier run of this job
+        _mark_done(conn, job.id)
+        return
     trader = conn.execute("SELECT stated_stop_pts, level FROM traders WHERE id = %s", (trader_id,)).fetchone()
     if trader is None:
         raise JobError("trader not found")
-    stop_pts, level = trader
+    stop_pts, level = trader  # level NULL -> None: the engine decides from the record size
     env = envelope or default_envelope()
 
     fills, warnings = _load_fills(conn, trader_id, env)
@@ -175,21 +185,18 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
     result = analyze(fills, _accounts(conn, trader_id), stated_stop_pts=stops, level_hint=level,
                      input_warnings=warnings)
-    previous = _previous(conn, trader_id, report_id) if kind == "cycle" else None
+    previous = _previous(conn, trader_id, report_id, env) if kind == "cycle" else None
     report = write_report(result, None, previous, client=client)
 
     if isinstance(report, ResolvedReport):
         status, body = "ready", report.model_dump(mode="json")
     else:
         status, body = "held", held_json(report)
-    enc = env.seal(result.to_json().encode(), "reports", trader_id)
+    report_enc = env.seal(json.dumps(body).encode(), "reports", trader_id)
+    result_enc = env.seal(result.to_json().encode(), "reports", trader_id)
     with conn.transaction():
-        if report_id:
-            conn.execute("UPDATE reports SET status = %s, report_json = %s, engine_result_enc = %s"
-                         " WHERE id = %s", (status, Jsonb(body), enc, report_id))
-        else:
-            conn.execute("INSERT INTO reports (trader_id, kind, status, report_json, engine_result_enc)"
-                         " VALUES (%s, %s, %s, %s, %s)", (trader_id, kind, status, Jsonb(body), enc))
+        conn.execute("UPDATE reports SET status = %s, report_enc = %s, engine_result_enc = %s"
+                     " WHERE id = %s AND trader_id = %s", (status, report_enc, result_enc, report_id, trader_id))
         _mark_done(conn, job.id)
     log.info("job %s: report %s", job.id, status)
 

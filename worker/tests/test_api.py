@@ -14,7 +14,10 @@ from fastapi.testclient import TestClient
 
 from app import app
 from coach_engine.cli import main as cli_main
-from conftest import E2E_MAP, TOKEN
+from coach_engine.ingest import fill_fingerprint
+from coach_engine.models import Fill
+from conftest import E2E_MAP, FINGERPRINT_KEY, TOKEN, add_accounts
+from crypto import Envelope, LocalKeyWrapper, keyed_fingerprint
 
 AUTH = {"X-Worker-Token": TOKEN}
 
@@ -186,53 +189,109 @@ def test_preview_has_no_database_dependency(client, e2e_csv, monkeypatch):
 
 # --- analyze: store the confirmed upload, queue the report job ---------------
 
-def _trader_and_upload(conn, platform="mapped", tz="America/New_York"):
+def _trader_and_upload(conn, platform="mapped", tz="America/New_York", accounts=True):
     tid = conn.execute("INSERT INTO traders (clerk_user_id) VALUES ('user_1') RETURNING id").fetchone()[0]
-    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz, status)"
-                       " VALUES (%s, %s, %s, 'pending') RETURNING id", (tid, platform, tz)).fetchone()[0]
+    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz)"
+                       " VALUES (%s, %s, %s) RETURNING id", (tid, platform, tz)).fetchone()[0]
+    if accounts:
+        add_accounts(conn, tid)
     return tid, uid
+
+
+def _analyze(client, uid, csv_path, **data):
+    return client.post("/analyze", files=_files(csv_path),
+                       data={"upload_id": str(uid), "column_map": json.dumps(E2E_MAP), **data}, headers=AUTH)
+
+
+def _counts(conn) -> dict[str, int]:
+    return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+            for t in ("fills", "reports", "jobs", "accounts")}
 
 
 def test_analyze_stores_encrypted_fills_and_queues_job(client, conn, e2e_csv):
     tid, uid = _trader_and_upload(conn)
-    r = client.post("/analyze", files=_files(e2e_csv),
-                    data={"upload_id": str(uid), "column_map": json.dumps(E2E_MAP)}, headers=AUTH)
+    r = _analyze(client, uid, e2e_csv)
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["n_fills"] == 107
-    n, = conn.execute("SELECT count(*) FROM fills WHERE upload_id = %s", (uid,)).fetchone()
-    assert n == 107
-    for payload, fp in conn.execute("SELECT payload_enc, fingerprint FROM fills").fetchall():
+    assert out["status"] == "queued" and out["n_fills"] == 107
+    assert isinstance(out["job_id"], int)
+    rows = conn.execute("SELECT trader_id, payload_enc, fingerprint FROM fills WHERE upload_id = %s",
+                        (uid,)).fetchall()
+    assert len(rows) == 107
+    env = Envelope(LocalKeyWrapper.from_env())
+    headers = set()
+    fingerprints = []
+    for trader_id, payload, fp in rows:
+        assert trader_id == tid
         raw = bytes(payload)
         assert b"APEX" not in raw and b"TOPSTEP" not in raw and b"MES" not in raw and b"5001" not in raw
-        assert len(fp) == 64
-    names = {r[0] for r in conn.execute("SELECT external_name FROM accounts WHERE trader_id = %s", (tid,))}
-    assert names == {"APEX-50K-0001", "TOPSTEP-7731"}
+        headers.add(raw[:64])  # version, wrapper id, L, wrapped key
+        fill = Fill.model_validate_json(env.open(raw, "fills", str(tid)))
+        assert fp == keyed_fingerprint(fill_fingerprint(fill), FINGERPRINT_KEY) != fill_fingerprint(fill)
+        fingerprints.append(fp)
+    assert len(headers) == 107  # one data key per fill
     status, warnings = conn.execute("SELECT status, warnings FROM uploads WHERE id = %s", (uid,)).fetchone()
     assert status == "parsed" and isinstance(warnings, list)
-    kind, payload, jstatus, attempts = conn.execute(
-        "SELECT kind, payload, status, attempts FROM jobs WHERE id = %s", (out["job_id"],)).fetchone()
-    assert (kind, jstatus, attempts) == ("report", "queued", 0)
-    assert payload == {"trader_id": str(tid), "upload_id": str(uid), "report_id": out["report_id"],
-                       "report_kind": "initial"}
-    rstatus, = conn.execute("SELECT status FROM reports WHERE id = %s", (out["report_id"],)).fetchone()
-    assert rstatus == "pending"
+    jtid, kind, payload, jstatus, attempts, locked = conn.execute(
+        "SELECT trader_id, kind, payload, status, attempts, locked_at FROM jobs WHERE id = %s",
+        (out["job_id"],)).fetchone()
+    assert (jtid, kind, jstatus, attempts, locked) == (tid, "report", "queued", 0, None)
+    # ids and the report kind only
+    assert payload == {"upload_id": str(uid), "report_id": out["report_id"], "report_kind": "initial"}
+    rstatus, renc = conn.execute("SELECT status, report_enc FROM reports WHERE id = %s",
+                                 (out["report_id"],)).fetchone()
+    assert (rstatus, renc) == ("pending", None)
+
+
+def test_unknown_accounts_get_needs_accounts_and_nothing_is_stored(client, conn, e2e_csv):
+    tid, uid = _trader_and_upload(conn, accounts=False)
+    add_accounts(conn, tid, {"APEX-50K-0001": {"kind": "eval", "commission_per_side": "0.62"}})
+    before = _counts(conn)
+    r = _analyze(client, uid, e2e_csv)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"status": "needs_accounts", "upload_id": str(uid), "accounts": ["TOPSTEP-7731"]}
+    assert _counts(conn) == before  # no fills, report, job or guessed account
+    assert conn.execute("SELECT status, warnings FROM uploads WHERE id = %s", (uid,)).fetchone() == ("pending", [])
+    # the web creates the account, then retries the same upload: not a 409
+    add_accounts(conn, tid, {"TOPSTEP-7731": {"kind": "funded", "commission_per_side": "0.62"}})
+    r = _analyze(client, uid, e2e_csv)
+    assert r.status_code == 200 and r.json()["status"] == "queued"
+    assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 107
+
+
+def test_needs_accounts_lists_every_unknown_name_sorted(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn, accounts=False)
+    r = _analyze(client, uid, e2e_csv)
+    assert r.json()["accounts"] == ["APEX-50K-0001", "TOPSTEP-7731"]
+    assert _counts(conn) == {"fills": 0, "reports": 0, "jobs": 0, "accounts": 0}
+
+
+def test_accounts_of_another_trader_do_not_count(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn, accounts=False)
+    other = conn.execute("INSERT INTO traders (clerk_user_id) VALUES ('user_2') RETURNING id").fetchone()[0]
+    add_accounts(conn, other)
+    r = _analyze(client, uid, e2e_csv)
+    assert r.json()["status"] == "needs_accounts"
+    assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 0
 
 
 def test_analyze_twice_is_409_and_stores_nothing_new(client, conn, e2e_csv):
     _, uid = _trader_and_upload(conn)
-    data = {"upload_id": str(uid), "column_map": json.dumps(E2E_MAP)}
-    assert client.post("/analyze", files=_files(e2e_csv), data=data, headers=AUTH).status_code == 200
-    assert client.post("/analyze", files=_files(e2e_csv), data=data, headers=AUTH).status_code == 409
+    assert _analyze(client, uid, e2e_csv).status_code == 200
+    assert _analyze(client, uid, e2e_csv).status_code == 409
     assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 107
     assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
 
 
+def test_analyze_failed_upload_is_409(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn)
+    conn.execute("UPDATE uploads SET status = 'failed' WHERE id = %s", (uid,))
+    assert _analyze(client, uid, e2e_csv).status_code == 409
+    assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 0
+
+
 def test_analyze_unknown_upload_is_404(client, conn, e2e_csv):
-    r = client.post("/analyze", files=_files(e2e_csv),
-                    data={"upload_id": "00000000-0000-0000-0000-000000000000",
-                          "column_map": json.dumps(E2E_MAP)}, headers=AUTH)
-    assert r.status_code == 404
+    assert _analyze(client, "00000000-0000-0000-0000-000000000000", e2e_csv).status_code == 404
 
 
 def test_analyze_unknown_format_returns_mapper(client, conn, e2e_csv):

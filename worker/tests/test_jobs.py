@@ -16,7 +16,7 @@ import jobs
 from app import app
 from coach_engine.coach.resolve import ResolvedReport
 from coach_engine.result import EngineResult
-from conftest import E2E_MAP, TOKEN
+from conftest import E2E_MAP, TOKEN, add_accounts
 from crypto import Envelope, LocalKeyWrapper
 from fakes import CLEAN_DRAFT, DIGIT_DRAFT, FakeClient, clean_for, reply
 
@@ -24,17 +24,20 @@ AUTH = {"X-Worker-Token": TOKEN}
 ACCOUNTS = ("APEX-50K-0001", "TOPSTEP-7731")
 
 
-def _trader(conn, **cols) -> str:
+def _trader(conn, accounts: bool = True, **cols) -> str:
     cols = {"clerk_user_id": "user_1", **cols}
     names = ", ".join(cols)
     marks = ", ".join(["%s"] * len(cols))
-    return str(conn.execute(f"INSERT INTO traders ({names}) VALUES ({marks}) RETURNING id",
-                            list(cols.values())).fetchone()[0])
+    tid = str(conn.execute(f"INSERT INTO traders ({names}) VALUES ({marks}) RETURNING id",
+                           list(cols.values())).fetchone()[0])
+    if accounts:
+        add_accounts(conn, tid)
+    return tid
 
 
 def _upload(conn, tid: str, csv_path: Path, report_kind: str = "initial") -> dict:
-    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz, status)"
-                       " VALUES (%s, 'mapped', 'America/New_York', 'pending') RETURNING id",
+    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz)"
+                       " VALUES (%s, 'mapped', 'America/New_York') RETURNING id",
                        (tid,)).fetchone()[0]
     r = TestClient(app).post(
         "/analyze", files=[("files", (csv_path.name, csv_path.read_bytes(), "text/csv"))],
@@ -44,17 +47,15 @@ def _upload(conn, tid: str, csv_path: Path, report_kind: str = "initial") -> dic
     return r.json()
 
 
-def _fix_commission(conn, tid: str) -> None:
-    # TOPSTEP rows carry no commission; the trader sets a per-side rate on the account
-    conn.execute("UPDATE accounts SET commission_per_side = 0.62, kind = 'funded'"
-                 " WHERE trader_id = %s AND external_name = 'TOPSTEP-7731'", (tid,))
-    conn.execute("UPDATE accounts SET kind = 'eval'"
-                 " WHERE trader_id = %s AND external_name = 'APEX-50K-0001'", (tid,))
-
-
 def _report(conn, rid: str):
-    return conn.execute("SELECT status, report_json, engine_result_enc, kind FROM reports WHERE id = %s",
-                        (rid,)).fetchone()
+    """(status, decrypted report JSON or None, engine_result_enc, kind)."""
+    tid, status, report_enc, enc, kind = conn.execute(
+        "SELECT trader_id, status, report_enc, engine_result_enc, kind FROM reports WHERE id = %s",
+        (rid,)).fetchone()
+    body = None
+    if report_enc is not None:
+        body = json.loads(Envelope(LocalKeyWrapper.from_env()).open(bytes(report_enc), "reports", str(tid)))
+    return status, body, enc, kind
 
 
 def _job(conn, jid: int):
@@ -70,7 +71,6 @@ def _decrypt_result(blob: bytes, tid: str) -> EngineResult:
 def ready(conn, e2e_csv):
     tid = _trader(conn)
     out = _upload(conn, tid, e2e_csv)
-    _fix_commission(conn, tid)
     return tid, out
 
 
@@ -118,9 +118,9 @@ def test_held_report_never_stores_numbers(dsn, conn, ready):
 
 def test_encrypted_payloads_are_not_plaintext(dsn, conn, ready):
     jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
-    enc = bytes(conn.execute("SELECT engine_result_enc FROM reports").fetchone()[0])
-    for needle in (b"APEX", b"TOPSTEP", b"core.net", b"n_trades", b"MES"):
-        assert needle not in enc
+    enc, renc = (bytes(x) for x in conn.execute("SELECT engine_result_enc, report_enc FROM reports").fetchone())
+    for needle in (b"APEX", b"TOPSTEP", b"core.net", b"n_trades", b"MES", b"headline"):
+        assert needle not in enc and needle not in renc
     for (blob,) in conn.execute("SELECT payload_enc FROM fills").fetchall():
         assert b"APEX" not in bytes(blob) and b"price" not in bytes(blob)
 
@@ -129,7 +129,10 @@ def test_failing_job_records_error_and_attempts(dsn, conn):
     tid = _trader(conn)
     rid = conn.execute("INSERT INTO reports (trader_id, kind, status) VALUES (%s, 'initial', 'pending')"
                        " RETURNING id", (tid,)).fetchone()[0]
-    jid = jobs.enqueue(conn, "report", {"trader_id": tid, "report_id": str(rid), "report_kind": "initial"})
+    uid = conn.execute("INSERT INTO uploads (trader_id, platform, source_tz) VALUES (%s, 'mapped', 'UTC')"
+                       " RETURNING id", (tid,)).fetchone()[0]
+    jid = jobs.enqueue(conn, tid, "report", {"upload_id": str(uid), "report_id": str(rid),
+                                             "report_kind": "initial"})
     for n in range(1, jobs.MAX_ATTEMPTS + 1):
         assert jobs.run_one(dsn, client=FakeClient([])) == jid
         status, attempts, error = _job(conn, jid)
@@ -141,7 +144,7 @@ def test_failing_job_records_error_and_attempts(dsn, conn):
 
 
 def test_unknown_job_kind_fails(dsn, conn):
-    jid = jobs.enqueue(conn, "nope", {})
+    jid = jobs.enqueue(conn, _trader(conn), "nope", {})
     jobs.run_one(dsn, client=FakeClient([]))
     status, attempts, error = _job(conn, jid)
     assert attempts == 1 and "unknown job kind" in error
@@ -192,7 +195,6 @@ def test_overlapping_uploads_are_deduped(dsn, conn, ready, e2e_csv):
 def test_trader_settings_reach_the_engine(dsn, conn, e2e_csv):
     tid = _trader(conn, stated_stop_pts=4, level="new")
     out = _upload(conn, tid, e2e_csv)
-    _fix_commission(conn, tid)
     conn.execute("UPDATE accounts SET drawdown_limit = 2000, drawdown_type = 'eod'"
                  " WHERE external_name = 'APEX-50K-0001'")
     jobs.run_one(dsn, client=FakeClient([clean_for]))
@@ -207,7 +209,8 @@ def test_trader_settings_reach_the_engine(dsn, conn, e2e_csv):
 # --- concurrency: FOR UPDATE SKIP LOCKED ---------------------------------------
 
 def test_a_locked_job_is_skipped_not_waited_on(dsn, conn):
-    ids = [jobs.enqueue(conn, "report", {"n": i}) for i in range(3)]
+    tid = _trader(conn)
+    ids = [jobs.enqueue(conn, tid, "report", {"n": i}) for i in range(3)]
     with psycopg.connect(dsn) as a, psycopg.connect(dsn, autocommit=True) as b:
         b.execute("SET lock_timeout = '2s'")  # without SKIP LOCKED, b would block and then fail
         with a.transaction():
@@ -219,7 +222,8 @@ def test_a_locked_job_is_skipped_not_waited_on(dsn, conn):
 
 
 def test_two_workers_never_take_the_same_job(dsn, conn):
-    ids = [jobs.enqueue(conn, "report", {"n": i}) for i in range(60)]
+    tid = _trader(conn)
+    ids = [jobs.enqueue(conn, tid, "report", {"n": i}) for i in range(60)]
     taken: list[list[int]] = [[] for _ in range(4)]
     start = threading.Barrier(4)
 
@@ -238,3 +242,56 @@ def test_two_workers_never_take_the_same_job(dsn, conn):
     assert sorted(flat) == ids  # every job once, none twice
     rows = conn.execute("SELECT status, attempts FROM jobs").fetchall()
     assert set(rows) == {("running", 1)}
+
+
+# --- contract: level, ids-only payloads, report_enc ------------------------------
+
+@pytest.fixture
+def seen_level(monkeypatch):
+    seen = []
+    real = jobs.analyze
+
+    def spy(*a, **k):
+        seen.append(k["level_hint"])
+        return real(*a, **k)
+
+    monkeypatch.setattr(jobs, "analyze", spy)
+    return seen
+
+
+def test_null_level_lets_the_engine_decide(dsn, conn, ready, seen_level):
+    jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
+    assert seen_level == [None]
+
+
+def test_chosen_level_is_passed(dsn, conn, e2e_csv, seen_level):
+    tid = _trader(conn, level="experienced")
+    _upload(conn, tid, e2e_csv)
+    jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
+    assert seen_level == ["experienced"]
+
+
+def test_trader_comes_from_the_job_row_not_the_payload(dsn, conn, ready):
+    tid, out = ready
+    other = _trader(conn, accounts=False, clerk_user_id="user_2")
+    conn.execute("UPDATE jobs SET payload = payload || %s WHERE id = %s",
+                 (json.dumps({"trader_id": other}), out["job_id"]))
+    jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
+    assert _report(conn, out["report_id"])[0] == "ready"
+
+
+def test_report_of_another_trader_is_refused(dsn, conn, ready):
+    tid, out = ready
+    other = _trader(conn, accounts=False, clerk_user_id="user_2")
+    conn.execute("UPDATE jobs SET trader_id = %s WHERE id = %s", (other, out["job_id"]))
+    jobs.run_one(dsn, client=FakeClient([]))
+    status, attempts, error = _job(conn, out["job_id"])
+    assert status != "done" and error
+    assert _report(conn, out["report_id"])[0] == "pending"
+
+
+def test_payload_without_ids_fails(dsn, conn):
+    jid = jobs.enqueue(conn, _trader(conn), "report", {"report_kind": "initial"})
+    jobs.run_one(dsn, client=FakeClient([]))
+    status, attempts, error = _job(conn, jid)
+    assert status != "done" and error

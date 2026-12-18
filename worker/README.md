@@ -14,6 +14,7 @@ from this directory:
 | `WORKER_TOKEN` | app | shared secret; the web app sends it as `X-Worker-Token` (unset = every call refused) |
 | `DATABASE_URL` | app (/analyze), jobs | Postgres conninfo or URL |
 | `ENCRYPTION_MASTER_KEY` | app, jobs | base64 of 32 random bytes; wraps the data keys (envelope v1, `docs/encryption-format.md`); same value as the web app |
+| `FINGERPRINT_KEY` | app (/analyze) | base64 of 32 random bytes; HMAC key for `fills.fingerprint`; same value as the web app |
 | `ANTHROPIC_API_KEY` | jobs | the coach writer's client |
 | `COACH_MODEL` | jobs | optional model override (engine default otherwise) |
 | `JOB_POLL_SECONDS` | jobs | idle poll interval, default 2 |
@@ -37,9 +38,11 @@ See the module docstrings of `app.py` and `jobs.py` for request and payload shap
 
 ## Schema
 
-`web/db/schema.ts` (Drizzle) is the source of truth and owns migrations.
-`sql/schema.sql` mirrors the tables the worker touches so its tests run against a
-real Postgres; keep the two in sync (`tests/test_schema.py` checks the columns).
+`web/db/schema.ts` (Drizzle) and its migrations (`web/drizzle/*.sql`) are the single
+source of truth; `docs/worker-contract.md` says which tables, columns and status words
+the worker reads and writes. The worker keeps no schema mirror: its tests build their
+database by applying the migrations in journal order (`tests/conftest.py`), and
+`tests/test_schema.py` pins what the worker relies on.
 
 ## Encryption
 
