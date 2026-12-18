@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -170,3 +171,46 @@ def test_cli_stop_only_for_other_root_needs_a_primary_loss(map_path, capsys):
                         "--stated-stop-pts", "MNQ=10"], capsys)
     assert code == 1
     assert "need a stated stop or at least one loss" in err and "MES" in err
+
+
+# Hand count for tests/fixtures/tradovate_sample.csv (20 fills, one account ACC1, commission
+# in the file). Points per contract and gross: 02-09 MESH6 short -4 (-20.00); 03-16 MESH6
+# short -4 (-20.00); 03-16 MESM6 short -5 (-25.00); 03-20 MESM6 long +9.5 (+47.50); 04-20
+# MESM6 short 2+1, FIFO +6.5 +5.25 -3.25 (+42.50); 05-07 ESM6 2-lot long -2.5 (-250.00);
+# 08-06 MESU6 long 2, +10.5 +12.5 (+115.00); 11-27 MESZ6 short 2+2, -7.5 x2 -3.75 x2 (-112.50).
+# Gross -222.50; costs (sum of fill commissions) 14.26; net -236.76. 3 wins, 5 losses.
+def test_cli_tradovate_end_to_end_on_fixture(tmp_path, capsys):
+    out_path = tmp_path / "result.json"
+    code, _, err = run(["analyze", str(FIX / "tradovate_sample.csv"), "--platform", "tradovate",
+                        "--stated-stop-pts", "MES=5", "-o", str(out_path)], capsys)
+    assert code == 0, err
+    data = json.loads(out_path.read_text())
+    meta, core = data["meta"], data["core"]
+    assert (meta["n"], meta["n_trades"], meta["n_days"], meta["n_open_positions"]) == (8, 8, 7, 0)
+    assert (meta["date_from"], meta["date_to"]) == ("2026-02-09", "2026-11-27")
+    assert meta["roots"] == ["ES", "MES"]
+    assert (core["n_wins"], core["n_losses"], core["n_scratches"]) == (3, 5, 0)
+    assert Decimal(core["gross"]) == Decimal("-222.50")
+    assert Decimal(core["costs"]) == Decimal("14.26")
+    assert Decimal(core["net"]) == Decimal("-236.76")
+    assert [a["account"] for a in data["accounts"]] == ["ACC1"]
+    assert any("clock" in w["message"] for w in data["warnings"])
+
+
+def test_cli_platform_auto_detects_tradovate(capsys):
+    code, out, err = run(["analyze", str(FIX / "tradovate_sample.csv"), "--platform", "auto"], capsys)
+    assert code == 0, err
+    assert json.loads(out)["meta"]["n_trades"] == 8
+
+
+def test_cli_platform_auto_unknown_header(map_path, capsys):
+    code, _, err = run(["analyze", str(FIX / "mapped_basic.csv"), "--platform", "auto"], capsys)
+    assert code == 1
+    assert "mapped_basic.csv" in err and "--platform mapped" in err
+
+
+def test_cli_mapped_still_needs_tz(map_path, capsys):
+    code, _, err = run(["analyze", str(FIX / "engine_e2e.csv"), "--map", str(map_path),
+                        "--commission", "0.62"], capsys)
+    assert code == 1
+    assert "--tz" in err
