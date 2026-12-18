@@ -42,10 +42,11 @@ class NeedsMapping(Exception):
 
 @dataclass
 class Parsed:
-    platform: str
+    platform: str  # a parser name, 'mapped', or 'auto' when files differ
     default_tz: str
     source_tz: str
     fills: list[Fill]  # merged across files, deduped, sorted by time
+    files: list[dict] = field(default_factory=list)  # [{"file", "platform"}] in upload order
     unreadable_rows: list[dict] = field(default_factory=list)  # [{"file", "rows"}]
     warnings: list[dict] = field(default_factory=list)  # [{"message", "file"}], cluster warning left out
     tz_warning: str | None = None
@@ -107,9 +108,12 @@ def parse_uploads(files: list[tuple[str, Path]], platform: str, source_tz: str |
         chosen = [(parser.name, parser.default_tz, lambda p: parser.parse(p, source_tz or parser.default_tz))
                   for _ in files]
 
-    names = sorted({c[0] for c in chosen})
+    names = {c[0] for c in chosen}
     default_tz = chosen[0][1]
-    out = Parsed(platform=",".join(names), default_tz=default_tz, source_tz=source_tz or default_tz, fills=[])
+    # one value the web can store in uploads.platform: 'auto' for a mixed upload
+    out = Parsed(platform=names.pop() if len(names) == 1 else "auto", default_tz=default_tz,
+                 source_tz=source_tz or default_tz, fills=[],
+                 files=[{"file": name, "platform": c[0]} for (name, _), c in zip(files, chosen, strict=True)])
     for (name, path), (chosen_name, _, parse) in zip(files, chosen, strict=True):
         try:
             res: ParseResult = parse(path)

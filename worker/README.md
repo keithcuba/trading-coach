@@ -24,17 +24,26 @@ Generate a master key: `python -c "import os,base64;print(base64.b64encode(os.ur
 
 ## Flow
 
-1. Web creates an `uploads` row, sends the CSV(s) to `POST /preview` (nothing stored)
-   and shows counts, the time-zone select (prefilled from `default_tz`) and
-   `tz_warning`. A `needs_mapping` answer means: show the column mapper, save the
+`docs/worker-contract.md` is the spec (tables, status words, needs_accounts, lease).
+
+1. Web creates an `uploads` row (status `pending`), sends the CSV(s) to `POST /preview`
+   (nothing stored) and shows counts, the time-zone select (prefilled from
+   `default_tz`), `tz_warning` and the account names found. `platform` is one value to
+   store in `uploads.platform` (`auto` for a mixed upload); `files` lists each file's
+   parser. A `needs_mapping` answer means: show the column mapper, save the
    `ColumnMap`, preview again with `column_map`.
 2. On confirm, web stores the confirmed `source_tz` on the upload and sends the files
-   to `POST /analyze`: fills are stored encrypted, a `pending` report and a `report`
-   job are created. Web polls the report row (`pending` -> `ready` | `held` | `failed`).
+   to `POST /analyze`. If any account name is unknown for the trader, the answer is
+   `needs_accounts` (sorted names) and nothing is stored; the web creates the
+   accounts (kind, commission, optional drawdown) and calls `/analyze` again.
+   Otherwise fills are stored encrypted, the upload becomes `parsed`, and a `pending`
+   report and a `report` job are created. Web polls the report row
+   (`pending` -> `ready` | `held` | `failed`) and decrypts `report_enc` to render.
 3. `jobs.py` sweeps stale leases, claims jobs with `FOR UPDATE SKIP LOCKED` under a
    lease (heartbeat, lease-guarded finish), runs dedupe -> analyze -> write_report,
    and stores the encrypted `EngineResult` and report (`report_enc`). A held report
-   stores status `held` and outcome codes only (no numbers).
+   stores status `held` and outcome codes only (no numbers). Each report carries its
+   own upload's warnings only.
 
 See the module docstrings of `app.py` and `jobs.py` for request and payload shapes.
 
@@ -48,12 +57,15 @@ database by applying the migrations in journal order (`tests/conftest.py`), and
 
 ## Encryption
 
-`crypto.py`: AES-256-GCM per blob under a data key; the data key is wrapped by a
-`KeyWrapper` and stored in the blob. Only `LocalKeyWrapper` (master key from env)
-exists today; a KMS-backed wrapper is still to do.
+`crypto.py` implements envelope v1 (`docs/encryption-format.md`) byte for byte: one
+random data key per record, wrapped under `ENCRYPTION_MASTER_KEY` (local-aes-gcm,
+wrapper id 0x01), AAD = header || `"<table>:<trader_id>"`. Tests reproduce every
+vector in `web/lib/crypto.vectors.json`. The KMS wrapper (0x02) is reserved, not
+built. `fills.fingerprint` is HMAC-SHA256 under `FINGERPRINT_KEY` of the engine's
+`fill_fingerprint`.
 
 ## Tests
 
 `uv run pytest -q` starts a throwaway Postgres 16 cluster under /tmp (initdb +
 pg_ctl; `PG_BIN` overrides the binaries path, `TEST_DATABASE_URL` uses an existing
-server). The Anthropic client is always a fake; no network.
+server) and builds the schema from `web/drizzle`. The Anthropic client is always a fake; no network.

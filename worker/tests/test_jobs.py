@@ -483,3 +483,21 @@ def test_failure_that_cannot_be_recorded_is_recovered_by_the_sweep(dsn, conn, mo
     _set(conn, jid, locked_at="now() - interval '11 minutes'")
     jobs.run_one(dsn, client=FakeClient([]))
     assert _job(conn, jid) == ("failed", 2, "no_fills:JobError")
+
+
+# --- M3: each report carries its own upload's warnings, once ----------------------
+
+def test_warnings_are_not_replayed_from_earlier_uploads(dsn, conn, ready, e2e_csv):
+    tid, first = ready
+    conn.execute("UPDATE uploads SET warnings = %s", (json.dumps([{"message": "OLD-WARNING", "file": "a.csv"}]),))
+    jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
+    assert any(w.message == "OLD-WARNING" for w in _decrypt_result(_report(conn, first["report_id"])[2], tid).warnings)
+    for n in (2, 3):  # the same export uploaded again, twice
+        out = _upload(conn, tid, e2e_csv, report_kind="cycle")
+        conn.execute("UPDATE uploads SET warnings = %s WHERE id = %s",
+                     (json.dumps([{"message": f"NEW-WARNING-{n}", "file": "b.csv"}]), out["upload_id"]))
+        jobs.run_one(dsn, client=FakeClient([reply(CLEAN_DRAFT)]))
+        msgs = [w.message for w in _decrypt_result(_report(conn, out["report_id"])[2], tid).warnings]
+        assert "OLD-WARNING" not in msgs
+        assert f"NEW-WARNING-{n}" in msgs and f"NEW-WARNING-{n - 1}" not in msgs
+        assert sum("duplicate" in m for m in msgs) == 1, msgs

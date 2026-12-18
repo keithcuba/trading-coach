@@ -8,7 +8,8 @@ any body is read. Unexpected errors answer a bare 500 and log the type only.
 POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser name,
                default 'auto'), source_tz (IANA, optional: defaults to the parser's
                Parser.default_tz), column_map (ColumnMap JSON, optional; implies 'mapped').
-    -> {"status": "ok", platform, default_tz, source_tz, n_fills, n_trades,
+    -> {"status": "ok", platform (a parser name, 'mapped', or 'auto' when the files
+        differ: the value to store in uploads.platform), files [{file, platform}], default_tz, source_tz, n_fills, n_trades,
         date_range {from, to} (CME trading days of closed trades), first_fill_at,
         last_fill_at (ET), roots, accounts, unreadable_rows [{file, rows}],
         open_positions [...], tz_warning (the time-zone cluster warning or null),
@@ -26,7 +27,8 @@ POST /analyze  multipart: upload_id (an uploads row made by the web app: its tra
     fill, context fills:<trader_id>) with its keyed fingerprint, marks the upload
     'parsed' with its warnings, creates a 'pending' report and queues a 'report'
     job (see jobs.py), all in one transaction. docs/worker-contract.md is the spec.
-    -> {"status": "queued", upload_id, report_id, job_id (int), n_fills, warnings}
+    -> {"status": "queued", upload_id, report_id, job_id (int), platform, files, n_fills,
+        warnings} (platform and files as for /preview)
     -> {"status": "needs_accounts", upload_id, accounts: [unknown names, sorted]}:
        nothing stored, the upload stays 'pending'; create the accounts and retry.
     -> needs_mapping as above (nothing stored); 404 unknown upload; 409 upload not
@@ -205,6 +207,7 @@ def _preview(parsed: Parsed) -> dict:
     return {
         "status": "ok",
         "platform": parsed.platform,
+        "files": parsed.files,
         "default_tz": parsed.default_tz,
         "source_tz": parsed.source_tz,
         "n_fills": len(fills),
@@ -285,6 +288,7 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
         job_id = jobs.enqueue(conn, trader_id, "report",
                               {"upload_id": upload_id, "report_id": report_id, "report_kind": report_kind})
     return {"status": "queued", "upload_id": upload_id, "report_id": report_id, "job_id": job_id,
+            "platform": parsed.platform, "files": parsed.files,
             "n_fills": len(parsed.fills), "warnings": [w["message"] for w in warnings]}
 
 

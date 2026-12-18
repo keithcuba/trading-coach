@@ -300,3 +300,40 @@ def test_analyze_unknown_format_returns_mapper(client, conn, e2e_csv):
     r = client.post("/analyze", files=_files(e2e_csv), data={"upload_id": str(uid)}, headers=AUTH)
     assert r.status_code == 200 and r.json()["status"] == "needs_mapping"
     assert conn.execute("SELECT count(*) FROM fills").fetchone()[0] == 0
+
+
+# --- M5: one platform shape for /preview and /analyze ---------------------------
+
+def test_preview_platform_is_storable_and_listed_per_file(client, tradovate_csv, e2e_csv):
+    p = client.post("/preview", files=_files(tradovate_csv), data={"platform": "auto"}, headers=AUTH).json()
+    assert p["platform"] == "tradovate"
+    assert p["files"] == [{"file": "tradovate_sample.csv", "platform": "tradovate"}]
+    data = {"platform": "mapped", "column_map": json.dumps(E2E_MAP)}
+    p = client.post("/preview", files=_files(e2e_csv), data=data, headers=AUTH).json()
+    assert p["platform"] == "mapped" and p["files"] == [{"file": "engine_e2e.csv", "platform": "mapped"}]
+
+
+def test_mixed_platforms_preview_as_auto(client, tradovate_csv, tmp_path, monkeypatch):
+    import parsing
+    from coach_engine.parsers.base import detect as real_detect
+
+    class Other:
+        name, default_tz = "otherplat", "UTC"
+
+        def parse(self, path, tz):
+            return real_detect(path).parse(path, tz)
+
+    second = tmp_path / "second.csv"
+    second.write_bytes(tradovate_csv.read_bytes())
+    monkeypatch.setattr(parsing, "detect", lambda path: Other() if path.name == "1.csv" else real_detect(path))
+    p = client.post("/preview", files=_files(tradovate_csv, second), data={"platform": "auto"}, headers=AUTH).json()
+    assert p["platform"] == "auto"  # what the web stores in uploads.platform for a mixed upload
+    assert p["files"] == [{"file": "tradovate_sample.csv", "platform": "tradovate"},
+                          {"file": "second.csv", "platform": "otherplat"}]
+
+
+def test_analyze_reports_platform_in_the_same_shape(client, conn, e2e_csv):
+    _, uid = _trader_and_upload(conn)
+    out = _analyze(client, uid, e2e_csv).json()
+    assert out["platform"] == "mapped"
+    assert out["files"] == [{"file": "engine_e2e.csv", "platform": "mapped"}]

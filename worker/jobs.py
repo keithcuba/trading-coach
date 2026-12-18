@@ -249,6 +249,8 @@ def _record_failure(conn: psycopg.Connection, job: Job, exc: BaseException) -> N
 
 def _load_fills(conn: psycopg.Connection, trader_id: str, upload_id: str,
                 env: Envelope) -> tuple[list[Fill], list[WarningItem]]:
+    # Decrypts the trader's whole history on every job (one unwrap per fill): fine
+    # for v1; the cost grows with the history (review M10).
     rows = conn.execute(
         """SELECT u.id, u.warnings, f.payload_enc
            FROM fills f JOIN uploads u ON u.id = f.upload_id AND u.trader_id = f.trader_id
@@ -256,15 +258,19 @@ def _load_fills(conn: psycopg.Connection, trader_id: str, upload_id: str,
            ORDER BY u.created_at, u.id""", (trader_id,)).fetchall()
     by_upload: dict[Any, list[Fill]] = {}
     upload_warnings: dict[Any, list] = {}
-    for upload_id, warnings, blob in rows:
-        by_upload.setdefault(upload_id, []).append(
+    for uid, stored, blob in rows:
+        by_upload.setdefault(uid, []).append(
             Fill.model_validate_json(env.open(bytes(blob), "fills", trader_id)))
-        upload_warnings[upload_id] = warnings or []
+        upload_warnings[uid] = stored or []
+    # every earlier upload's fills are merged in for the analysis, but only this
+    # upload's warnings (and its own duplicate count) belong in this report
     fills: list[Fill] = []
     warnings: list[WarningItem] = []
-    for upload_id, batch in by_upload.items():
-        warnings += [WarningItem(message=w["message"], file=w.get("file")) for w in upload_warnings[upload_id]]
+    for uid, batch in by_upload.items():
         fills, dropped = dedupe(fills, sorted(batch, key=lambda f: f.ts))
+        if str(uid) != upload_id:
+            continue
+        warnings += [WarningItem(message=w["message"], file=w.get("file")) for w in upload_warnings[uid]]
         if dropped:
             warnings.append(WarningItem(message=f"{dropped} duplicate fill(s) already loaded from an earlier "
                                                 "upload were skipped."))
