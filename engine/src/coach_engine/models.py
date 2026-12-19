@@ -52,6 +52,13 @@ class Trade(BaseModel):
     trading_day: date
     outcome: Outcome | None = None
     added_to_loser: bool = False
+    # Set by true_r.match_stops when an order history holds this position's protective
+    # stop (spec 6): the stop price that sets R (the first stop in force at entry, or a
+    # wider one it was later moved to), the planned risk in dollars
+    # (|average entry - stop| x point value x max_qty) and r_true = net / planned risk.
+    stop_price: Decimal | None = None
+    planned_risk_usd: Decimal | None = None
+    r_true: Decimal | None = None
 
 
 class Decision(BaseModel):
@@ -71,6 +78,34 @@ class Decision(BaseModel):
     outcome: Outcome | None = None
     n_in_day: int
     added_to_loser: bool = False
+
+
+OrderType = Literal["market", "limit", "stop", "stop_limit", "trailing_stop", "other"]
+OrderStatus = Literal["working", "filled", "cancelled", "rejected", "other"]
+STOP_TYPES: frozenset[str] = frozenset({"stop", "stop_limit", "trailing_stop"})
+
+
+class Order(BaseModel):
+    """One row of an order-history export (parsers.orders), the canonical form.
+
+    A row is one stop price in force from `placed_ts`: a stop the trader moved shows
+    up as another row (a cancel/replace order, or a modify row with the same
+    order_id) placed when the new price took effect. `stop_price` is set for every
+    stop type. Times are tz-aware ET.
+    """
+
+    account: str
+    symbol: str
+    root: str
+    expiry: str  # "YYYY-MM"
+    side: Literal["B", "S"]
+    type: OrderType
+    stop_price: Decimal | None = None
+    status: OrderStatus | None = None
+    placed_ts: datetime
+    cancelled_ts: datetime | None = None
+    filled_ts: datetime | None = None
+    order_id: str | None = None
 
 
 class AccountInfo(BaseModel):

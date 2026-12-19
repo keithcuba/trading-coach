@@ -4,12 +4,14 @@
 dollars per contract. A decision's result in R is net / (size x that root's R),
 so one full stop-out is -1R at any size; a day's progress in R is the sum over
 its decisions. Roots missing from the map have no R and count 0 toward it.
+An RBasis adds per-decision 1R (a matched order stop, true_r) that wins over the
+decision's root R; it is still a per-root Mapping, so it passes anywhere one does.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import time, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -70,6 +72,28 @@ def _previous(d: Decision, same_day: list[Decision]) -> Decision | None:
     return max(earlier, key=lambda o: (o.exit_ts, o.entry_ts, o.id)) if earlier else None
 
 
+class RBasis(Mapping[str, Decimal]):
+    """1R per root (the Mapping), plus 1R per decision id that wins over its root's:
+    the decision's own planned risk per contract from a matched stop order."""
+
+    def __init__(self, by_root: Mapping[str, Decimal],
+                 by_decision: Mapping[str, Decimal] | None = None) -> None:
+        self._by_root = dict(by_root)
+        self.by_decision = dict(by_decision or {})
+
+    def __getitem__(self, root: str) -> Decimal:
+        return self._by_root[root]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._by_root)
+
+    def __len__(self) -> int:
+        return len(self._by_root)
+
+    def for_decision(self, d: Decision) -> Decimal | None:
+        return self.by_decision.get(d.id, self._by_root.get(d.root))
+
+
 def check_r(r_by_root: RByRoot) -> None:
     """A per-root map of positive 1R values (dollars per contract)."""
     if not isinstance(r_by_root, Mapping):
@@ -77,11 +101,16 @@ def check_r(r_by_root: RByRoot) -> None:
     for root, r in r_by_root.items():
         if not r > 0:
             raise ValueError(f"1R for {root} must be positive")
+    if isinstance(r_by_root, RBasis):
+        for did, r in r_by_root.by_decision.items():
+            if not r > 0:
+                raise ValueError(f"1R for decision {did} must be positive")
 
 
 def r_multiple(d: Decision, r_by_root: RByRoot) -> Fraction | None:
-    """d's result in R: net / (size x its root's 1R), exact. None if the root has no R."""
-    r = r_by_root.get(d.root)
+    """d's result in R: net / (size x its 1R), exact; 1R is the decision's own (RBasis)
+    else its root's. None if neither is set."""
+    r = r_by_root.for_decision(d) if isinstance(r_by_root, RBasis) else r_by_root.get(d.root)
     if r is None:
         return None
     return Fraction(d.net_usd) / (Fraction(d.size) * Fraction(r))
