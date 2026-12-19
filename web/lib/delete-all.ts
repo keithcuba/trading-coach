@@ -26,6 +26,7 @@ export async function deleteTraderData(db: Db, traderId: string): Promise<void> 
     await tx.delete(s.reports).where(eq(s.reports.traderId, traderId));
     await tx.delete(s.uploads).where(eq(s.uploads.traderId, traderId));
     await tx.delete(s.accounts).where(eq(s.accounts.traderId, traderId));
+    await tx.delete(s.columnMaps).where(eq(s.columnMaps.traderId, traderId));
     await tx.delete(s.traders).where(eq(s.traders.id, traderId));
   });
 }

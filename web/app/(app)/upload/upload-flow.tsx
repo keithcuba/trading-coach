@@ -1,8 +1,8 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
-import { PARSER_LABELS, WORKER_PARSERS, checkFiles } from "@/lib/upload";
+import { useRef, useState, useTransition } from "react";
+import { MAX_FILE_MB, PARSER_LABELS, WORKER_PARSERS, checkFiles } from "@/lib/upload";
 import type { Preview } from "@/lib/worker";
 import { analyzeUpload, previewUpload, type AnalyzeState, type SavedMap } from "./actions";
 import { AccountsStep } from "./accounts-step";
@@ -26,11 +26,18 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
   const [files, setFiles] = useState<File[]>([]);
   const [platform, setPlatform] = useState(props.defaultPlatform);
   const [savedMaps, setSavedMaps] = useState(props.savedMaps);
+  // The zone of the preview on screen: set only from a preview that succeeded, so
+  // confirm never stores a zone the trader didn't see numbers for.
   const [sourceTz, setSourceTz] = useState<string | null>(null);
+  // The zone chosen while its re-preview runs; dropped when it answers.
+  const [tzChoice, setTzChoice] = useState<string | null>(null);
   const [step, setStep] = useState<Step>({ kind: "choose" });
   const [error, setError] = useState<string | null>(null);
   const [retryUploadId, setRetryUploadId] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
+  // Set from the click until the answer: a double click can't send /analyze twice
+  // (two uploads rows) before the transition's pending state renders.
+  const analyzing = useRef(false);
 
   const filesForm = (fields: Record<string, string>) => {
     const fd = new FormData();
@@ -42,6 +49,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
   const reset = () => {
     setStep({ kind: "choose" });
     setSourceTz(null);
+    setTzChoice(null);
     setError(null);
     setRetryUploadId(null);
   };
@@ -50,6 +58,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
     setError(null);
     startTransition(async () => {
       const res = await previewUpload(filesForm({ platform: opts.platform, source_tz: opts.tz ?? "" }));
+      setTzChoice(null);
       if (res.status === "error") {
         setError(res.message);
       } else if (res.status === "needs_mapping") {
@@ -73,23 +82,30 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
     }
   };
 
-  const confirm = (preview: Preview) => {
+  const analyze = (fd: FormData, preview: Preview) => {
+    if (analyzing.current) return;
+    analyzing.current = true;
     setError(null);
     startTransition(async () => {
-      const fields: Record<string, string> = retryUploadId
-        ? { platform, upload_id: retryUploadId }
-        : { platform, preview_platform: preview.platform, source_tz: sourceTz ?? preview.source_tz };
-      handleAnalyze(await analyzeUpload(filesForm(fields)), preview);
+      try {
+        handleAnalyze(await analyzeUpload(fd), preview);
+      } finally {
+        analyzing.current = false;
+      }
     });
   };
 
+  const confirm = (preview: Preview) => {
+    const fields: Record<string, string> = retryUploadId
+      ? { platform, upload_id: retryUploadId }
+      : { platform, preview_platform: preview.platform, source_tz: sourceTz ?? preview.source_tz };
+    analyze(filesForm(fields), preview);
+  };
+
   const submitAccounts = (preview: Preview, uploadId: string, accountFields: FormData) => {
-    setError(null);
-    startTransition(async () => {
-      const fd = filesForm({ platform, upload_id: uploadId });
-      for (const [k, v] of accountFields.entries()) if (typeof v === "string") fd.set(k, v);
-      handleAnalyze(await analyzeUpload(fd), preview);
-    });
+    const fd = filesForm({ platform, upload_id: uploadId });
+    for (const [k, v] of accountFields.entries()) if (typeof v === "string") fd.set(k, v);
+    analyze(fd, preview);
   };
 
   const locked = step.kind === "accounts" || retryUploadId !== null;
@@ -135,7 +151,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
           <div className="field">
             <label htmlFor="upload-files">Fills export (CSV)</label>
             <span id="upload-files-hint" className="hint">
-              One or more .csv files, up to 20 MB each.
+              One or more .csv files, up to {MAX_FILE_MB} MB each.
             </span>
             <input
               id="upload-files"
@@ -186,10 +202,11 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
           preview={step.preview}
           newAccounts={step.kind === "preview" ? step.newAccounts : []}
           timeZones={props.timeZones}
-          sourceTz={sourceTz ?? step.preview.source_tz}
+          sourceTz={tzChoice ?? sourceTz ?? step.preview.source_tz}
           disabled={pending || locked}
           onTzChange={(tz) => {
-            setSourceTz(tz);
+            // On an error the select goes back to the zone of the preview still shown.
+            setTzChoice(tz);
             runPreview({ platform, tz });
           }}
           onConfirm={() => confirm(step.preview)}

@@ -1,9 +1,9 @@
 "use server";
 
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, lt, notExists, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { accounts, columnMaps, uploads } from "@/db/schema";
-import { accountInput, formatCommission, recordId, type AccountInput, type FieldErrors } from "@/lib/accounts";
+import { accounts, columnMaps, fills, uploads } from "@/db/schema";
+import { formatCommission, importedAccountInput, recordId, type AccountInput, type FieldErrors } from "@/lib/accounts";
 import { requireTrader } from "@/lib/auth";
 import { isTimeZone } from "@/lib/profile";
 import {
@@ -42,12 +42,16 @@ export type AnalyzeState =
       uploadId: string;
       accounts: string[];
       defaultCommission: string;
-      errors?: Record<string, FieldErrors>;
-      values?: Record<string, AccountRow>;
+      /** Keyed by the account's position in `accounts`, as are `values`. */
+      errors?: Record<number, FieldErrors>;
+      values?: AccountRow[];
     }
   | { status: "error"; message: string; uploadId?: string };
 
 const BAD_FORM = "Something on the page was out of date. Start the upload again.";
+const ALREADY_PROCESSED = "This upload was already processed. Start a new upload.";
+/** A pending upload this old with no fills was abandoned (at needs_mapping or needs_accounts). */
+const STALE_PENDING_UPLOAD = "1 day";
 
 function filesFrom(fd: FormData): File[] | string {
   const files = fd.getAll("files").filter((f): f is File => typeof f === "object" && f !== null && "arrayBuffer" in f);
@@ -145,18 +149,18 @@ function accountRows(fd: FormData): AccountRow[] {
   });
 }
 
-function parseAccounts(rows: AccountRow[]): { ok: true; data: AccountInput[] } | { ok: false; errors: Record<string, FieldErrors> } {
+function parseAccounts(rows: AccountRow[]): { ok: true; data: AccountInput[] } | { ok: false; errors: Record<number, FieldErrors> } {
   const data: AccountInput[] = [];
-  const errors: Record<string, FieldErrors> = {};
-  for (const row of rows) {
-    const r = accountInput.safeParse(row);
+  const errors: Record<number, FieldErrors> = {};
+  for (const [i, row] of rows.entries()) {
+    const r = importedAccountInput.safeParse(row);
     if (r.success) {
       data.push(r.data);
       continue;
     }
     const e: FieldErrors = {};
     for (const issue of r.error.issues) e[issue.path[0] as keyof FieldErrors] ??= issue.message;
-    errors[row.externalName] = e;
+    errors[i] = e;
   }
   return Object.keys(errors).length ? { ok: false, errors } : { ok: true, data };
 }
@@ -184,9 +188,7 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
     const upload = await db.query.uploads.findFirst({
       where: (u, { and, eq }) => and(eq(u.id, uploadId), eq(u.traderId, trader.id)),
     });
-    if (!upload || upload.status !== "pending") {
-      return { status: "error", message: "This upload was already processed. Start a new upload." };
-    }
+    if (!upload || upload.status !== "pending") return { status: "error", message: ALREADY_PROCESSED };
     const rows = accountRows(fd);
     if (rows.length) {
       const parsed = parseAccounts(rows);
@@ -197,7 +199,7 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
           accounts: rows.map((r) => r.externalName),
           defaultCommission,
           errors: parsed.errors,
-          values: Object.fromEntries(rows.map((r) => [r.externalName, r])),
+          values: rows,
         };
       }
       // An account added meanwhile (another tab, the settings page) is kept as it is.
@@ -210,6 +212,7 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
     const sourceTz = String(fd.get("source_tz") ?? "").trim();
     if (!isTimeZone(sourceTz)) return { status: "error", message: "Choose the time zone of your export." };
     const platform = uploadPlatform(sel, String(fd.get("preview_platform") ?? ""));
+    await deleteStalePendingUploads(trader.id);
     const [row] = await db
       .insert(uploads)
       .values({ traderId: trader.id, platform, sourceTz, status: "pending" })
@@ -229,6 +232,11 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
         .where(and(eq(uploads.id, uploadId), eq(uploads.traderId, trader.id), eq(uploads.status, "pending")));
       return failure(e, files);
     }
+    if (e instanceof WorkerError && (e.code === "conflict" || e.code === "not_found")) {
+      // 409: no longer pending; 404: gone. A retry would fail the same way, so offer none.
+      console.warn(`upload: ${e.message}`);
+      return { status: "error", message: ALREADY_PROCESSED };
+    }
     return { ...failure(e, files), uploadId };
   }
   if (res.status === "queued") return { status: "queued", reportId: res.report_id };
@@ -237,4 +245,23 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
   }
   // needs_mapping after a good preview: the files changed under us.
   return { status: "error", message: "These files need a column mapping. Start the upload again.", uploadId };
+}
+
+/**
+ * Delete the trader's uploads left pending for a day with no fills: flows
+ * abandoned at needs_mapping or needs_accounts. The worker moves an upload off
+ * pending in the same transaction that stores its fills, so none of these
+ * holds data. Run when the trader starts a new upload.
+ */
+async function deleteStalePendingUploads(traderId: string): Promise<void> {
+  await getDb()
+    .delete(uploads)
+    .where(
+      and(
+        eq(uploads.traderId, traderId),
+        eq(uploads.status, "pending"),
+        lt(uploads.createdAt, sql`now() - ${STALE_PENDING_UPLOAD}::interval`),
+        notExists(getDb().select({ one: sql`1` }).from(fills).where(eq(fills.uploadId, uploads.id))),
+      ),
+    );
 }

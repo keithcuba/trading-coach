@@ -6,6 +6,7 @@ import {
   parseSelection,
   storedColumnMap,
   uploadPlatform,
+  zoneFromFile,
 } from "./upload";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_REQUEST_BYTES } from "./upload-limits";
 
@@ -155,5 +156,16 @@ describe("stored column maps", () => {
     expect(columnMapFits(map, header)).toBe(true);
     expect(columnMapFits({ ...map, commission: "Fee" }, header)).toBe(true);
     expect(columnMapFits({ ...map, fill_id: "ExecId" }, header)).toBe(false);
+  });
+});
+
+describe("zoneFromFile", () => {
+  const files = (...platforms: string[]) => ({ files: platforms.map((platform, i) => ({ file: `f${i}.csv`, platform })) });
+  it("is true only when every file is from a parser that reads its own zone", () => {
+    expect(zoneFromFile(files("tradovate"))).toBe(true);
+    expect(zoneFromFile(files("tradovate", "tradovate"))).toBe(true);
+    expect(zoneFromFile(files("tradovate", "mapped"))).toBe(false);
+    expect(zoneFromFile(files("mapped"))).toBe(false);
+    expect(zoneFromFile(files())).toBe(false);
   });
 });

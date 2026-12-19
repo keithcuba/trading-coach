@@ -4,9 +4,9 @@
  * numbers, so files are referred to by position.
  */
 import { z } from "zod";
-import { MAX_FILE_BYTES, MAX_FILES } from "./upload-limits";
+import { MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES } from "./upload-limits";
 
-export { MAX_FILE_BYTES, MAX_FILES };
+export { MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES };
 
 /** Parser names the worker registers (coach_engine.parsers). The upload page offers these plus auto-detect. */
 export const WORKER_PARSERS = ["tradovate"] as const;
@@ -36,7 +36,7 @@ export function checkFiles(files: FileLike[]): string | null {
       return `File ${n} isn't a .csv file. Export your fills as CSV.`;
     }
     if (f.size === 0) return `File ${n} is empty.`;
-    if (f.size > MAX_FILE_BYTES) return `File ${n} is larger than ${MAX_FILE_BYTES / (1024 * 1024)} MB.`;
+    if (f.size > MAX_FILE_BYTES) return `File ${n} is larger than ${MAX_FILE_MB} MB.`;
   }
   return null;
 }
@@ -191,4 +191,12 @@ export function parseColumnMapForm(
   const checked = columnMapSchema.safeParse({ ...map, timestamp_format: format, side_values: sideValues });
   if (!checked.success) return { ok: false, errors: { form: "Check the mapping: some values are too long." } };
   return { ok: true, name, map: checked.data };
+}
+
+/** Parsers whose files state their own time zone, so the worker ignores source_tz (engine parsers/tradovate.py). */
+export const ZONE_IN_FILE_PARSERS: readonly string[] = ["tradovate"];
+
+/** True when every previewed file carries its own time zone: a source zone choice would change nothing. */
+export function zoneFromFile(preview: { files: { platform: string }[] }): boolean {
+  return preview.files.length > 0 && preview.files.every((f) => ZONE_IN_FILE_PARSERS.includes(f.platform));
 }

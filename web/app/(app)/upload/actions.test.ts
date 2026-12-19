@@ -240,7 +240,7 @@ describe("analyzeUpload", () => {
     if (first.status !== "needs_accounts") throw new Error();
     const uploadId = first.uploadId;
 
-    // A bad row: nothing created, worker not called, errors keyed by account name.
+    // A bad row: nothing created, worker not called, errors keyed by the row's position.
     const retryFields = {
       platform: "auto",
       upload_id: uploadId,
@@ -257,7 +257,10 @@ describe("analyzeUpload", () => {
       "accounts.1.drawdownType": "",
     };
     const bad = await analyzeUpload(form(retryFields));
-    expect(bad).toMatchObject({ status: "needs_accounts", uploadId, errors: { "SYN-EVAL-2": { drawdownType: expect.any(String) } } });
+    expect(bad).toMatchObject({ status: "needs_accounts", uploadId, errors: { 0: { drawdownType: expect.any(String) } } });
+    if (bad.status !== "needs_accounts") throw new Error();
+    expect(bad.errors?.[1]).toBeUndefined();
+    expect(bad.values?.[0]).toMatchObject({ externalName: "SYN-EVAL-2", drawdownLimit: "2,000" });
     expect(calls).toHaveLength(1);
     expect(await current.db!.select().from(s.accounts).where(eq(s.accounts.traderId, current.trader!.id))).toHaveLength(0);
 
@@ -300,6 +303,60 @@ describe("analyzeUpload", () => {
     }
     expect(await analyzeUpload(form({ platform: "auto", upload_id: "not-a-uuid" }))).toMatchObject({ status: "error" });
     expect(calls).toHaveLength(0);
+  });
+
+  it("accepts an exported account name longer than a typed one, and keys errors by row when names repeat", async () => {
+    answers.push({ status: 200, body: { status: "needs_accounts", upload_id: "x", accounts: ["A"] } });
+    const first = await analyzeUpload(form({ platform: "auto", preview_platform: "tradovate", source_tz: "UTC" }));
+    if (first.status !== "needs_accounts") throw new Error();
+    const longName = `SYN-${"X".repeat(150)}`;
+    const row = (i: number, name: string, kind: string) => ({
+      [`accounts.${i}.externalName`]: name,
+      [`accounts.${i}.kind`]: kind,
+      [`accounts.${i}.commissionPerSide`]: "0.35",
+      [`accounts.${i}.drawdownLimit`]: "",
+      [`accounts.${i}.drawdownType`]: "",
+    });
+    // Two rows with one name: each gets its own error entry.
+    const dup = await analyzeUpload(
+      form({ platform: "auto", upload_id: first.uploadId, "accounts.count": "2", ...row(0, "DUP", "bogus"), ...row(1, "DUP", "nope") }),
+    );
+    expect(dup).toMatchObject({ status: "needs_accounts", errors: { 0: { kind: expect.any(String) }, 1: { kind: expect.any(String) } } });
+
+    answers.push({ status: 200, body: queued(first.uploadId) });
+    const ok = await analyzeUpload(form({ platform: "auto", upload_id: first.uploadId, "accounts.count": "1", ...row(0, longName, "sim") }));
+    expect(ok).toEqual({ status: "queued", reportId });
+    const accts = await current.db!.select().from(s.accounts).where(eq(s.accounts.traderId, current.trader!.id));
+    expect(accts.map((a) => a.externalName)).toEqual([longName]);
+  });
+
+  it("offers no retry when the worker says the upload is no longer pending (409) or gone (404)", async () => {
+    for (const status of [409, 404]) {
+      answers.push({ status, body: { detail: "upload is not pending" } });
+      const res = await analyzeUpload(form({ platform: "auto", preview_platform: "auto", source_tz: "America/New_York" }));
+      expect(res).toEqual({ status: "error", message: "This upload was already processed. Start a new upload." });
+    }
+  });
+
+  it("a new upload deletes the trader's own day-old pending uploads that have no fills", async () => {
+    const db = current.db!;
+    const old = new Date(Date.now() - 2 * 24 * 3600 * 1000);
+    const [stale] = await db.insert(s.uploads).values({ traderId: current.trader!.id, platform: "auto", sourceTz: "UTC", createdAt: old }).returning();
+    const [recent] = await db.insert(s.uploads).values({ traderId: current.trader!.id, platform: "auto", sourceTz: "UTC" }).returning();
+    const [parsed] = await db
+      .insert(s.uploads)
+      .values({ traderId: current.trader!.id, platform: "auto", sourceTz: "UTC", status: "parsed", createdAt: old })
+      .returning();
+    const [other] = await db.insert(s.traders).values({ clerkUserId: `user_s_${crypto.randomUUID()}` }).returning();
+    const [theirs] = await db.insert(s.uploads).values({ traderId: other.id, platform: "auto", sourceTz: "UTC", createdAt: old }).returning();
+
+    answers.push({ status: 503, body: {} });
+    await analyzeUpload(form({ platform: "auto", preview_platform: "auto", source_tz: "America/New_York" }));
+    const ids = (await uploadsOf()).map((u) => u.id);
+    expect(ids).not.toContain(stale.id);
+    expect(ids).toEqual(expect.arrayContaining([recent.id, parsed.id]));
+    expect(ids).toHaveLength(3);
+    expect(await db.query.uploads.findFirst({ where: (u, { eq }) => eq(u.id, theirs.id) })).toBeDefined();
   });
 
   it("refuses a missing or unknown source time zone", async () => {

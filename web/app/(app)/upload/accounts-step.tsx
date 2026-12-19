@@ -32,8 +32,8 @@ export function AccountsStep(props: { state: State; disabled: boolean; onSubmit:
         )}
         <input type="hidden" name="accounts.count" value={state.accounts.length} />
         {state.accounts.map((name, i) => {
-          const v = state.values?.[name];
-          const errs = state.errors?.[name] ?? {};
+          const v = state.values?.[i];
+          const errs = state.errors?.[i] ?? {};
           const id = (k: string) => `acct-new-${i}-${k}`;
           const field = (k: string) => `accounts.${i}.${k}`;
           const err = (k: keyof typeof errs) =>
@@ -43,7 +43,7 @@ export function AccountsStep(props: { state: State; disabled: boolean; onSubmit:
               </span>
             ) : null;
           return (
-            <fieldset key={name} disabled={props.disabled}>
+            <fieldset key={i} disabled={props.disabled}>
               <legend>{name}</legend>
               <input type="hidden" name={field("externalName")} value={name} />
               {err("externalName")}

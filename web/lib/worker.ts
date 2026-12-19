@@ -7,8 +7,12 @@
  * on the error for classification only (workerErrorMessage) and is never put
  * in the message, logged or shown: it can quote file names and rows.
  */
+// A client component importing a value from here fails the build instead of
+// shipping the env reads (and WORKER_TOKEN's name) to the browser.
+import "server-only";
 import { z } from "zod";
 import type { ColumnMap } from "./upload";
+import { MAX_FILE_MB, MAX_FILES } from "./upload-limits";
 
 export type WorkerErrorCode =
   | "not_configured"
@@ -209,8 +213,8 @@ export function workerErrorMessage(err: unknown, fileNames: string[]): string {
   if (/^Columns not found in file/.test(detail)) {
     return `${subject} doesn't have the columns this format needs. Check the platform or the column mapping.`;
   }
-  if (/^larger than \d+ MB$/.test(detail)) return `${subject} is larger than 20 MB.`;
-  if (/^too many files/.test(detail)) return "Upload at most 20 files at a time.";
+  if (/^larger than \d+ MB$/.test(detail)) return `${subject} is larger than ${MAX_FILE_MB} MB.`;
+  if (/^too many files/.test(detail)) return `Upload at most ${MAX_FILES} files at a time.`;
   if (/^no readable fills/.test(detail)) {
     return "No readable fills were found. If you used a column mapping, check its time format and buy/sell words.";
   }

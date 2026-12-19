@@ -1,5 +1,6 @@
 "use client";
 
+import { zoneFromFile } from "@/lib/upload";
 import type { Preview } from "@/lib/worker";
 
 const time = (iso: string) => iso.replace("T", " ").replace(/[+-]\d\d:\d\d$/, " ET");
@@ -19,6 +20,8 @@ export function PreviewPanel(props: {
   const p = props.preview;
   const zones = props.timeZones.includes(props.sourceTz) ? props.timeZones : [props.sourceTz, ...props.timeZones];
   const unreadable = p.unreadable_rows.reduce((n, f) => n + f.rows.length, 0);
+  // Every file carries its own zone (Tradovate's UTC timestamps): the worker ignores source_tz.
+  const ownZone = zoneFromFile(p);
 
   return (
     <section aria-label="Preview">
@@ -27,12 +30,14 @@ export function PreviewPanel(props: {
       <div className="field">
         <label htmlFor="upload-source-tz">Source time zone</label>
         <span id="upload-source-tz-hint" className="hint">
-          The time zone your export&apos;s times are written in. Default for this format: {p.default_tz}.
+          {ownZone
+            ? "This export carries its own time zone, so there is nothing to choose."
+            : <>The time zone your export&apos;s times are written in. Default for this format: {p.default_tz}.</>}
         </span>
         <select
           id="upload-source-tz"
           value={props.sourceTz}
-          disabled={props.disabled}
+          disabled={props.disabled || ownZone}
           aria-describedby="upload-source-tz-hint"
           onChange={(e) => props.onTzChange(e.target.value)}
         >

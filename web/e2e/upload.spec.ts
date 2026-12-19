@@ -1,9 +1,29 @@
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { createDb, type Db } from "../db";
+import { e2eDatabaseUrl } from "./env";
 
 // Runs against the real Python worker (started by e2e/serve.ts) on the e2e database.
 // Fixtures are synthetic: e2e/fixtures/*.csv.
 const fixture = (name: string) => path.join(import.meta.dirname, "fixtures", name);
+
+let db: Db;
+let close: () => Promise<void>;
+test.beforeAll(() => {
+  ({ db, close } = createDb(e2eDatabaseUrl()));
+});
+test.afterAll(async () => {
+  await close();
+});
+
+/** The uploads rows of the test-provider user `user` (clerk id `test_<user>`). */
+async function uploadsOf(user: string) {
+  const { rows } = await db.$client.query<{ source_tz: string; platform: string; status: string }>(
+    `SELECT u.source_tz, u.platform, u.status FROM uploads u JOIN traders t ON t.id = u.trader_id WHERE t.clerk_user_id = $1`,
+    [`test_${user}`],
+  );
+  return rows;
+}
 
 async function signIn(page: Page, userId: string) {
   await page.goto("/sign-in");
@@ -45,8 +65,11 @@ test("Tradovate export: preview numbers match the engine CLI; confirm asks about
   await expect(preview.getByTestId("unreadable")).toContainText("tradovate-synthetic.csv: 1 row (row 5)");
   await expect(preview.getByTestId("open-positions")).toContainText("long 1 MES 2026-03 in SYN-SIM-1, open since 2026-03-06 09:31:00 ET");
   await expect(preview.getByTestId("accounts")).toHaveText("SYN-EVAL-2 (new), SYN-SIM-1 (new)");
-  // Tradovate's default zone (its timestamps are UTC); no cluster warning.
+  // Tradovate's default zone (its timestamps are UTC); no cluster warning. The file
+  // carries its own zone, so there is nothing to choose.
   await expect(preview.getByLabel("Source time zone")).toHaveValue("UTC");
+  await expect(preview.getByLabel("Source time zone")).toBeDisabled();
+  await expect(preview).toContainText("This export carries its own time zone");
   await expect(preview.getByTestId("tz-warning")).toHaveCount(0);
 
   await preview.getByRole("button", { name: "Confirm and analyze" }).click();
@@ -80,7 +103,8 @@ test("Tradovate export: preview numbers match the engine CLI; confirm asks about
 });
 
 test("unknown CSV: column mapper, saved mapping gives a preview; CT re-preview clears the time-zone warning", async ({ page }) => {
-  await signIn(page, `e2e-mapper-${Date.now()}`);
+  const user = `e2e-mapper-${Date.now()}`;
+  await signIn(page, user);
   await choose(page, "unknown-central.csv");
 
   const mapper = page.getByRole("form", { name: "Column mapping" });
@@ -121,6 +145,12 @@ test("unknown CSV: column mapper, saved mapping gives a preview; CT re-preview c
   await expect(preview).toContainText("2026-03-02 09:35:05 ET");
   await expect(preview.getByTestId("fills-trades")).toHaveText("14 fills → 7 trades");
   await expect(preview.getByLabel("Source time zone")).toHaveValue("America/Chicago");
+  await expect(preview.getByLabel("Source time zone")).toBeEnabled();
+
+  // Confirming stores the zone the trader previewed (the account is new, so the flow asks about it).
+  await preview.getByRole("button", { name: "Confirm and analyze" }).click();
+  await expect(page.getByRole("form", { name: "New accounts" })).toBeVisible();
+  expect(await uploadsOf(user)).toEqual([{ source_tz: "America/Chicago", platform: "mapped", status: "pending" }]);
 
   // Next time the saved mapping is offered: in the platform list, and when the file isn't recognised.
   await page.goto("/upload");

@@ -79,12 +79,15 @@ test("sign in, add accounts (an eval with a $2,000 EOD limit, a funded one), and
   // Validation errors are shown and nothing is saved.
   const add = page.getByRole("form", { name: "Add account" });
   await add.getByLabel("Account name").fill("BAD-1");
+  await add.getByLabel("Type", { exact: true }).selectOption("funded");
   await add.getByLabel("Commission per side").fill("0.35");
   await add.getByLabel("Drawdown limit").fill("1500");
   await add.getByRole("button", { name: "Add account" }).click();
   await expect(add.getByRole("alert")).toContainText("Choose a drawdown type");
   await expect(add.getByLabel("Account name")).toHaveValue("BAD-1");
   await expect(add.getByLabel("Drawdown limit")).toHaveValue("1500");
+  // A select keeps its choice too (React resets a form after its action).
+  await expect(add.getByLabel("Type", { exact: true })).toHaveValue("funded");
   await expect(page.getByRole("form", { name: "Account BAD-1" })).toHaveCount(0);
 
   // A fresh session for the same trader sees the saved settings.
