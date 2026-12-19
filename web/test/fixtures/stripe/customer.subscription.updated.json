@@ -1,0 +1,23 @@
+{
+  "id": "evt_1QfixtureSubscriptionUpdated",
+  "object": "event",
+  "api_version": "2026-12-16.endive",
+  "created": 1797900000,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": { "id": null, "idempotency_key": null },
+  "type": "customer.subscription.updated",
+  "data": {
+    "object": {
+      "id": "sub_fixture01",
+      "object": "subscription",
+      "cancel_at_period_end": false,
+      "created": 1797799995,
+      "customer": "cus_fixture01",
+      "livemode": false,
+      "metadata": { "trader_id": "__TRADER_ID__", "deployment_id": "__DEPLOYMENT_ID__" },
+      "status": "past_due"
+    },
+    "previous_attributes": { "status": "active" }
+  }
+}

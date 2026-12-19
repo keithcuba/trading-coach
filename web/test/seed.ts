@@ -83,7 +83,8 @@ export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUse
  * Rows belonging to the trader in every public table (except Drizzle's own).
  * Tables with a trader_id column are counted by it; share_links through the
  * given report ids. A table with neither fails loudly, so a new table can't
- * slip past the delete-all check unnoticed.
+ * slip past the delete-all check unnoticed. stripe_events is skipped: it holds
+ * no trader data.
  */
 export async function countTraderRows(db: Db, traderId: string, reportIds: string[]): Promise<Record<string, number>> {
   const { rows: tables } = await db.$client.query<{ table_name: string; has_trader: boolean }>(
@@ -98,6 +99,8 @@ export async function countTraderRows(db: Db, traderId: string, reportIds: strin
   for (const { table_name: t, has_trader } of tables) {
     let sql: string;
     let args: unknown[];
+    // Stripe event ids only (lib/billing/webhook.ts): no trader data to count.
+    if (t === "stripe_events") continue;
     if (t === "traders") [sql, args] = [`SELECT count(*)::int AS n FROM traders WHERE id = $1`, [traderId]];
     else if (has_trader) [sql, args] = [`SELECT count(*)::int AS n FROM "${t}" WHERE trader_id = $1`, [traderId]];
     else if (t === "share_links") [sql, args] = [`SELECT count(*)::int AS n FROM share_links WHERE report_id = ANY($1::uuid[])`, [reportIds]];

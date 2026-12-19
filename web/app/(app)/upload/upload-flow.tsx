@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import { MAX_FILE_MB, PARSER_LABELS, WORKER_PARSERS, checkFiles } from "@/lib/upload";
@@ -33,6 +34,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
   const [tzChoice, setTzChoice] = useState<string | null>(null);
   const [step, setStep] = useState<Step>({ kind: "choose" });
   const [error, setError] = useState<string | null>(null);
+  const [needsSubscription, setNeedsSubscription] = useState(false);
   const [retryUploadId, setRetryUploadId] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   // Set from the click until the answer: a double click can't send /analyze twice
@@ -51,11 +53,13 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
     setSourceTz(null);
     setTzChoice(null);
     setError(null);
+    setNeedsSubscription(false);
     setRetryUploadId(null);
   };
 
   const runPreview = (opts: { platform: string; tz: string | null }) => {
     setError(null);
+    setNeedsSubscription(false);
     startTransition(async () => {
       const res = await previewUpload(filesForm({ platform: opts.platform, source_tz: opts.tz ?? "" }));
       setTzChoice(null);
@@ -78,6 +82,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
       setStep({ kind: "accounts", preview, state: res });
     } else {
       setError(res.message);
+      setNeedsSubscription(res.needsSubscription === true);
       setRetryUploadId(res.uploadId ?? null);
     }
   };
@@ -86,6 +91,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
     if (analyzing.current) return;
     analyzing.current = true;
     setError(null);
+    setNeedsSubscription(false);
     startTransition(async () => {
       try {
         handleAnalyze(await analyzeUpload(fd), preview);
@@ -177,6 +183,12 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
       {error && (
         <div role="alert" className="error">
           {error}
+          {needsSubscription && (
+            <>
+              {" "}
+              <Link href="/settings/billing">Subscribe on the Billing page</Link>.
+            </>
+          )}
         </div>
       )}
 

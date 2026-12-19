@@ -133,7 +133,21 @@ describe("fills", () => {
 
 describe("schema", () => {
   const expected: Record<string, string[]> = {
-    traders: ["id", "clerk_user_id", "tz", "platform", "default_commission_per_side", "stated_stop_pts", "level"],
+    traders: [
+      "id",
+      "clerk_user_id",
+      "tz",
+      "platform",
+      "default_commission_per_side",
+      "stated_stop_pts",
+      "level",
+      "plan_status",
+      "stripe_customer_id",
+      "stripe_subscription_id",
+      "stripe_checkout_session_id",
+      "plan_updated_at",
+      "plan_past_due_at",
+    ],
     accounts: ["id", "trader_id", "external_name", "kind", "commission_per_side", "drawdown_limit", "drawdown_type"],
     uploads: ["id", "trader_id", "platform", "source_tz", "status", "warnings", "created_at"],
     fills: ["id", "trader_id", "upload_id", "account_id", "payload_enc", "fingerprint", "fill_id"],
@@ -142,6 +156,7 @@ describe("schema", () => {
     jobs: ["id", "trader_id", "kind", "payload", "status", "attempts", "locked_at", "error", "created_at"],
     share_links: ["id", "report_id", "token_hash", "created_at", "revoked_at"],
     column_maps: ["id", "trader_id", "name", "map", "created_at"],
+    stripe_events: ["id", "type", "processed_at"],
   };
 
   async function columns() {
@@ -197,6 +212,7 @@ describe("schema", () => {
       upload_status: [...enums.UPLOAD_STATUSES],
       report_status: [...enums.REPORT_STATUSES],
       job_status: [...enums.JOB_STATUSES],
+      plan_status: [...enums.PLAN_STATUSES],
     });
     // The words the worker writes (docs/worker-contract.md, progress.md "Ruling (integration)").
     expect(actual.account_kind).toEqual(["live", "eval", "funded", "sim"]);

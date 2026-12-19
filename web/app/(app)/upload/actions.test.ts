@@ -364,3 +364,45 @@ describe("analyzeUpload", () => {
     expect(await uploadsOf()).toHaveLength(0);
   });
 });
+
+describe("subscription gate (Stripe configured)", () => {
+  const stripeEnv = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x", BILLING_DEPLOYMENT_ID: "test" };
+  beforeEach(() => {
+    for (const [k, v] of Object.entries(stripeEnv)) vi.stubEnv(k, v);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const uploadsOf = () => current.db!.select().from(s.uploads).where(eq(s.uploads.traderId, current.trader!.id));
+  const confirm = () => form({ platform: "auto", preview_platform: "tradovate", source_tz: "America/New_York" });
+
+  it("the preview stays free", async () => {
+    answers.push({ status: 200, body: preview });
+    expect(await previewUpload(form({ platform: "auto", source_tz: "" }))).toMatchObject({ status: "ok" });
+  });
+
+  it("analyze needs an active subscription: nothing is stored and the worker isn't called", async () => {
+    for (const planStatus of ["free", "past_due", "canceled"] as const) {
+      current.trader = { ...current.trader!, planStatus };
+      const res = await analyzeUpload(confirm());
+      expect(res, planStatus).toEqual({ status: "error", message: expect.stringMatching(/subscription/i), needsSubscription: true });
+    }
+    // A retry of an earlier pending upload is gated too.
+    const [pending] = await current.db!
+      .insert(s.uploads)
+      .values({ traderId: current.trader!.id, platform: "tradovate", sourceTz: "UTC" })
+      .returning();
+    expect(await analyzeUpload(form({ platform: "auto", upload_id: pending.id }))).toMatchObject({ needsSubscription: true });
+    expect(calls).toHaveLength(0);
+    expect(await uploadsOf()).toHaveLength(1);
+  });
+
+  it("reads the plan from the database row, so an active trader goes through", async () => {
+    await current.db!.update(s.traders).set({ planStatus: "active" }).where(eq(s.traders.id, current.trader!.id));
+    current.trader = (await current.db!.query.traders.findFirst({ where: (t, { eq }) => eq(t.id, current.trader!.id) }))!;
+    answers.push({ status: 503, body: {} });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await analyzeUpload(confirm())).not.toMatchObject({ needsSubscription: true });
+    expect(calls).toHaveLength(1);
+  });
+});

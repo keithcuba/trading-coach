@@ -20,8 +20,15 @@ export const PLATFORMS = ["tradovate", "ninjatrader", "rithmic", "other"] as con
 export const UPLOAD_STATUSES = ["pending", "parsed", "failed"] as const;
 export const REPORT_STATUSES = ["pending", "ready", "held", "failed"] as const;
 export const JOB_STATUSES = ["queued", "running", "done", "failed"] as const;
+/**
+ * traders.plan_status, set only by verified Stripe webhooks (lib/billing/webhook.ts).
+ * free: never subscribed. active: Stripe subscription active or trialing.
+ * past_due: payment needed (past_due, unpaid, paused). canceled: the subscription ended.
+ */
+export const PLAN_STATUSES = ["free", "active", "past_due", "canceled"] as const;
 
 export type TraderLevel = (typeof TRADER_LEVELS)[number];
 export type AccountKind = (typeof ACCOUNT_KINDS)[number];
 export type DrawdownType = (typeof DRAWDOWN_TYPES)[number];
 export type Platform = (typeof PLATFORMS)[number];
+export type PlanStatus = (typeof PLAN_STATUSES)[number];
