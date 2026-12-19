@@ -42,9 +42,10 @@ export default async function ReportPage({ params }: { params: Promise<{ id: str
         <p className="actions no-print">
           {/* A plain download link, not next/link: the client router would treat the PDF
               route as a page and move the address there, and the share form's server
-              action then posts to the PDF route (405). With `download` the browser
-              saves the file and the page, its address and its router stay put. */}
-          <a href={`/api/reports/${row.id}/pdf`} download>
+              action then posts to the PDF route (405). No `download` attribute: the route
+              sends Content-Disposition: attachment, so a PDF saves without leaving the
+              page, while an error (401/404/503) still shows its message as a page. */}
+          <a href={`/api/reports/${row.id}/pdf`}>
             Download PDF
           </a>
         </p>
