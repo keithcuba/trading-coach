@@ -9,7 +9,7 @@ import { READY_REPORT } from "@/test/fixtures/report";
 const render = (report: unknown) =>
   renderToStaticMarkup(
     createElement(ReportBody, {
-      view: { status: "ready", report: resolvedReportSchema.parse(report), confidence: {} },
+      view: { status: "ready", report: resolvedReportSchema.parse(report) },
       mode: "shared",
       reportId: "00000000-0000-4000-8000-000000000000",
     }),
@@ -23,10 +23,17 @@ describe("cycle review section", () => {
     expect(out).toContain("Cycle 1 review");
     expect(out).toContain(CYCLE_REPORT.cycle_review.summary);
     expect(out).toContain("Expectancy per trade");
-    expect(out).toContain("Kept: At most 2 trades a day");
+    // Rule names are the engine's rule_text, not formatted here.
+    expect(out).toContain("Kept: Engine: no more than 2 trades a day");
     expect(out).toContain("Beyond noise");
     expect(out).toContain("Within noise");
     for (const s of ["−$4.10", "+$6.25", "71.0%", "80.0%"]) expect(out).toContain(s);
+    expect(out).toContain("Keep: Engine: no more than 2 trades a day");
+  });
+
+  it("a cycle review stored without rule_text falls back to the legacy sentence", () => {
+    const rules = CYCLE_REPORT.cycle_review.rules.map((r) => ({ ...r, rule_text: undefined }));
+    const out = render({ ...CYCLE_REPORT, cycle_review: { ...CYCLE_REPORT.cycle_review, rules } });
     expect(out).toContain("Keep: At most 2 trades a day");
   });
 

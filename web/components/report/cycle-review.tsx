@@ -4,7 +4,7 @@
  * coach's note, and keep or drop for each rule of the plan. Every number is a
  * display string from the stored report; nothing is formatted here.
  */
-import { VERDICT_TEXT, comparisonLabel, ruleText } from "@/lib/report-labels";
+import { VERDICT_TEXT, comparisonLabel, legacyRuleText } from "@/lib/report-labels";
 import type { CycleReview } from "@/lib/report-types";
 
 export function CycleReviewSection({ review }: { review: CycleReview }) {
@@ -40,7 +40,7 @@ export function CycleReviewSection({ review }: { review: CycleReview }) {
         {review.rules.map((r) => (
           <li key={r.rule_ref}>
             <strong>
-              {r.decision === "keep" ? "Keep" : "Drop"}: {ruleText(r.rule)}
+              {r.decision === "keep" ? "Keep" : "Drop"}: {r.rule_text ?? legacyRuleText(r.rule)}
             </strong>{" "}
             (kept on {r.days_kept.display} of {r.days_total.display} days)
             <p className="why">{r.why}</p>

@@ -3,8 +3,11 @@
  * with confidence chips, playbook, next-100 table, not sure yet, footer.
  *
  * Shared by the trader's report page (mode "owner": adopt checkboxes) and the
- * public share page (mode "shared": read-only). Every number shown is a
- * display string from the stored ResolvedReport; nothing is formatted here.
+ * public share page (mode "shared": read-only). Every number, confidence
+ * name and rule sentence shown is a display string the engine put in the
+ * stored ResolvedReport; nothing is formatted here. A report stored before
+ * those display fields existed falls back: a "confidence not available" chip,
+ * a rule sentence from the stored spec, no baseline/target columns.
  * A held, failed or pending report renders a fixed sentence and nothing else.
  */
 import type { ReactNode } from "react";
@@ -14,13 +17,14 @@ import {
   FAILED_MESSAGE,
   FOOTER,
   HELD_MESSAGE,
+  NO_BASELINE,
+  NO_CONFIDENCE,
   PENDING_MESSAGE,
-  confidenceText,
-  ruleText,
+  legacyRuleText,
   statLabel,
   targetLabel,
 } from "@/lib/report-labels";
-import type { ReportView } from "@/lib/report-types";
+import { CONFIDENCE_LABELS, type ReportView } from "@/lib/report-types";
 
 export type ReportMode = "owner" | "shared";
 
@@ -55,7 +59,9 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
       </>
     );
   }
-  const { report, confidence } = view;
+  const { report } = view;
+  // Columns only when the engine wrote the strings (a newer report); never computed here.
+  const hasTargetColumns = report.next_100.some((t) => t.target_display != null);
 
   return (
     <article className="report" aria-label="Report">
@@ -82,13 +88,14 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
         ) : (
           <ol className="findings">
             {report.findings.map((f) => {
-              const label = confidence[f.finding_id];
+              const code = (CONFIDENCE_LABELS as readonly string[]).includes(f.confidence ?? "") ? f.confidence : "unknown";
+              const name = f.confidence_label ?? NO_CONFIDENCE;
               return (
                 <li key={f.finding_id}>
                   <h3>{f.title}</h3>
                   <p>
-                    <span className={`chip chip-${label ?? "unknown"}`} aria-label={`Confidence: ${confidenceText(label)}`}>
-                      {confidenceText(label)}
+                    <span className={`chip chip-${code}`} aria-label={`Confidence: ${name}`}>
+                      {name}
                     </span>
                   </p>
                   <p>{f.evidence}</p>
@@ -108,7 +115,7 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
         ) : (
           <ul className="playbook">
             {report.playbook.map((r, i) => {
-              const text = ruleText(r.rule);
+              const text = r.rule_text ?? legacyRuleText(r.rule);
               const key = r.rule.id ?? `${r.rule.kind}-${i}`;
               return (
                 <li key={key}>
@@ -133,6 +140,12 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
             <thead>
               <tr>
                 <th scope="col">Metric</th>
+                {hasTargetColumns && (
+                  <>
+                    <th scope="col">Now</th>
+                    <th scope="col">Target, next 100 trades</th>
+                  </>
+                )}
                 <th scope="col">Why</th>
               </tr>
             </thead>
@@ -140,6 +153,12 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
               {report.next_100.map((t) => (
                 <tr key={t.target_id}>
                   <th scope="row">{targetLabel(t.target_id)}</th>
+                  {hasTargetColumns && (
+                    <>
+                      <td>{t.baseline_display ?? NO_BASELINE}</td>
+                      <td>{t.target_display ?? ""}</td>
+                    </>
+                  )}
                   <td>{t.why}</td>
                 </tr>
               ))}

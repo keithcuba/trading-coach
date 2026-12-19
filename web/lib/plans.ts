@@ -23,7 +23,12 @@ import { resolvedReportSchema, type RuleSpec } from "@/lib/report-types";
 import { findOwnReport } from "@/lib/reports";
 
 export type PlanTarget = { metric_id: string; target: string };
-export type PlanBody = { rules: RuleSpec[]; targets: PlanTarget[] };
+export type PlanBody = {
+  rules: RuleSpec[];
+  targets: PlanTarget[];
+  /** The engine's sentence for each rule (the report's rule_text), same order; display only. */
+  rule_texts?: (string | null)[];
+};
 /**
  * The current cycle's progress, as the worker stores it after each upload
  * (coach_engine.cycle.ProgressView in plans.progress_enc): display strings only.
@@ -35,6 +40,7 @@ const progressSchema = z.object({
   rules: z.array(
     z.object({
       rule: resolvedReportSchema.shape.playbook.element.shape.rule,
+      rule_text: z.string().nullish(),
       scope: z.string(),
       days_kept: z.string(),
       days_total: z.string(),
@@ -88,6 +94,7 @@ const planContext = (traderId: string) => ({ table: "plans", traderId });
 const planBodySchema = z.object({
   rules: z.array(resolvedReportSchema.shape.playbook.element.shape.rule),
   targets: z.array(z.object({ metric_id: z.string(), target: z.string() })),
+  rule_texts: z.array(z.string().nullable()).optional(),
 });
 
 type EngineFields = { registry?: { fields?: Record<string, { value?: unknown; kind?: string }> } };
@@ -145,9 +152,13 @@ export async function adoptPlan(db: Db, wrapper: KeyWrapper, traderId: string, r
   if (wanted.size === 0) return { status: "error", error: "Choose at least one rule to adopt." };
   const found = await adoptableReport(db, wrapper, traderId, req.reportId);
   if (!found) return { status: "error", error: "Rules can only be adopted from your own finished report." };
-  const rules = found.report.playbook.map((r) => r.rule).filter((r) => r.id !== undefined && wanted.has(r.id));
-  if (rules.length !== wanted.size) return { status: "error", error: "That rule isn't in this report's playbook." };
-  const body: PlanBody = { rules, targets: found.targets };
+  const picked = found.report.playbook.filter((r) => r.rule.id !== undefined && wanted.has(r.rule.id));
+  if (picked.length !== wanted.size) return { status: "error", error: "That rule isn't in this report's playbook." };
+  const body: PlanBody = {
+    rules: picked.map((r) => r.rule),
+    targets: found.targets,
+    rule_texts: picked.map((r) => r.rule_text ?? null),
+  };
   const planEnc = await encryptJson(body, wrapper, planContext(traderId));
 
   return db.transaction(async (tx) => {

@@ -69,6 +69,11 @@ describe("adoptPlan", () => {
       { metric_id: "win_rate", target: "0.45" },
       { metric_id: "trades_per_day", target: "2.00" },
     ]);
+    // The engine's sentence for each adopted rule, for the dashboard (display only).
+    expect((body as { rule_texts?: unknown }).rule_texts).toEqual([
+      "At most 2 trades a day",
+      "After a losing trade, wait 15 minutes before the next entry",
+    ]);
     const active = await activePlan(db, wrapper, traderId);
     expect(active?.rules.map((r) => r.id)).toEqual(["cap_per_day.2", "cooldown.15"]);
     expect(active?.cycleNo).toBe(1);

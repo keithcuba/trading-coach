@@ -103,6 +103,11 @@ def test_clean_cycle_draft_passes_and_every_number_resolves(cyc):
     assert by["cycle.cmp.expectancy"].after.display in by["cycle.cmp.expectancy"].note
     assert [r.rule.id for r in cr.rules] == ["cap_per_day.2", "max_size.1"]
     assert cr.rules[0].days_kept.display == "50"
+    # the same display fields as an initial report: rule sentences, confidence names, target strings
+    assert [r.rule_text for r in cr.rules] == ["At most 2 trades a day", "Trade at most 1 contract"]
+    assert all(r.rule_text for r in rep.playbook)
+    assert all(f.confidence_label for f in rep.findings)
+    assert all(t.target_display for t in rep.next_100)
     # stored and read back as the right class
     again = load_resolved(rep.model_dump_json())
     assert isinstance(again, ResolvedCycleReport) and again == rep

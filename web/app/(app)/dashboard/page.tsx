@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { requireTrader } from "@/lib/auth";
 import { keyWrapperFromEnv } from "@/lib/crypto";
 import { activePlan, type PlanProgress } from "@/lib/plans";
-import { STATUS_TEXT, ruleText, targetLabel } from "@/lib/report-labels";
+import { STATUS_TEXT, legacyRuleText, targetLabel } from "@/lib/report-labels";
 
 export const metadata = { title: "Dashboard · Trading Coach" };
 
@@ -25,7 +25,7 @@ function Progress({ progress }: { progress: PlanProgress }) {
       <ul aria-label="Rule adherence">
         {progress.rules.map((r, i) => (
           <li key={r.rule.id ?? `${r.rule.kind}-${i}`}>
-            <strong>{ruleText(r.rule)}</strong>: kept on {r.days_kept} of {r.days_total} days ({r.decisions_kept} of{" "}
+            <strong>{r.rule_text ?? legacyRuleText(r.rule)}</strong>: kept on {r.days_kept} of {r.days_total} days ({r.decisions_kept} of{" "}
             {r.decisions_total} trades).{" "}
             {r.scope === "day" ? "Days you kept it" : "Trades that kept it"}: {r.net_kept};{" "}
             {r.scope === "day" ? "days you broke it" : "trades that broke it"}: {r.net_broken}.
@@ -85,7 +85,7 @@ export default async function DashboardPage() {
           </h2>
           <ul aria-label="Adopted rules">
             {plan.rules.map((r, i) => (
-              <li key={r.id ?? `${r.kind}-${i}`}>{ruleText(r)}</li>
+              <li key={r.id ?? `${r.kind}-${i}`}>{plan.rule_texts?.[i] ?? legacyRuleText(r)}</li>
             ))}
           </ul>
           {plan.targets.length > 0 && (

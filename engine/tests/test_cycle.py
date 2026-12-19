@@ -177,7 +177,7 @@ def test_progress_view_is_display_strings_from_tracking():
     view = progress_view(track(ds, plan))
     assert view.n_so_far == "21" and view.of == "100"
     (r,) = view.rules
-    assert r.rule.id == "cap_per_day.2"
+    assert r.rule.id == "cap_per_day.2" and r.rule_text == "At most 2 trades a day"
     assert (r.days_kept, r.days_total) == ("0", "7")
     assert r.net_kept == "$0" and r.net_broken == "+$280"
     by = {t.metric_id: t for t in view.targets}

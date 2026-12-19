@@ -31,6 +31,7 @@ export const CYCLE_REPORT = {
       {
         rule_ref: "track.rule.1",
         rule: { kind: "cap_per_day", n: 2, id: "cap_per_day.2" },
+        rule_text: "Engine: no more than 2 trades a day",
         decision: "keep",
         why: "You kept it on 40 of 50 days, and kept days netted +$410.",
         days_kept: { field_id: "track.rule.1.days_kept", display: "40" },
@@ -47,6 +48,7 @@ export const PROGRESS_VIEW = {
   rules: [
     {
       rule: { kind: "cap_per_day", n: 2, id: "cap_per_day.2" },
+      rule_text: "At most 2 trades a day",
       scope: "day",
       days_kept: "18",
       days_total: "21",

@@ -407,6 +407,7 @@ def _plan(conn: psycopg.Connection, trader_id: str, env: Envelope,
         return None
     pid, cycle_no, source, cycle_report, blob, adopted_at = row
     body = json.loads(env.open(bytes(blob), "plans", trader_id))
+    body.pop("rule_texts", None)  # the web's display sentences; not part of the engine's Plan
     plan = Plan.model_validate({**body, "adopted_at": adopted_at})
     return PlanRow(str(pid), cycle_no, source and str(source), cycle_report and str(cycle_report)), plan
 

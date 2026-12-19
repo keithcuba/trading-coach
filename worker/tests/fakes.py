@@ -64,3 +64,17 @@ class FakeClient:
         self.requests.append(deepcopy(kwargs))
         nxt = self.replies.pop(0)
         return _Stream(reply(nxt(kwargs)) if callable(nxt) else nxt)
+
+
+class StubWriterClient:
+    """Answers every call with clean_for(request): built from the request's llm_view
+    only, never a network call. Never runs out, so one instance serves a poller (the
+    web e2e suite's tests/e2e_poller.py). Passes the checker for a level-new record."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.messages = self
+
+    def stream(self, **kwargs):
+        self.requests.append(deepcopy(kwargs))
+        return _Stream(reply(clean_for(kwargs)))

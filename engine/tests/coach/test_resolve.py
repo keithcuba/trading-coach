@@ -8,6 +8,7 @@ from coach_engine.coach.resolve import (
     ResolvedStat,
     UnknownRefError,
     format_value,
+    rule_text,
     resolve,
 )
 from coach_engine.coach.schema import REF_PATTERN, DraftReport
@@ -385,3 +386,139 @@ def test_resolve_allows_abs_on_a_loss(ref, value, expected):
     fields = {**_BASE, ref: f(value, "usd")}
     assert resolve(_headline("It cost you {" + ref + "|abs}."), _result(fields)).headline == \
         f"It cost you {expected}."
+
+
+# --- display fields: targets, confidence labels, rule sentences -----------------
+# The web shows these strings as they are; the engine, never the model, writes them.
+
+def _report(*, next_100=(), playbook=(), findings=None) -> DraftReport:
+    return DraftReport.model_validate({
+        "headline": "Plain.", "where_you_stand": ["core.net"],
+        "findings": findings if findings is not None else [],
+        "playbook": list(playbook), "next_100": list(next_100), "not_sure_yet": [],
+    })
+
+
+def test_full_report_carries_display_fields():
+    fields = {
+        "core.net": f(Decimal("-1510.40"), "usd"),
+        "find.1.impact": f(Decimal("290"), "usd"),
+        "find.1.confidence.label": f("worth_testing", "text"),
+        "target.win_rate.baseline": f(Decimal("0.4172"), "pct"),
+        "target.win_rate.target": f(Decimal("0.45"), "pct"),
+    }
+    draft = _report(
+        findings=[{"finding_id": "find.1", "title": "t", "evidence": "e", "cost": "find.1.impact",
+                   "confidence_from": "find.1.confidence"}],
+        playbook=[{"rule": {"kind": "cap_per_day", "n": 2}, "why": "w", "based_on": ["find.1"]}],
+        next_100=[{"target_id": "target.win_rate", "why": "w"}],
+    )
+    out = resolve(draft, _result(fields))
+    fd = out.findings[0]
+    assert (fd.confidence, fd.confidence_label) == ("worth_testing", "Worth testing")
+    assert out.playbook[0].rule_text == "At most 2 trades a day"
+    t = out.next_100[0]
+    assert (t.baseline_display, t.target_display) == ("41.7%", "45.0%")
+
+
+@pytest.mark.parametrize("label,text", [
+    ("strong", "Strong"),
+    ("worth_testing", "Worth testing"),
+    ("too_early", "Too early to tell"),
+    ("none", "Not clear"),
+])
+def test_confidence_label(label, text):
+    out = resolve(_draft(), _result({**_BASE, "find.1.confidence.label": f(label, "text")}))
+    assert (out.findings[0].confidence, out.findings[0].confidence_label) == (label, text)
+
+
+def test_confidence_needs_its_label_field():
+    fields = {k: v for k, v in _BASE.items() if k != "find.1.confidence.label"}
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(_draft(), _result(fields))
+    assert exc.value.ref == "find.1.confidence.label"
+
+
+def test_unknown_confidence_label_value_raises():
+    with pytest.raises(ValueError, match="confidence label"):
+        resolve(_draft(), _result({**_BASE, "find.1.confidence.label": f("maybe", "text")}))
+
+
+@pytest.mark.parametrize("baseline,target,expected", [
+    # usd targets keep the usd rule: always signed, $0 unsigned, whole dollars at $100+
+    (Decimal("-12.4"), Decimal("8.1"), (f"{M}$12.40", "+$8.10")),
+    (Decimal("-0.001"), Decimal("0"), ("$0", "$0")),
+    (Decimal("-150.5"), Decimal("100.495"), (f"{M}$151", "+$100")),
+])
+def test_usd_target_display(baseline, target, expected):
+    fields = {"core.net": f(Decimal("1"), "usd"),
+              "target.expectancy.baseline": f(baseline, "usd"),
+              "target.expectancy.target": f(target, "usd")}
+    out = resolve(_report(next_100=[{"target_id": "target.expectancy", "why": ""}]), _result(fields))
+    assert (out.next_100[0].baseline_display, out.next_100[0].target_display) == expected
+
+
+def test_target_without_a_baseline():
+    # the starter goal has no baseline: the engine leaves the field out of the registry
+    fields = {"core.net": f(Decimal("1"), "usd"), "target.starter_trades.target": f(50, "count")}
+    out = resolve(_report(next_100=[{"target_id": "target.starter_trades", "why": ""}]), _result(fields))
+    assert (out.next_100[0].baseline_display, out.next_100[0].target_display) == (None, "50")
+
+
+def test_target_display_rounds_half_up():
+    fields = {"core.net": f(Decimal("1"), "usd"),
+              "target.trades_per_day.baseline": f(Decimal("3.405"), "num"),
+              "target.trades_per_day.target": f(Decimal("2"), "num")}
+    out = resolve(_report(next_100=[{"target_id": "target.trades_per_day", "why": ""}]), _result(fields))
+    assert (out.next_100[0].baseline_display, out.next_100[0].target_display) == ("3.41", "2.00")
+
+
+def test_unknown_target_raises():
+    with pytest.raises(UnknownRefError) as exc:
+        resolve(_report(next_100=[{"target_id": "target.win_rate", "why": ""}]),
+                _result({"core.net": f(Decimal("1"), "usd")}))
+    assert exc.value.ref == "target.win_rate.target"
+
+
+@pytest.mark.parametrize("rule,text", [
+    ({"kind": "cap_per_day", "n": 1}, "At most 1 trade a day"),
+    ({"kind": "cap_per_day", "n": 3}, "At most 3 trades a day"),
+    ({"kind": "daily_stop", "r_multiple": "2"}, "Stop for the day once you are down 2R"),
+    ({"kind": "daily_stop", "r_multiple": "1.50"}, "Stop for the day once you are down 1.5R"),
+    ({"kind": "skip_window", "start": "09:30", "end": "09:40"}, "No new trades from 09:30 to 09:40 ET"),
+    ({"kind": "no_size_up_after_loss"}, "Don't size up after a loss"),
+    ({"kind": "cooldown", "minutes": 1}, "After a losing trade, wait 1 minute before the next entry"),
+    ({"kind": "cooldown", "minutes": 10}, "After a losing trade, wait 10 minutes before the next entry"),
+    ({"kind": "max_size", "n": 1}, "Trade at most 1 contract"),
+    ({"kind": "max_size", "n": 2}, "Trade at most 2 contracts"),
+])
+def test_rule_text(rule, text):
+    out = resolve(_report(playbook=[{"rule": rule, "why": "", "based_on": ["find.1"]}]),
+                  _result({"core.net": f(Decimal("1"), "usd")}))
+    assert out.playbook[0].rule_text == text
+    assert rule_text(out.playbook[0].rule) == text
+
+
+def test_display_strings_hold_no_refs_and_no_ascii_minus():
+    fields = {"core.net": f(Decimal("1"), "usd"),
+              "target.expectancy.baseline": f(Decimal("-12.4"), "usd"),
+              "target.expectancy.target": f(Decimal("-1"), "usd")}
+    out = resolve(_report(next_100=[{"target_id": "target.expectancy", "why": ""}]), _result(fields))
+    assert "-" not in (out.next_100[0].baseline_display or "") + (out.next_100[0].target_display or "")
+
+
+def test_report_stored_before_display_fields_still_loads():
+    # reports stored before these fields existed are read back (a cycle's previous report)
+    old = {
+        "headline": "h", "where_you_stand": [{"field_id": "core.net", "display": "$0"}],
+        "findings": [{"finding_id": "find.1", "title": "t", "evidence": "e",
+                      "cost": {"field_id": "find.1.impact", "display": "$1"},
+                      "confidence_from": "find.1.confidence"}],
+        "playbook": [{"rule": {"kind": "max_size", "n": 1}, "why": "w", "based_on": ["find.1"]}],
+        "next_100": [{"target_id": "target.win_rate", "why": "w"}],
+        "not_sure_yet": [], "footer": "Not investment advice.",
+    }
+    r = ResolvedReport.model_validate(old)
+    assert r.findings[0].confidence_label is None and r.findings[0].confidence is None
+    assert r.playbook[0].rule_text is None
+    assert (r.next_100[0].baseline_display, r.next_100[0].target_display) == (None, None)

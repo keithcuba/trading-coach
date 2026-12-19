@@ -43,7 +43,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from coach_engine.coach.resolve import format_value
+from coach_engine.coach.resolve import format_value, rule_text
 from coach_engine.decisions import group_decisions
 from coach_engine.models import AccountInfo, Decision, Fill, Order
 from coach_engine.reconstruct import build_trades
@@ -275,6 +275,7 @@ def progress(fills: list[Fill], accounts: dict[str, AccountInfo], plan: Plan, re
 
 class RuleProgressView(BaseModel):
     rule: RuleSpec
+    rule_text: str
     scope: str
     days_kept: str
     days_total: str
@@ -315,7 +316,7 @@ def progress_view(t: Tracking) -> ProgressView:
     return ProgressView(
         n_so_far=_show(t.n_so_far, "count"), of=_show(t.of, "count"), cycle_complete=t.n_so_far >= t.of,
         rules=[RuleProgressView(
-            rule=a.rule, scope=a.scope,
+            rule=a.rule, rule_text=rule_text(a.rule), scope=a.scope,
             days_kept=_show(a.days_kept, "count"), days_total=_show(a.days_total, "count"),
             decisions_kept=_show(a.decisions_kept, "count"),
             decisions_total=_show(a.decisions_total, "count"),

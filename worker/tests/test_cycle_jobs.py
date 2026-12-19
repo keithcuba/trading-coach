@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-
 import pytest
 from coach_engine.coach.resolve import ResolvedCycleReport, load_resolved
 from coach_engine.cycle import ProgressView
@@ -45,7 +44,8 @@ def _upload(conn, tid: str, csv_text: str, name: str) -> dict:
 
 def _adopt(conn, tid: str, report_id: str | None, rules: list[dict], targets: list[dict], cycle_no: int = 1) -> str:
     """A plans row exactly as web/lib/plans.ts writes it (envelope context plans:<trader_id>)."""
-    blob = _env().seal(json.dumps({"rules": rules, "targets": targets}).encode(), "plans", tid)
+    body = {"rules": rules, "targets": targets, "rule_texts": [f"sentence {i}" for i, _ in enumerate(rules)]}
+    blob = _env().seal(json.dumps(body).encode(), "plans", tid)
     return str(conn.execute(
         "INSERT INTO plans (trader_id, cycle_no, plan_enc, source_report_id, adopted_at)"
         " VALUES (%s, %s, %s, %s, %s) RETURNING id", (tid, cycle_no, blob, report_id, ADOPTED_AT)).fetchone()[0])
@@ -100,6 +100,7 @@ def test_replay_two_uploads_then_one_cycle_review_whose_numbers_all_resolve(dsn,
     view = _progress(conn, pid, tid)
     assert view.n_so_far == "100" and view.of == "100" and view.cycle_complete
     assert [r.rule.id for r in view.rules] == ["max_size.1", "cap_per_day.2"]
+    assert [r.rule_text for r in view.rules] == ["Trade at most 1 contract", "At most 2 trades a day"]
     assert view.targets[0].metric_id == "starter_trades" and view.targets[0].of == "50"
 
     # exactly one cycle review, ready, linked from the plan
@@ -117,6 +118,7 @@ def test_replay_two_uploads_then_one_cycle_review_whose_numbers_all_resolve(dsn,
                     "cycle.cmp.rule_1", "cycle.cmp.rule_2"]
     assert all(c.verdict in ("beyond_noise", "suggestive", "within_noise", "too_early") for c in rep.cycle_review.changes)
     assert [r.rule.id for r in rep.cycle_review.rules] == ["max_size.1", "cap_per_day.2"]
+    assert [r.rule_text for r in rep.cycle_review.rules] == ["Trade at most 1 contract", "At most 2 trades a day"]
     result = json.loads(_env().open(bytes(result_enc), "reports", tid))
     assert result["cycle"]["cycle_no"] == 1 and result["registry"]["fields"]["track.cycle.n_so_far"]["value"] == 100
     # the writer got `previous` (the report the plan came from) and the cycle prompt
@@ -204,4 +206,5 @@ def test_progress_is_encrypted(dsn, conn, first_upload):
         assert needle not in plan_enc and needle not in progress_enc
     with pytest.raises(EnvelopeError):
         _env().open(progress_enc, "reports", tid)  # bound to plans:<trader_id>
+
 
