@@ -1,5 +1,5 @@
 {
-  "id": "2a723298-132f-4d72-82d7-3dbef095c176",
+  "id": "6fea01d5-1966-4108-bd43-cd7f9aa08f29",
   "prevId": "c8303e4e-0fd2-4733-8931-2ec642fe393f",
   "version": "7",
   "dialect": "postgresql",
@@ -836,6 +836,12 @@
         },
         "plan_updated_at": {
           "name": "plan_updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan_past_due_at": {
+          "name": "plan_past_due_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

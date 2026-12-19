@@ -15,12 +15,21 @@
  * replace it by activating. At the same `created` second (Stripe often stamps
  * related events alike), a cancellation of the current subscription wins.
  *
+ * Deployments: the Stripe account may serve several deployments; an event
+ * whose session/subscription metadata lacks this deployment's id is
+ * acknowledged and left alone (other_deployment), so a deployment never
+ * cancels another's subscriptions as "orphans".
+ *
  * Orphans: an activating event naming one of our trader ids (server-set
  * metadata) for which no trader row exists means the trader deleted their
  * account before the webhook arrived (or completed an open Checkout after).
  * The subscription is canceled in Stripe at once, and the customer deleted if
  * Checkout made it for that session, inside the transaction: if Stripe fails,
- * nothing is recorded and Stripe's retry tries again.
+ * nothing is recorded and Stripe's retry tries again. (Not moved after the
+ * commit: the event id would then be recorded before the cancel succeeded, so
+ * a failed cancel could never be retried, and undoing the record afterwards
+ * isn't atomic. The cost is a connection held for Stripe's retries, at most
+ * a few seconds, on a rare path.)
  */
 import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
@@ -29,18 +38,35 @@ import type { Db } from "@/db";
 import type { PlanStatus } from "@/db/enums";
 import { stripeEvents, traders, type Trader } from "@/db/schema";
 import { planFromSubscription } from "./config";
-import { NEW_CUSTOMER_KEY, type BillingCustomers } from "./customers";
+import { DEPLOYMENT_KEY, NEW_CUSTOMER_KEY, type BillingCustomers } from "./customers";
 
-/** orphan_canceled: billing ended for a deleted trader. conflict: customer already on another trader (logged). */
-export type WebhookOutcome = "processed" | "duplicate" | "ignored" | "orphan_canceled" | "conflict";
+/** other_deployment: made by another deployment on this Stripe account; nothing done, not recorded. orphan_canceled: billing ended for a deleted trader. conflict: customer already on another trader (logged). */
+export type WebhookOutcome = "processed" | "duplicate" | "ignored" | "orphan_canceled" | "conflict" | "other_deployment";
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+const HANDLED = new Set<string>([
+  "checkout.session.completed",
+  "customer.subscription.created",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+]);
 
 const idOf = (v: string | { id: string } | null | undefined): string | null =>
   typeof v === "string" ? v : (v?.id ?? null);
 const traderIdFrom = (...vals: (string | null | undefined)[]): string | null =>
   vals.find((v) => v && z.uuid().safeParse(v).success) ?? null;
 
-export async function handleStripeEvent(db: Db, event: Stripe.Event, billing: BillingCustomers): Promise<WebhookOutcome> {
+export async function handleStripeEvent(
+  db: Db,
+  event: Stripe.Event,
+  billing: BillingCustomers,
+  deploymentId: string,
+): Promise<WebhookOutcome> {
+  // Only events about this deployment's own sessions and subscriptions are acted on, orphans
+  // included. Checked first, and not recorded: the event is not this database's business.
+  if (HANDLED.has(event.type) && (event.data.object as { metadata?: Stripe.Metadata | null }).metadata?.[DEPLOYMENT_KEY] !== deploymentId) {
+    return "other_deployment";
+  }
   return db.transaction(async (tx) => {
     const [fresh] = await tx
       .insert(stripeEvents)
@@ -105,6 +131,8 @@ async function setPlan(
           stripeCustomerId: plan.customerId,
           stripeSubscriptionId: plan.subscriptionId,
           planUpdatedAt: at,
+          // Grace is counted from the transition into past_due, not from later past_due events.
+          planPastDueAt: plan.status === "past_due" ? (trader.planStatus === "past_due" ? (trader.planPastDueAt ?? at) : at) : null,
         })
         .where(eq(traders.id, trader.id)),
     );

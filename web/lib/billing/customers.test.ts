@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { StripeCustomers, unconfiguredBilling } from "./customers";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BillingNotConfiguredError, StripeCustomers, billingCustomers, unconfiguredBilling } from "./customers";
 
 const missing = () => Object.assign(new Error("No such resource"), { code: "resource_missing" });
 
@@ -93,5 +93,21 @@ describe("without Stripe settings", () => {
     await expect(unconfiguredBilling.deleteCustomer("cus_1")).rejects.toThrow(/not configured/);
     await expect(unconfiguredBilling.cancelSubscription("sub_1")).rejects.toThrow(/not configured/);
     await expect(unconfiguredBilling.closeCheckoutSession("cs_1")).rejects.toThrow(/not configured/);
+  });
+
+  it("throws a recognizable error, so the delete page can say so", async () => {
+    await expect(unconfiguredBilling.deleteCustomer("cus_1")).rejects.toBeInstanceOf(BillingNotConfiguredError);
+  });
+});
+
+describe("billingCustomers", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("needs only STRIPE_SECRET_KEY (not the price, webhook secret or deployment id)", async () => {
+    for (const k of ["STRIPE_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "BILLING_DEPLOYMENT_ID"]) vi.stubEnv(k, "");
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_not_a_real_key");
+    expect(await billingCustomers()).toBeInstanceOf(StripeCustomers);
+    vi.stubEnv("STRIPE_SECRET_KEY", "");
+    expect(await billingCustomers()).toBe(unconfiguredBilling);
   });
 });

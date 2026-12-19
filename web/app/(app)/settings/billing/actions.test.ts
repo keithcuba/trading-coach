@@ -56,8 +56,8 @@ describe("startCheckout", () => {
       mode: "subscription",
       line_items: [{ price: "price_test_fixture", quantity: 1 }],
       client_reference_id: id,
-      metadata: { trader_id: id, new_customer: "true" },
-      subscription_data: { metadata: { trader_id: id, new_customer: "true" } },
+      metadata: { trader_id: id, deployment_id: "test-deployment", new_customer: "true" },
+      subscription_data: { metadata: { trader_id: id, deployment_id: "test-deployment", new_customer: "true" } },
       success_url: "https://app.example.test/settings/billing?checkout=success",
       cancel_url: "https://app.example.test/settings/billing?checkout=canceled",
     });
@@ -91,7 +91,7 @@ describe("startCheckout", () => {
     await expect(startCheckout()).rejects.toThrow("REDIRECT https://checkout.stripe.test/c/pay/cs_test_1");
     expect(stripe.checkout.sessions.create).toHaveBeenCalledTimes(2);
     // A stored customer is reused, so it isn't marked as made by Checkout.
-    expect(stripe.checkout.sessions.create.mock.calls[1][0].metadata).toEqual({ trader_id: current.trader!.id });
+    expect(stripe.checkout.sessions.create.mock.calls[1][0].metadata).toEqual({ trader_id: current.trader!.id, deployment_id: "test-deployment" });
   });
 
   it("reuses the trader's Stripe customer", async () => {

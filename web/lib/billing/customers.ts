@@ -6,7 +6,7 @@
  * retried.
  */
 import type Stripe from "stripe";
-import { stripeConfig } from "./config";
+import { stripeKeyConfig } from "./config";
 
 /**
  * Set on Checkout sessions (and their subscriptions) when Checkout makes the
@@ -14,6 +14,17 @@ import { stripeConfig } from "./config";
  * so it is ours to delete if the trader is gone.
  */
 export const NEW_CUSTOMER_KEY = "new_customer";
+
+/** Set on every Checkout session and subscription: BILLING_DEPLOYMENT_ID of the deployment that made it. */
+export const DEPLOYMENT_KEY = "deployment_id";
+
+/** Stripe can't be used at all (no secret key): nothing can be ended there. */
+export class BillingNotConfiguredError extends Error {
+  constructor() {
+    super("Stripe is not configured; can't end the trader's billing");
+    this.name = "BillingNotConfiguredError";
+  }
+}
 
 export interface BillingCustomers {
   /** Delete the Stripe customer. Must succeed (or throw) for one that no longer exists too. */
@@ -89,7 +100,8 @@ export class StripeCustomers implements BillingCustomers {
  * if the keys were removed after traders started subscribing.
  */
 export async function billingCustomers(): Promise<BillingCustomers> {
-  const cfg = stripeConfig();
+  // Only the API key: a deployment missing just the price or the deployment id can still end billing.
+  const cfg = stripeKeyConfig();
   if (cfg) {
     const { getStripe } = await import("./stripe");
     return new StripeCustomers(getStripe(cfg));
@@ -98,7 +110,7 @@ export async function billingCustomers(): Promise<BillingCustomers> {
 }
 
 const notConfigured = async () => {
-  throw new Error("Stripe is not configured; can't end the trader's billing");
+  throw new BillingNotConfiguredError();
 };
 export const unconfiguredBilling: BillingCustomers = {
   deleteCustomer: notConfigured,

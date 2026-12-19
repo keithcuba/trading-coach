@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
-import { stripeEvent } from "@/test/stripe-fixtures";
+import { TEST_DEPLOYMENT_ID, stripeEvent } from "@/test/stripe-fixtures";
 import type { BillingCustomers } from "./customers";
 import { handleStripeEvent as handle } from "./webhook";
 
@@ -22,7 +22,7 @@ const uid = () => crypto.randomUUID().replaceAll("-", "");
 let ids: { cus: string; sub: string };
 // Stripe mocked: only orphans (deleted traders) call it.
 let billing: { [K in keyof BillingCustomers]: ReturnType<typeof vi.fn> };
-const handleStripeEvent = (d: Db, e: Parameters<typeof handle>[1]) => handle(d, e, billing as unknown as BillingCustomers);
+const handleStripeEvent = (d: Db, e: Parameters<typeof handle>[1]) => handle(d, e, billing as unknown as BillingCustomers, TEST_DEPLOYMENT_ID);
 beforeEach(async () => {
   billing = {
     deleteCustomer: vi.fn().mockResolvedValue(undefined),
@@ -108,11 +108,11 @@ describe("stripe webhook events", () => {
     expect(
       await handleStripeEvent(
         db,
-        ev("checkout.session.completed", { object: { client_reference_id: crypto.randomUUID(), metadata: {} } }),
+        ev("checkout.session.completed", { object: { client_reference_id: crypto.randomUUID(), metadata: { deployment_id: TEST_DEPLOYMENT_ID } } }),
       ),
     ).toBe("orphan_canceled"); // an id of ours with no row: see the orphan tests
     expect(
-      await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: "not-a-uuid", metadata: {} } })),
+      await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: "not-a-uuid", metadata: { deployment_id: TEST_DEPLOYMENT_ID } } })),
     ).toBe("ignored");
     const other = { ...ev("checkout.session.completed"), type: "invoice.paid" } as unknown as Parameters<typeof handleStripeEvent>[1];
     expect(await handleStripeEvent(db, other)).toBe("ignored");
@@ -160,7 +160,7 @@ describe("stripe webhook events for a trader who deleted their account (orphans)
 
   it("checkout completed after the trader was deleted: cancels the subscription and deletes the customer Checkout made", async () => {
     await goneTrader();
-    const e = ev("checkout.session.completed", { object: { metadata: { trader_id: trader.id, new_customer: "true" } } });
+    const e = ev("checkout.session.completed", { object: { metadata: { trader_id: trader.id, deployment_id: TEST_DEPLOYMENT_ID, new_customer: "true" } } });
     expect(await handleStripeEvent(db, e)).toBe("orphan_canceled");
     expect(billing.cancelSubscription).toHaveBeenCalledWith(ids.sub);
     expect(billing.deleteCustomer).toHaveBeenCalledWith(ids.cus);
@@ -180,7 +180,7 @@ describe("stripe webhook events for a trader who deleted their account (orphans)
   it("an active subscription event for a deleted trader cancels it (created and updated)", async () => {
     await goneTrader();
     const created = {
-      ...ev("customer.subscription.updated", { object: { status: "active", metadata: { trader_id: trader.id, new_customer: "true" } } }),
+      ...ev("customer.subscription.updated", { object: { status: "active", metadata: { trader_id: trader.id, deployment_id: TEST_DEPLOYMENT_ID, new_customer: "true" } } }),
       type: "customer.subscription.created",
     } as Parameters<typeof handle>[1];
     expect(await handleStripeEvent(db, created)).toBe("orphan_canceled");
@@ -203,11 +203,61 @@ describe("stripe webhook events for a trader who deleted their account (orphans)
   it("events naming no trader id of ours stay ignored, with no Stripe calls", async () => {
     await goneTrader();
     expect(
-      await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: null, metadata: {} } })),
+      await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: null, metadata: { deployment_id: TEST_DEPLOYMENT_ID } } })),
     ).toBe("ignored");
     expect(
-      await handleStripeEvent(db, ev("customer.subscription.updated", { object: { status: "active", metadata: {} } })),
+      await handleStripeEvent(db, ev("customer.subscription.updated", { object: { status: "active", metadata: { deployment_id: TEST_DEPLOYMENT_ID } } })),
     ).toBe("ignored");
     expect(billing.cancelSubscription).not.toHaveBeenCalled();
+  });
+});
+
+describe("other deployments on the same Stripe account", () => {
+  const recorded = async (id: string) =>
+    (await db.$client.query("SELECT count(*)::int AS n FROM stripe_events WHERE id = $1", [id])).rows[0].n;
+  const foreign = [
+    ["another deployment's id", { deployment_id: "staging" }],
+    ["no deployment id", {}],
+  ] as const;
+
+  for (const [label, extra] of foreign) {
+    it(`does nothing for an event with ${label}, even for a trader with no row (no orphan cancel)`, async () => {
+      const meta = { trader_id: trader.id, ...extra };
+      const e = ev("checkout.session.completed", { object: { metadata: meta } });
+      expect(await handleStripeEvent(db, e)).toBe("other_deployment");
+      expect((await reload()).planStatus).toBe("free");
+      expect(await recorded(e.id)).toBe(0);
+      const sub = ev("customer.subscription.updated", { object: { status: "active", metadata: meta } });
+      expect(await handleStripeEvent(db, sub)).toBe("other_deployment");
+      await db.delete(s.traders).where(eq(s.traders.id, trader.id));
+      expect(await handleStripeEvent(db, e)).toBe("other_deployment");
+      expect(await handleStripeEvent(db, sub)).toBe("other_deployment");
+      const ended = ev("customer.subscription.deleted", { object: { metadata: meta } });
+      expect(await handleStripeEvent(db, ended)).toBe("other_deployment");
+      expect(billing.cancelSubscription).not.toHaveBeenCalled();
+      expect(billing.deleteCustomer).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe("past_due grace anchor (plan_past_due_at)", () => {
+  it("is set when the plan first becomes past_due and kept by later past_due events", async () => {
+    await handleStripeEvent(db, ev("checkout.session.completed", { created: 1797800000 }));
+    expect((await reload()).planPastDueAt).toBeNull();
+    await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797900000 })); // fixture: past_due
+    expect((await reload()).planPastDueAt?.getTime()).toBe(1797900000 * 1000);
+    await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797950000 }));
+    const t = await reload();
+    expect(t.planStatus).toBe("past_due");
+    expect(t.planUpdatedAt?.getTime()).toBe(1797950000 * 1000);
+    expect(t.planPastDueAt?.getTime()).toBe(1797900000 * 1000);
+  });
+
+  it("is cleared on recovery, and set afresh by the next transition", async () => {
+    await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797900000 }));
+    await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797910000, object: { status: "active" } }));
+    expect((await reload()).planPastDueAt).toBeNull();
+    await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797920000 }));
+    expect((await reload()).planPastDueAt?.getTime()).toBe(1797920000 * 1000);
   });
 });

@@ -366,7 +366,7 @@ describe("analyzeUpload", () => {
 });
 
 describe("subscription gate (Stripe configured)", () => {
-  const stripeEnv = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x" };
+  const stripeEnv = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x", BILLING_DEPLOYMENT_ID: "test" };
   beforeEach(() => {
     for (const [k, v] of Object.entries(stripeEnv)) vi.stubEnv(k, v);
   });

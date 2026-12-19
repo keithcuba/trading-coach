@@ -83,6 +83,12 @@ export const traders = pgTable(
     /** `created` of the Stripe event that last set the plan; older events are ignored (Stripe doesn't order deliveries). */
     planUpdatedAt: timestamp("plan_updated_at", { withTimezone: true }),
     /**
+     * `created` of the event that moved the plan into past_due; set only on that
+     * transition (not by later past_due events), null otherwise. The past_due
+     * grace period is counted from here.
+     */
+    planPastDueAt: timestamp("plan_past_due_at", { withTimezone: true }),
+    /**
      * The trader's latest Checkout session: reused while it is open (no second
      * subscription from a second tab), and closed by delete-all so it can't be
      * completed after the account is gone.

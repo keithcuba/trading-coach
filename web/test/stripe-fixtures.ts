@@ -7,10 +7,12 @@ import path from "node:path";
 import Stripe from "stripe";
 
 export const TEST_WEBHOOK_SECRET = "whsec_test_not_a_real_secret";
+export const TEST_DEPLOYMENT_ID = "test-deployment";
 export const TEST_STRIPE_ENV = {
   STRIPE_SECRET_KEY: "sk_test_not_a_real_key",
   STRIPE_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
   STRIPE_PRICE_ID: "price_test_fixture",
+  BILLING_DEPLOYMENT_ID: TEST_DEPLOYMENT_ID,
 };
 
 export type FixtureName = "checkout.session.completed" | "customer.subscription.updated" | "customer.subscription.deleted";
@@ -24,7 +26,7 @@ export function stripeEvent(
   over: { id?: string; created?: number; object?: Json } = {},
 ): Stripe.Event {
   const raw = readFileSync(path.join(import.meta.dirname, "fixtures", "stripe", `${name}.json`), "utf8");
-  const event = JSON.parse(raw.replaceAll("__TRADER_ID__", traderId)) as Json & { data: { object: Json } };
+  const event = JSON.parse(raw.replaceAll("__TRADER_ID__", traderId).replaceAll("__DEPLOYMENT_ID__", TEST_DEPLOYMENT_ID)) as Json & { data: { object: Json } };
   if (over.id) event.id = over.id;
   if (over.created) event.created = over.created;
   if (over.object) event.data.object = { ...event.data.object, ...over.object };

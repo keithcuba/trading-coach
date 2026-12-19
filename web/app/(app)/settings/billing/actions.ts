@@ -7,7 +7,7 @@ import { getDb } from "@/db";
 import { traders } from "@/db/schema";
 import { requireTrader } from "@/lib/auth";
 import { stripeConfig } from "@/lib/billing/config";
-import { NEW_CUSTOMER_KEY } from "@/lib/billing/customers";
+import { DEPLOYMENT_KEY, NEW_CUSTOMER_KEY } from "@/lib/billing/customers";
 import { getStripe } from "@/lib/billing/stripe";
 import { appOrigin } from "@/lib/pdf";
 
@@ -45,7 +45,7 @@ export async function startCheckout(): Promise<BillingState> {
       url = previous.url;
     } else {
       const newCustomer = !trader.stripeCustomerId;
-      const marks = { trader_id: trader.id, ...(newCustomer ? { [NEW_CUSTOMER_KEY]: "true" } : {}) };
+      const marks = { trader_id: trader.id, [DEPLOYMENT_KEY]: cfg.deploymentId, ...(newCustomer ? { [NEW_CUSTOMER_KEY]: "true" } : {}) };
       const session = await stripe.checkout.sessions.create({
         mode: "subscription",
         line_items: [{ price: cfg.priceId, quantity: 1 }],

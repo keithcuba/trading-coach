@@ -6,17 +6,23 @@ import {
   missingStripeVars,
   planFromSubscription,
   stripeConfig,
+  stripeKeyConfig,
   stripeWebhookConfig,
 } from "./config";
 
-const full = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x" };
+const full = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x", BILLING_DEPLOYMENT_ID: "prod" };
 
 describe("stripe config", () => {
   it("is read only from env and needs all three values", () => {
-    expect(stripeConfig(full)).toEqual({ secretKey: "sk_test_x", webhookSecret: "whsec_x", priceId: "price_x" });
+    expect(stripeConfig(full)).toEqual({ secretKey: "sk_test_x", webhookSecret: "whsec_x", priceId: "price_x", deploymentId: "prod" });
     expect(stripeConfig({})).toBeNull();
     expect(stripeConfig({ ...full, STRIPE_PRICE_ID: "" })).toBeNull();
-    expect(missingStripeVars({ STRIPE_SECRET_KEY: "sk_test_x" })).toEqual(["STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_ID"]);
+    expect(stripeConfig({ ...full, BILLING_DEPLOYMENT_ID: "" })).toBeNull();
+    expect(missingStripeVars({ STRIPE_SECRET_KEY: "sk_test_x" })).toEqual([
+      "STRIPE_WEBHOOK_SECRET",
+      "STRIPE_PRICE_ID",
+      "BILLING_DEPLOYMENT_ID",
+    ]);
     expect(missingStripeVars(full)).toEqual([]);
   });
 
@@ -40,12 +46,23 @@ describe("stripe config", () => {
   it("blocks past_due at once: the grace period is a named constant, 0 for now", () => {
     expect(PAST_DUE_GRACE_MS).toBe(0);
     const justNow = new Date();
-    expect(canAnalyze({ planStatus: "past_due", planUpdatedAt: justNow }, full, justNow)).toBe(false);
+    expect(canAnalyze({ planStatus: "past_due", planPastDueAt: justNow }, full, justNow)).toBe(false);
   });
 
   it("the webhook needs only the API key and signing secret", () => {
-    expect(stripeWebhookConfig({ ...full, STRIPE_PRICE_ID: "" })).toEqual({ secretKey: "sk_test_x", webhookSecret: "whsec_x" });
+    expect(stripeWebhookConfig({ ...full, STRIPE_PRICE_ID: "" })).toEqual({
+      secretKey: "sk_test_x",
+      webhookSecret: "whsec_x",
+      deploymentId: "prod",
+    });
     expect(stripeWebhookConfig({ STRIPE_SECRET_KEY: "sk_test_x" })).toBeNull();
+    // Without a deployment id it can't tell its own events from another deployment's.
+    expect(stripeWebhookConfig({ ...full, BILLING_DEPLOYMENT_ID: "" })).toBeNull();
+  });
+
+  it("ending billing (delete-all) needs only the API key", () => {
+    expect(stripeKeyConfig({ STRIPE_SECRET_KEY: "sk_test_x" })).toEqual({ secretKey: "sk_test_x" });
+    expect(stripeKeyConfig({ ...full, STRIPE_SECRET_KEY: "" })).toBeNull();
   });
 
   it("maps Stripe subscription statuses to plan statuses", () => {

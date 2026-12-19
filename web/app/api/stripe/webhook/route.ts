@@ -34,7 +34,7 @@ export async function POST(req: Request) {
     return text("Invalid signature", 400);
   }
   try {
-    const outcome = await handleStripeEvent(getDb(), event, new StripeCustomers(stripe));
+    const outcome = await handleStripeEvent(getDb(), event, new StripeCustomers(stripe), cfg.deploymentId);
     return Response.json({ received: true, outcome });
   } catch (e) {
     // Nothing was recorded (one transaction), so Stripe's retry applies it.

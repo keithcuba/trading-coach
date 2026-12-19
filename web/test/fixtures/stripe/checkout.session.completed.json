@@ -16,7 +16,7 @@
       "currency": "usd",
       "customer": "cus_fixture01",
       "livemode": false,
-      "metadata": { "trader_id": "__TRADER_ID__" },
+      "metadata": { "trader_id": "__TRADER_ID__", "deployment_id": "__DEPLOYMENT_ID__" },
       "mode": "subscription",
       "payment_status": "paid",
       "status": "complete",
