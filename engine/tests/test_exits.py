@@ -1,6 +1,7 @@
 """Exit classification and the exit_at_plan process rule (founder ruling: time held
 follows the stop loss and the profit target, never a clock). Synthetic data only:
-the Tradovate-shaped fixtures exits_tradovate_*.csv are made up."""
+the Tradovate-layout fixtures exits_tradovate_*.csv are made up (the orders file
+mirrors the real Tradovate Orders export's columns, with invented values)."""
 
 import json
 from datetime import datetime, timedelta
@@ -18,7 +19,7 @@ from coach_engine.cycle import _kept, progress, progress_view
 from coach_engine.decisions import group_decisions
 from coach_engine.exits import FLATTEN_WINDOW, classify_exits, exit_stats
 from coach_engine.models import Fill, Order
-from coach_engine.parsers.orders import OrderColumnMap, parse_orders
+from coach_engine.parsers.orders import parse_tradovate_orders
 from coach_engine.parsers.tradovate import TradovateParser
 from coach_engine.reconstruct import build_trades
 from coach_engine.result import EngineResult, analyze
@@ -62,9 +63,9 @@ def classify(fills, orders):
 @pytest.fixture(scope="module")
 def fx():
     fills = TradovateParser().parse(FIX / "exits_tradovate_fills.csv", "UTC").fills
-    cmap = OrderColumnMap(**json.loads((FIX / "exits_tradovate_orders_map.json").read_text()))
-    orders = parse_orders(FIX / "exits_tradovate_orders.csv", cmap, None)
-    assert not orders.unreadable_rows
+    orders = parse_tradovate_orders(FIX / "exits_tradovate_orders.csv", None, fills)
+    assert not orders.unreadable_rows and not orders.warnings
+    assert orders.source_tz == "Etc/GMT+5"
     return fills, orders.orders
 
 
@@ -112,8 +113,7 @@ def test_fixture_exit_fields(fx):
 def test_cli_with_orders_writes_exits(tmp_path):
     out = tmp_path / "r.json"
     assert main(["analyze", str(FIX / "exits_tradovate_fills.csv"), "--platform", "tradovate",
-                 "--orders", str(FIX / "exits_tradovate_orders.csv"),
-                 "--orders-map", str(FIX / "exits_tradovate_orders_map.json"), "-o", str(out)]) == 0
+                 "--orders", str(FIX / "exits_tradovate_orders.csv"), "-o", str(out)]) == 0
     data = json.loads(out.read_text())
     assert data["exits"]["n_classified"] == 6
     assert data["process"][0]["ref"] == "process.exit_at_plan"

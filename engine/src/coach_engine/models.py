@@ -101,7 +101,9 @@ class Order(BaseModel):
     A row is one stop price in force from `placed_ts`: a stop the trader moved shows
     up as another row (a cancel/replace order, or a modify row with the same
     order_id) placed when the new price took effect. `stop_price` is set for every
-    stop type. Times are tz-aware ET.
+    stop type. Times are tz-aware ET. cancelled_ts None on a cancelled order means its
+    cancel time is unknown (a Tradovate Orders export has no cancel-time column): true_r
+    then never counts it as working at the exit.
     """
 
     account: str
@@ -111,11 +113,16 @@ class Order(BaseModel):
     side: Literal["B", "S"]
     type: OrderType
     stop_price: Decimal | None = None
+    limit_price: Decimal | None = None
     status: OrderStatus | None = None
     placed_ts: datetime
     cancelled_ts: datetime | None = None
     filled_ts: datetime | None = None
     order_id: str | None = None
+    # True: the row is the order's final state after modifies the export does not list
+    # (a Tradovate Orders row whose lastCommandId is not its own id), so stop_price is
+    # where the stop ended, not where it started (true_r does not take R from it).
+    modified: bool = False
 
 
 class AccountInfo(BaseModel):

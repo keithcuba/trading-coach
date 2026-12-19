@@ -20,7 +20,7 @@ from coach_engine.ingest import dedupe
 from coach_engine.models import STOP_TYPES, Fill, Order
 from coach_engine.parsers.base import PARSERS, ColumnMap, ParseResult, detect
 from coach_engine.parsers.mapped import parse_mapped
-from coach_engine.parsers.orders import TRADOVATE_UTC_COLUMN, OrderColumnMap, parse_orders
+from coach_engine.parsers.orders import TRADOVATE_ORDERS_SIGNATURE, parse_tradovate_orders
 from coach_engine.timeutil import ET, tz_cluster_warning
 
 log = logging.getLogger("worker.parsing")
@@ -149,23 +149,10 @@ def parse_uploads(files: list[tuple[str, Path]], platform: str, source_tz: str |
 
 # --- order-history exports (optional, beside the fills) ------------------------
 
-# A Tradovate orders export, the one order format the upload takes: its header has
-# `_timestamp` (UTC, as in the fills export; engine parsers/orders.py reads placed
-# times from it) and these columns. Status, Order ID, Fill Time and Cancelled Time
-# are used when present.
-ORDER_REQUIRED = {"account": "Account", "symbol": "Contract", "side": "B/S", "type": "Type",
-                  "stop_price": "Stop Price"}
-ORDER_OPTIONAL = {"status": "Status", "order_id": "Order ID", "filled": "Fill Time",
-                  "cancelled": "Cancelled Time"}
-# the formats Fill Time / Cancelled Time are tried in (read as UTC, like _timestamp)
-ORDER_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%m/%d/%Y %H:%M:%S",
-                      "%m/%d/%Y %H:%M:%S.%f", "%m/%d/%Y %I:%M:%S %p")
-ORDER_SIDES = {"Buy": "B", "Sell": "S"}
-ORDER_TYPES = {"Market": "market", "Limit": "limit", "Stop": "stop", "StopLimit": "stop_limit",
-               "Stop Limit": "stop_limit", "TrailingStop": "trailing_stop", "Trailing Stop": "trailing_stop",
-               "TrailingStopLimit": "trailing_stop", "MIT": "other"}
-ORDER_STATUSES = {"Filled": "filled", "Canceled": "cancelled", "Cancelled": "cancelled",
-                  "Working": "working", "Rejected": "rejected"}
+# A Tradovate Orders export (the platform's own layout, engine parsers/orders.py
+# parse_tradovate_orders), the one order format the upload takes, recognised by its
+# header (TRADOVATE_ORDERS_SIGNATURE). Its local times are placed in a zone found from
+# the fills uploaded with it (joined by order id), else fixed UTC-5.
 
 
 @dataclass
@@ -174,49 +161,25 @@ class ParsedOrders:
     orders: list[Order]
     unreadable_rows: list[int] = field(default_factory=list)
     warnings: list[dict] = field(default_factory=list)  # [{"message", "file"}]
+    source_tz: str | None = None  # the zone the order times were read in
 
     def summary(self) -> dict:
         return {"file": self.file, "n_orders": len(self.orders),
                 "n_stop_orders": sum(1 for o in self.orders if o.type in STOP_TYPES),
                 "accounts": sorted({o.account for o in self.orders}),
-                "unreadable_rows": self.unreadable_rows,
+                "unreadable_rows": self.unreadable_rows, "source_tz": self.source_tz,
                 "warnings": [w["message"] for w in self.warnings]}
 
 
-def _time_format(path: Path, col: str) -> str:
-    """The first ORDER_TIME_FORMATS entry that reads the first non-blank value of col
-    (each time column is sniffed on its own: Fill Time and Cancelled Time may differ)."""
-    with path.open(newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            raw = (row.get(col) or "").strip()
-            if not raw:
-                continue
-            for fmt in ORDER_TIME_FORMATS:
-                try:
-                    datetime.strptime(raw, fmt)
-                    return fmt
-                except ValueError:
-                    pass
-            return ORDER_TIME_FORMATS[0]  # unreadable: its rows count as unreadable
-    return ORDER_TIME_FORMATS[0]
-
-
-def parse_orders_upload(name: str, path: Path) -> ParsedOrders:
-    """Parse an orders export (display name, path). Raises BadInput for a file that
-    isn't a Tradovate orders export or holds no readable order."""
+def parse_orders_upload(name: str, path: Path, fills: list[Fill] | None = None) -> ParsedOrders:
+    """Parse an orders export (display name, path), with the fills uploaded beside it
+    (to find its time zone). Raises BadInput for a file that isn't a Tradovate Orders
+    export or holds no readable order."""
     header = _header(name, path)
-    if TRADOVATE_UTC_COLUMN not in header or any(c not in header for c in ORDER_REQUIRED.values()):
+    if any(c not in header for c in TRADOVATE_ORDERS_SIGNATURE):
         raise BadInput(f"{name}: not a Tradovate orders export")
-    optional = {k: c for k, c in ORDER_OPTIONAL.items() if c in header}
-    formats = {f"{k}_format": _time_format(path, c) for k, c in optional.items() if k in ("filled", "cancelled")}
-    cmap = OrderColumnMap(
-        **ORDER_REQUIRED, **optional, **formats,
-        placed=TRADOVATE_UTC_COLUMN,  # the engine reads placed from _timestamp in a Tradovate export
-        timestamp_format=ORDER_TIME_FORMATS[0],  # placed comes from _timestamp; each time column has its own
-        side_values=ORDER_SIDES, type_values=ORDER_TYPES,  # type: ignore[arg-type]
-        status_values=ORDER_STATUSES)  # type: ignore[arg-type]
     try:
-        res = parse_orders(path, cmap, None)  # None: UTC, the zone a Tradovate export states
+        res = parse_tradovate_orders(path, None, fills)
     except UnicodeDecodeError:
         raise BadInput(f"{name}: not UTF-8 text") from None
     except csv.Error:
@@ -229,7 +192,8 @@ def parse_orders_upload(name: str, path: Path) -> ParsedOrders:
     if not res.orders:
         raise BadInput(f"{name}: no readable orders")
     return ParsedOrders(file=name, orders=res.orders, unreadable_rows=res.unreadable_rows,
-                        warnings=[{"message": w, "file": name} for w in res.warnings])
+                        warnings=[{"message": w, "file": name} for w in res.warnings],
+                        source_tz=res.source_tz)
 
 
 def _order_state(rows: list[Order]) -> tuple[bool, datetime, int]:

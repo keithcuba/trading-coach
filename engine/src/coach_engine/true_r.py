@@ -32,6 +32,16 @@ it filters a fat-fingered stop cancelled at once; a trader who widened and then 
 naked carried more risk than R shows). A stop pulled outright still sets R when it was
 the initial stop.
 
+Unknown end (a cancelled order with no cancel time, as every cancelled row of a
+Tradovate Orders export is; or a filled one with no fill time): it may have been
+pulled at any moment, so it is taken as in force from its placement (it can be the
+stop working at entry, or the first stop placed after it), but never as still working
+at the exit, so it can't win the M3 preference or widen R. That errs toward the
+smaller, earlier R only where the history says nothing more; it never makes R larger
+than a stop seen to be in force. A row marked modified (the export shows only the
+order's final state after modifies it doesn't list) never sets R: its stop price is
+where the stop ended, not where it started; the trade stays unmatched instead.
+
 Known limitations:
 - A flip (long to short in one fill) never matches a bracket placed with the flip
   order: the previous trade's exit equals the new entry, so the bracket reads as placed
@@ -84,7 +94,13 @@ def has_usable_stop(orders: Sequence[Order]) -> bool:
 @dataclass(frozen=True)
 class _Row:
     order: Order
-    end: datetime | None  # when this stop price stopped being in force; None: never seen to
+    end: datetime | None  # when this stop price stopped being in force; None: not known
+
+    @property
+    def ended_unseen(self) -> bool:
+        """Cancelled or filled, at a time the history doesn't give (a Tradovate Orders
+        export has no cancel time): see the module docstring's unknown-end rule."""
+        return self.end is None and self.order.status in ("cancelled", "filled")
 
     @property
     def placed(self) -> datetime:
@@ -145,8 +161,11 @@ def _protective(t: Trade, rows: Sequence[_Row], prev_exit: datetime | None) -> _
         if id(r) not in carried:
             carried[id(r)] = False  # guards a cycle of same-time rows
             end = r.end
-            carried[id(r)] = end is None or end >= t.exit_ts - SLACK or any(
-                abs(n.placed - end) <= SLACK and n.placed > r.placed and to_exit(n) for n in mine)
+            if end is None:
+                carried[id(r)] = not r.ended_unseen  # working (or no status): still in force
+            else:
+                carried[id(r)] = end >= t.exit_ts - SLACK or any(
+                    abs(n.placed - end) <= SLACK and n.placed > r.placed and to_exit(n) for n in mine)
         return carried[id(r)]
 
     at_entry = [r for r in mine if r.placed <= t.entry_ts
@@ -177,7 +196,7 @@ def match_stops(trades: Sequence[Trade], orders: Sequence[Order]) -> list[Trade]
         key = (t.account, t.root)
         prev = max((x for x in exits[key] if x <= t.entry_ts), default=None)
         r = _protective(t, by_key.get(key, []), prev)
-        if r is None or r.order.stop_price is None:
+        if r is None or r.order.stop_price is None or r.order.modified:
             out.append(t)
             continue
         per_contract = _distance(t, r) * CONTRACT_SPECS[t.root].point_value

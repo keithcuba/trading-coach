@@ -181,7 +181,7 @@ describe("previewUpload", () => {
 });
 
 describe("the orders export", () => {
-  const orders = (name = "orders.csv", body = "_timestamp,Account\n") => new File([body], name, { type: "text/csv" });
+  const orders = (name = "orders.csv", body = "orderId,Account,Order ID\n") => new File([body], name, { type: "text/csv" });
   const withOrders = (fields: Record<string, string>, o: File) => {
     const fd = form(fields);
     fd.set("orders", o);

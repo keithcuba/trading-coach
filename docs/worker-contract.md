@@ -105,13 +105,17 @@ hmac.new(fingerprint_key, fill_fingerprint(f).encode(), hashlib.sha256).hexdiges
 The optional orders export (an order history) uploaded beside the fills. The web sends it as
 the multipart part `orders` (one file, counted toward the fills' file cap, same size cap) to
 `/preview` (answer key `orders`: `{file, n_orders, n_stop_orders, accounts, unreadable_rows,
-warnings}`, or null without one) and `/analyze` (answer key `n_orders`: rows stored). `/analyze` parses it
-(`worker/parsing.py` `parse_orders_upload`: a **Tradovate orders export** only, recognised by
-its header: `_timestamp`, `Account`, `Contract`, `B/S`, `Type`, `Stop Price`; `Status`,
-`Order ID`, `Fill Time`, `Cancelled Time` are used when present). Times are **UTC**: the engine
-(`coach_engine.parsers.orders`) reads each order's placed time from `_timestamp`, and the other
-time columns as UTC, whatever the upload's `source_tz`; `Fill Time` and `Cancelled Time` each
-get their own format, sniffed from the column's first non-blank value. A file that isn't such an export, or
+source_tz, warnings}`, or null without one) and `/analyze` (answer key `n_orders`: rows stored). `/analyze` parses it
+(`worker/parsing.py` `parse_orders_upload`: a **Tradovate Orders export** only, the platform's own
+layout, recognised by its header: `orderId`, `Order ID`, `Account`, `B/S`, `Contract`, `Type`,
+`Status`, `Timestamp`, `Fill Time`, `Stop Price`; engine `coach_engine.parsers.orders`
+`parse_tradovate_orders`). One row per order in its final state: placed = `Timestamp`, filled =
+`Fill Time`, stop / limit price from `decimalStop` / `decimalLimit` (else `Stop Price` / `Limit
+Price`); the export has **no cancel time** (a cancelled order's end is unknown: see engine
+`true_r`). Its times are on Tradovate's local display clock, not UTC: the zone is the one that
+puts its filled orders' `Fill Time` on their fills' UTC `_timestamp` (joined by order id, at least
+90% within 2 s; fixed UTC-5 in the real export checked, all year), else fixed UTC-5 with an upload
+warning; `source_tz` in the preview says which zone was used. A file that isn't such an export, or
 holds no readable order, is a 422 (`[orders] <file>: not a Tradovate orders export` / `[orders] <file>:
 no readable orders`) and nothing is stored. Every 422 detail about the orders file (these, `not UTF-8
 text`, `larger than N MB`, ...) starts with `[orders] `, so a fills file of the same name is never

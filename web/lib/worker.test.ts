@@ -155,7 +155,7 @@ describe("analyzeFiles", () => {
       platform: "tradovate", files: [], n_fills: 9, n_orders: 12, warnings: [],
     };
     const f = fakeFetch(200, queued);
-    const orders = new File(["_timestamp\n"], "orders.csv", { type: "text/csv" });
+    const orders = new File(["orderId,Order ID\n"], "orders.csv", { type: "text/csv" });
     expect(await analyzeFiles(uploadId, [file()], { orders }, cfg(f))).toEqual(queued);
     const body = f.mock.calls[0][1]?.body as FormData;
     expect(body.getAll("files")).toHaveLength(1);

@@ -80,7 +80,8 @@ def test_preview_reads_the_orders_export(synth):
     body = r.json()
     assert body["n_fills"] == 40
     assert body["orders"] == {"file": "orders.csv", "n_orders": 66, "n_stop_orders": 20,
-                              "accounts": [EXIT_ACCOUNT], "unreadable_rows": [], "warnings": []}
+                              "accounts": [EXIT_ACCOUNT], "unreadable_rows": [], "source_tz": "Etc/GMT+5",
+                              "warnings": []}
 
 
 def test_preview_without_orders_says_null(synth):
@@ -177,24 +178,34 @@ def test_unreadable_order_rows_are_warned_by_count(dsn, conn, synth):
     assert not any("NOPE" in w for w in out["warnings"])
 
 
-def test_fill_and_cancel_times_get_their_own_formats(synth):
-    """Fill Time in one format, Cancelled Time in another: both columns read."""
-    import csv
-    import io
+def test_orders_zone_comes_from_the_fills(synth):
+    """The export's local clock is found by joining filled orders to their fills by order
+    id: fixed UTC-5 here (an hour behind ET in September). Without fills that join, it
+    is still read as UTC-5, with a warning."""
     from datetime import datetime
-    (_, orders), _ = synth
-    rows = list(csv.reader(io.StringIO(orders)))
-    head, body = rows[0], rows[1:]
-    c = head.index("Cancelled Time")
-    for r in body:
-        if r[c]:
-            r[c] = datetime.strptime(r[c], "%Y-%m-%d %H:%M:%S.%f").strftime("%m/%d/%Y %I:%M:%S %p")  # noqa: DTZ007 - a format change only
-    buf = io.StringIO()
-    csv.writer(buf, lineterminator="\n").writerows([head, *body])
-    res = parse_orders_upload("o.csv", _tmp(buf.getvalue()))
-    assert not res.unreadable_rows and len(res.orders) == 66
-    assert sum(o.cancelled_ts is not None for o in res.orders) > 0
-    assert sum(o.filled_ts is not None for o in res.orders) > 0
+
+    from coach_engine.timeutil import ET
+    (fills, orders), _ = synth
+    path = _tmp(orders)
+    parsed = parse_uploads([("fills.csv", _tmp(fills))], "auto", None, None)
+    res = parse_orders_upload("o.csv", path, parsed.fills)
+    assert res.source_tz == "Etc/GMT+5" and res.warnings == []
+    first = res.orders[0]
+    assert first.placed_ts == first.filled_ts == datetime(2026, 9, 1, 9, 35, tzinfo=ET)
+    assert all(o.cancelled_ts is None for o in res.orders)  # the export has no cancel time
+    alone = parse_orders_upload("o.csv", path)
+    assert alone.source_tz == "Etc/GMT+5" and "UTC-5" in alone.warnings[0]["message"]
+    assert [o.placed_ts for o in alone.orders] == [o.placed_ts for o in res.orders]
+
+
+def test_the_old_synthetic_orders_layout_is_refused(synth):
+    (fills, _), _ = synth
+    old = ("_timestamp,Order ID,Account,Contract,B/S,Type,Stop Price,Limit Price,Quantity,Status,"
+           "Fill Time,Cancelled Time\n2026-09-01 13:35:00.000Z,1,SYN-EXIT-EVAL-9,MESZ6,Buy,Market,,,1,"
+           "Filled,2026-09-01 13:35:00.000,\n")
+    r = TestClient(app).post("/preview", files=_files(fills, old), headers=AUTH)
+    assert r.status_code == 422
+    assert r.json()["detail"] == "[orders] orders.csv: not a Tradovate orders export"
 
 
 def test_a_bad_orders_file_stores_nothing(dsn, conn, synth):
@@ -288,7 +299,7 @@ def test_merge_orders_keeps_the_latest_state_per_order_id(synth):
         assert len(merged) == len(done)
         assert all(o.status in ("filled", "cancelled") for o in merged)
     # a re-export whose modify chain grew: the longer chain replaces the shorter
-    x = next(o for o in done if o.type == "stop")
+    x = next(o for o in done if o.type == "stop" and o.filled_ts is not None)
     end = x.filled_ts or x.cancelled_ts
     assert end is not None and x.stop_price is not None
     moved = x.model_copy(update={"placed_ts": x.placed_ts + (end - x.placed_ts) / 2, "stop_price": x.stop_price + 1})

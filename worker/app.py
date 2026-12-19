@@ -15,10 +15,12 @@ POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser 
         last_fill_at (ET), roots, accounts, unreadable_rows [{file, rows}],
         open_positions [...], tz_warning (the time-zone cluster warning or null),
         warnings [...], orders (null without an orders file, else {file, n_orders,
-        n_stop_orders, accounts, unreadable_rows, warnings})}
+        n_stop_orders, accounts, unreadable_rows, source_tz, warnings})}
     Every 422 detail about the orders file starts with "[orders] " (ORDERS_PREFIX).
-    An orders file that isn't a Tradovate orders export (`_timestamp`, Account,
-    Contract, B/S, Type, Stop Price) or holds no readable order -> 422.
+    An orders file that isn't a Tradovate Orders export (header signature: engine
+    parsers/orders.py TRADOVATE_ORDERS_SIGNATURE) or holds no readable order -> 422.
+    Its times are placed in the zone that matches its filled orders to the uploaded
+    fills (by order id), else fixed UTC-5; orders.source_tz says which.
     -> {"status": "needs_mapping", file, header, map_fields}: no parser recognises the
        file; show the column mapper, then preview again with column_map.
     Nothing is stored; no database needed.
@@ -260,7 +262,7 @@ def _parse_both(saved: list[tuple[str, Path]], orders: tuple[str, Path] | None, 
     if orders is None:
         return parsed, None
     try:
-        return parsed, parse_orders_upload(*orders)
+        return parsed, parse_orders_upload(*orders, parsed.fills)
     except BadInput as e:  # marked, so a fills file of the same name is never blamed
         raise BadInput(f"{ORDERS_PREFIX}{e}") from None
 

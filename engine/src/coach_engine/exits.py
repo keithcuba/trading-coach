@@ -28,7 +28,9 @@ was already being trailed. A first tightening inside the window, or a widening, 
 manual exit. Known gaps: a stop moved by cancel/replace (a new order id) placed
 inside the window reads as a fresh stop, not a drag (it can't be told from a stop
 placed just after a market entry and hit at once); a trader who drags a stop twice,
-once early and once at the last second, reads as a trail.
+once early and once at the last second, reads as a trail. A Tradovate Orders export
+lists each order once, in its final state (parsers.orders): it has no modify rows, so
+a stop or target dragged to the market there reads as a stop or target exit.
 
 Linking an exit fill to its order: by order id when the fill carries one (Tradovate
 fills have an `Order ID`) and the order history holds that id on the same account.

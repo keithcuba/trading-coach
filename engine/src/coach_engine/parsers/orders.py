@@ -16,17 +16,18 @@ canonical models.Order and maps the file's side, type and status words onto it.
 - placed (required), cancelled and filled are read with timestamp_format in source_tz
   (cancelled_format / filled_format, when set, for that column) and stored in ET; a
   blank cancelled / filled time is None.
-- A Tradovate export (its header has a `_timestamp` column, as the fills export does)
-  states its zone: placed comes from `_timestamp`, read as UTC like parsers.tradovate
-  does ("2026-02-09 16:06:42.144Z"), whatever column the map names and whatever
-  source_tz is given. Its other mapped time columns default to UTC (source_tz None);
-  any other export needs source_tz.
+- Every time column is read in source_tz (required).
+
+A Tradovate Orders export (the platform's own layout, recognised by its header:
+is_tradovate_orders) needs no map: parse_tradovate_orders() reads it directly. See
+that function for its columns and its time zone.
 """
 
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
@@ -34,7 +35,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from coach_engine.contracts import UnknownSymbol, parse_symbol
-from coach_engine.models import STOP_TYPES, Order, OrderStatus, OrderType
+from coach_engine.models import STOP_TYPES, Fill, Order, OrderStatus, OrderType
 from coach_engine.timeutil import to_eastern
 
 
@@ -63,26 +64,12 @@ class OrderParseResult(BaseModel):
     orders: list[Order] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     unreadable_rows: list[int] = Field(default_factory=list)  # 1-based data rows, header excluded
-
-
-TRADOVATE_UTC_COLUMN = "_timestamp"
+    source_tz: str | None = None  # the zone the times were read in
 
 
 def _header(path: Path) -> list[str]:
     with Path(path).open(newline="", encoding="utf-8-sig") as fh:
         return [h.strip() for h in next(csv.reader(fh), [])]
-
-
-def is_tradovate_export(path: Path) -> bool:
-    """Whether an order file is a Tradovate export (its times are UTC)."""
-    return TRADOVATE_UTC_COLUMN in _header(path)
-
-
-def _utc_time(raw: str) -> datetime:
-    utc = datetime.fromisoformat(raw.strip())
-    if utc.tzinfo is None:
-        utc = utc.replace(tzinfo=timezone.utc)  # the column is UTC even if the "Z" is lost
-    return to_eastern(utc, "UTC")
 
 
 def _columns(cmap: OrderColumnMap) -> list[str]:
@@ -101,8 +88,7 @@ def _optional_time(row: dict[str, str], col: str | None, cmap: OrderColumnMap,
     return _time(row[col], cmap, source_tz, fmt)
 
 
-def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
-                  tradovate: bool = False) -> Order:
+def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str) -> Order:
     account = row[cmap.account].strip()
     if not account:
         raise ValueError("empty account")
@@ -120,8 +106,7 @@ def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
     if cmap.status:
         status = cmap.status_values.get(row[cmap.status].strip(), "other")
     order_id = (row[cmap.order_id].strip() or None) if cmap.order_id else None
-    placed = (_utc_time(row[TRADOVATE_UTC_COLUMN]) if tradovate
-              else _time(row[cmap.placed], cmap, source_tz))
+    placed = _time(row[cmap.placed], cmap, source_tz)
     return Order(
         account=account, symbol=symbol, root=root, expiry=expiry, side=side, type=otype,
         stop_price=stop_price, status=status, placed_ts=placed,
@@ -131,16 +116,13 @@ def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
 
 
 def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str | None) -> OrderParseResult:
-    """Parse an order export. source_tz None: UTC for a Tradovate export, else an error."""
+    """Parse an order export through a column map; its times are in source_tz."""
     result = OrderParseResult()
+    if source_tz is None:
+        raise ValueError("the order file's time zone is needed (--orders-tz)")
     with Path(path).open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
         header = [h.strip() for h in next(reader, [])]
-        tradovate = TRADOVATE_UTC_COLUMN in header
-        if source_tz is None:
-            if not tradovate:
-                raise ValueError("the order file's time zone is needed (--orders-tz)")
-            source_tz = "UTC"
         missing = [c for c in _columns(cmap) if c not in header]
         if missing:
             raise ValueError(f"Columns not found in file: {', '.join(missing)}")
@@ -150,9 +132,179 @@ def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str | None) -> Ord
                 continue  # blank line
             row = {name: (cells[i] if i < len(cells) else "") for name, i in index.items()}
             try:
-                result.orders.append(_row_to_order(row, cmap, source_tz, tradovate))
+                result.orders.append(_row_to_order(row, cmap, source_tz))
             except (ValueError, KeyError, InvalidOperation, UnknownSymbol):
                 result.unreadable_rows.append(n)
+    if result.unreadable_rows:
+        result.warnings.append(
+            f"{len(result.unreadable_rows)} order row(s) could not be read and were skipped.")
+    return result
+
+
+# --- Tradovate Orders export (the platform's own layout) -------------------------
+#
+# One row per order, in its final state: no `_timestamp`, no cancel time and no
+# modify rows (Version ID and lastCommandId equal orderId on every row of the real
+# export checked; a row whose lastCommandId differs is marked modified=True, see
+# models.Order). Cells carry a leading space (" Sell", " Filled", " Stop").
+#
+# - placed = Timestamp, filled = Fill Time ("MM/DD/YYYY HH:MM:SS", whole seconds),
+#   cancelled = None always (the export has no such column).
+# - stop price: decimalStop, else Stop Price; limit price: decimalLimit, else Limit Price.
+# - Type / Status words: TRADOVATE_TYPES / TRADOVATE_STATUSES (an unknown word -> "other").
+#   Expired reads as cancelled: an order that ended unfilled, at a time not given.
+#
+# Time zone: the local columns are not UTC. In the real export checked (632 orders,
+# Feb-Dec 2026) Fill Time is exactly the fills export's local Timestamp, which is
+# `_timestamp` (UTC) minus 5 hours all year, DST or not: a fixed UTC-5 zone. That is
+# Tradovate's display zone for the account, which a user can change, so the zone is
+# found from the fills when they are given (infer_orders_tz: the filled orders are
+# joined to their fills by order id), else TRADOVATE_ORDERS_TZ, with a warning.
+
+TRADOVATE_ORDERS_SIGNATURE = ("orderId", "Order ID", "Account", "B/S", "Contract", "Type",
+                              "Status", "Timestamp", "Fill Time", "Stop Price")
+TRADOVATE_ORDERS_TZ = "Etc/GMT+5"  # fixed UTC-5 (POSIX sign: Etc/GMT+5 is 5 h behind UTC)
+TRADOVATE_TIME_FORMATS = ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S.%f", "%m/%d/%Y %I:%M:%S %p",
+                          "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f")
+TRADOVATE_SIDES: dict[str, Literal["B", "S"]] = {"Buy": "B", "Sell": "S"}
+TRADOVATE_TYPES: dict[str, OrderType] = {
+    "Market": "market", "Limit": "limit", "Stop": "stop", "StopLimit": "stop_limit",
+    "Stop Limit": "stop_limit", "TrailingStop": "trailing_stop", "Trailing Stop": "trailing_stop",
+    "TrailingStopLimit": "trailing_stop", "Trailing Stop Limit": "trailing_stop",
+    "MIT": "other", "QTS": "other"}
+TRADOVATE_STATUSES: dict[str, OrderStatus] = {
+    "Filled": "filled", "Canceled": "cancelled", "Cancelled": "cancelled", "Expired": "cancelled",
+    "Working": "working", "PendingNew": "working", "PendingReplace": "working",
+    "PendingCancel": "working", "Suspended": "working", "Rejected": "rejected"}
+# zones tried by infer_orders_tz, the default first (a tie goes to the earlier one)
+TZ_CANDIDATES = (TRADOVATE_ORDERS_TZ, "America/New_York", "America/Chicago", "America/Denver",
+                 "America/Los_Angeles", "UTC", "Etc/GMT+6", "Etc/GMT+4", "Europe/London",
+                 "Europe/Berlin", "Asia/Tokyo", "Australia/Sydney")
+TZ_MATCH = timedelta(seconds=2)  # Fill Time is whole seconds; a fill's _timestamp carries ms
+TZ_MIN_SHARE = 0.9  # of the joined fills a zone must place within TZ_MATCH
+
+
+def is_tradovate_orders(path: Path) -> bool:
+    """Whether a file is a Tradovate Orders export (by its header signature)."""
+    header = set(_header(path))
+    return all(c in header for c in TRADOVATE_ORDERS_SIGNATURE)
+
+
+def _naive_time(raw: str) -> datetime:
+    raw = raw.strip()
+    for fmt in TRADOVATE_TIME_FORMATS:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            pass
+    raise ValueError(f"unreadable time {raw!r}")
+
+
+def _price(row: dict[str, str], decimal_col: str, col: str) -> Decimal | None:
+    raw = (row.get(decimal_col) or "").strip() or (row.get(col) or "").strip()
+    if not raw:
+        return None
+    p = Decimal(raw.replace(",", ""))
+    if not p.is_finite() or p <= 0:
+        raise ValueError("bad price")
+    return p
+
+
+class _RawOrder(BaseModel):
+    """A Tradovate row read but not yet placed in a zone (naive local times)."""
+
+    fields: dict
+    placed: datetime
+    filled: datetime | None
+
+
+def _read_tradovate_row(row: dict[str, str]) -> _RawOrder:
+    account = row["Account"]
+    if not account:
+        raise ValueError("empty account")
+    symbol = row["Contract"]
+    root, expiry = parse_symbol(symbol)
+    side = TRADOVATE_SIDES[row["B/S"]]
+    otype: OrderType = TRADOVATE_TYPES.get(row["Type"], "other")
+    status: OrderStatus = TRADOVATE_STATUSES.get(row["Status"], "other")
+    stop_price = _price(row, "decimalStop", "Stop Price")
+    limit_price = _price(row, "decimalLimit", "Limit Price")
+    if otype in STOP_TYPES and stop_price is None:
+        raise ValueError("stop order without a stop price")
+    oid = row.get("orderId") or row.get("Order ID") or None
+    last = row.get("lastCommandId") or None
+    filled = _naive_time(row["Fill Time"]) if row["Fill Time"] else None
+    return _RawOrder(fields=dict(account=account, symbol=symbol, root=root, expiry=expiry, side=side,
+                                 type=otype, stop_price=stop_price, limit_price=limit_price,
+                                 status=status, order_id=oid,
+                                 modified=bool(oid and last and last != oid)),
+                     placed=_naive_time(row["Timestamp"]), filled=filled)
+
+
+def infer_orders_tz(fill_times: dict[tuple[str, str], datetime], fills: Sequence[Fill]) -> str | None:
+    """The zone (of TZ_CANDIDATES) the orders' naive Fill Times are in: the one that puts
+    the most of them within TZ_MATCH of their fills (joined by account and order id;
+    an order's first fill), if it places at least TZ_MIN_SHARE of the joined ones.
+    None when no fill joins or no zone qualifies."""
+    first: dict[tuple[str, str], datetime] = {}
+    for f in fills:
+        if f.order_id is None:
+            continue
+        k = (f.account, f.order_id)
+        if k in fill_times and (k not in first or f.ts < first[k]):
+            first[k] = f.ts
+    if not first:
+        return None
+    best, best_n = None, 0
+    for tz in TZ_CANDIDATES:
+        n = sum(abs(to_eastern(fill_times[k], tz) - ts) <= TZ_MATCH for k, ts in first.items())
+        if n > best_n:
+            best, best_n = tz, n
+    return best if best_n >= TZ_MIN_SHARE * len(first) else None
+
+
+def parse_tradovate_orders(path: Path, source_tz: str | None = None,
+                           fills: Sequence[Fill] | None = None) -> OrderParseResult:
+    """Parse a Tradovate Orders export (see the block comment above).
+
+    source_tz given: its times are read in that zone (an override). Else the zone is
+    inferred from `fills` (infer_orders_tz); else TRADOVATE_ORDERS_TZ, with a warning.
+    The zone used is in the result's source_tz."""
+    result = OrderParseResult()
+    raws: list[_RawOrder] = []
+    with Path(path).open(newline="", encoding="utf-8-sig") as fh:
+        reader = csv.reader(fh)
+        header = [h.strip() for h in next(reader, [])]
+        missing = [c for c in TRADOVATE_ORDERS_SIGNATURE if c not in header]
+        if missing:
+            raise ValueError(f"Columns not found in file: {', '.join(missing)}")
+        for n, cells in enumerate(reader, start=1):
+            if not any(c.strip() for c in cells):
+                continue
+            row = {name: (cells[i].strip() if i < len(cells) else "") for i, name in enumerate(header)}
+            try:
+                raws.append(_read_tradovate_row(row))
+            except (ValueError, KeyError, InvalidOperation, UnknownSymbol):
+                result.unreadable_rows.append(n)
+    tz = source_tz
+    if tz is None and fills:
+        times = {(r.fields["account"], r.fields["order_id"]): r.filled for r in raws
+                 if r.filled is not None and r.fields["order_id"]}
+        tz = infer_orders_tz(times, fills)
+        if tz is None and times:
+            result.warnings.append(
+                "The order file's times could not be matched to the fills; they were read as "
+                "UTC-5 (Tradovate's usual export zone). Pass the order file's time zone if that is wrong.")
+    if tz is None:
+        tz = TRADOVATE_ORDERS_TZ
+        if not fills:
+            result.warnings.append(
+                "The order file's times were read as UTC-5 (Tradovate's usual export zone): "
+                "no fills to check them against.")
+    result.source_tz = tz
+    for r in raws:
+        result.orders.append(Order(**r.fields, placed_ts=to_eastern(r.placed, tz),
+                                   filled_ts=to_eastern(r.filled, tz) if r.filled else None))
     if result.unreadable_rows:
         result.warnings.append(
             f"{len(result.unreadable_rows)} order row(s) could not be read and were skipped.")
