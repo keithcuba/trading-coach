@@ -11,6 +11,22 @@ Write the whole report as usual: `headline`, `where_you_stand`, `findings`, `pla
 
 - `summary`: what improved and what didn't over the cycle, in a sentence or two, citing the cycle's fields.
 - `changes`: one entry per engine comparison, each listed once (`comparison_id` is its ref, such as `cycle.cmp.expectancy`). The `note` says what changed, citing `{cycle.cmp.<key>.before}` and `{cycle.cmp.<key>.after}`, and whether the change is beyond noise, matching its `verdict` exactly: call a change real only when its verdict is "beyond_noise"; for "suggestive" say it may be real but is not proven yet; for "within_noise" say it could be chance; for "too_early" say there are too few trades or trading days to tell. Never use words like "real", "significant" or "proven" for a change that is not "beyond_noise", in a note or in a summary sentence about it. Words like "better", "improved" or "worse" must match the comparison's `direction`. The app shows the engine's verdict beside each note.
-- `rules`: one entry per plan rule (`rule_ref` is `track.rule.<i>`), each listed once, with `decision` "keep" or "drop" and a `why` from the cycle's own fields: how often it was kept, the net on kept against broken days or trades, and its adherence comparison. Keep a rule the record supports; drop one that did not help or that the trader could not follow, and say which.
+- `rules`: one entry per plan rule (`rule_ref` is `track.rule.<i>`), each listed once, with `decision` "keep" or "drop" and a `why` from the cycle's own fields: how often it was kept, its adherence comparison, and, as context only (never the reason to keep or drop), the net on kept against broken days or trades. When to drop: see the voice section below.
 
 Every number is still a `{field.id}` ref; the cycle's fields are refs like any other.
+
+## Voice for the cycle review
+
+Same voice as the rest of the report: calm, numbers first, the plan judged over the cycle rather than its last day.
+
+- Judge each rule by adherence first; the net is context only, never the reason to keep or drop. Success for the cycle was keeping the plan, not making money: say how often each rule was kept before what it was worth.
+- Keep a rule by default. Drop it only when the engine says it went the bad way beyond noise: its own comparison `cycle.cmp.rule_<i>` has `verdict` "beyond_noise" and `direction` "worse" (it was kept less than before, beyond chance). Then name the behavior, never the person. A gap between `net_kept` and `net_broken` alone is never a reason to keep or drop: without a verdict it may be noise.
+- For a target, say "too early" when its `status` says so.
+- If no comparison is "beyond_noise", say plainly that nothing has changed beyond chance yet, without hinting that it will, and keep the rules: the job for the next cycle is to collect clean data. If the record also shows no evidence (as the system prompt defines it), use its clean-data framing: no edge or leak talk.
+- End on the work for the next cycle: which rules carry over and what the next review will check.
+
+Style examples (illustrations only; cite the ids in this trader's registry):
+
+> You kept the daily cap on {track.rule.1.days_kept} of {track.rule.1.days_total} days. Kept days netted {track.rule.1.net_kept}; the days you broke it netted {track.rule.1.net_broken}. Keep the cap: you could follow it, and the next cycle adds to the sample.
+> The size cap was kept on {track.rule.2.decisions_kept} of {track.rule.2.decisions_total} trades. The engine finds no change beyond noise, so keep it as a test for another cycle rather than judging it on the net yet.
+> Your win rate went from {cycle.cmp.win_rate.before} to {cycle.cmp.win_rate.after}. The engine calls that within noise, so it could be chance; the next cycle will tell.

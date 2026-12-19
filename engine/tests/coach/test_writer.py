@@ -29,7 +29,9 @@ from coach_engine.coach.writer import (
     system_prompt,
     write_report,
 )
-from coach_engine.result import EngineResult, PrivacyError, analyze
+from coach_engine.ids import starter_ref
+from coach_engine.result import EngineResult, PrivacyError, StarterRuleOut, analyze
+from coach_engine.simulate import CapPerDay
 from test_checker import _clean  # the Task 16 clean draft
 from test_result import infos, make_fills, pattern_days  # the Task 12 fixture
 
@@ -280,16 +282,26 @@ def test_system_prompt_states_the_rules():
     assert "why, from your record" in low  # the voice examples are part of it
 
 
+def _with_starter(res: EngineResult) -> EngineResult:
+    """res with a starter rule, as a level-new result lists (for the starter example)."""
+    rule = CapPerDay(n=2)
+    return res.model_copy(update={"starter": [StarterRuleOut(ref=starter_ref(rule), rule=rule)]})
+
+
 def test_voice_examples_pass_the_language_checks(result):
     # The examples are written in refs; whatever the refs, no digit, banned rule or market call.
     from coach_engine.coach.writer import voice_examples
     lines = voice_examples()
-    assert len(lines) == 5
+    assert len(lines) == 7
     for line in lines:
         d = _clean()
         d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line}]
-        vs = check(DraftReport.model_validate(d), result)
-        assert [v for v in vs if v.code != "unknown_ref"] == [], line
+        # the starter example is for a level-new result, which lists starter rules
+        res = _with_starter(result) if "starter" in line.lower() else result
+        vs = check(DraftReport.model_validate(d), res)
+        # (a starter result needs the starter plan in the playbook: not this line's concern)
+        skip = {"unknown_ref", "starter_rule_missing", "starter_target_missing"}
+        assert [v for v in vs if v.code not in skip] == [], line
     # structural ruling: nets and deltas are signed in every example; |abs only on money lost
     from coach_engine.coach.resolve import LOSS_LIKE
     from coach_engine.coach.schema import REF_TOKEN
