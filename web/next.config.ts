@@ -2,8 +2,11 @@ import type { NextConfig } from "next";
 import { MAX_REQUEST_BYTES } from "./lib/upload-limits";
 
 const nextConfig: NextConfig = {
-  // pg is a Node-only driver; keep it out of the server bundle.
-  serverExternalPackages: ["pg"],
+  // Node-only packages (the pg driver, Playwright for PDFs); keep them out of the server bundle.
+  serverExternalPackages: ["pg", "playwright-core"],
+  // e2e serves `next dev` on 127.0.0.1; without this, dev blocks its own HMR
+  // and client resources for that host and pages never hydrate. Dev only.
+  allowedDevOrigins: ["127.0.0.1"],
   experimental: {
     // Upload actions carry the CSVs: allow what the worker allows (lib/upload-limits.ts).
     serverActions: { bodySizeLimit: MAX_REQUEST_BYTES },

@@ -21,10 +21,10 @@ export function ProfileForm({ timeZones, values: saved }: { timeZones: string[];
     ) : null;
 
   return (
-    // Keyed on the echoed values: React resets a form after its action, and a reset
-    // select goes back to its first-render default, losing what was submitted.
-    <form key={JSON.stringify(values)} action={formAction} aria-label="Profile" noValidate>
-      <fieldset disabled={pending}>
+    <form action={formAction} aria-label="Profile" noValidate>
+      {/* Remount the fields on each answer: React resets a form after its action, and a
+          <select> would otherwise snap back to its first defaultValue, losing what was typed. */}
+      <fieldset key={JSON.stringify(state.values ?? state.savedAt ?? null)} disabled={pending}>
         <legend>Profile</legend>
 
         {errorKeys.length > 0 && (

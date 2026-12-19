@@ -40,9 +40,8 @@ async function waitForWorker(timeoutMs = 120_000) {
 }
 await waitForWorker();
 
-// --hostname: the dev server only serves its client scripts to the host it was started with
-// (allowedDevOrigins); without it the browser at 127.0.0.1 never hydrates.
-const next = spawn("pnpm", ["exec", "next", "dev", "--hostname", "127.0.0.1", "--port", process.env.E2E_PORT ?? "3100"], {
+const port = process.env.E2E_PORT ?? "3100";
+const next = spawn("pnpm", ["exec", "next", "dev", "--port", port], {
   stdio: "inherit",
   // Clerk keys blanked (not just unset) so next dev doesn't load them from a
   // local .env file: the test provider refuses to run beside Clerk keys.
@@ -50,6 +49,8 @@ const next = spawn("pnpm", ["exec", "next", "dev", "--hostname", "127.0.0.1", "-
     ...process.env,
     DATABASE_URL: url,
     E2E_AUTH: "1",
+    // The PDF route prints pages from this origin (lib/pdf.ts).
+    APP_ORIGIN: `http://127.0.0.1:${port}`,
     NEXT_TELEMETRY_DISABLED: "1",
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "",
     CLERK_SECRET_KEY: "",

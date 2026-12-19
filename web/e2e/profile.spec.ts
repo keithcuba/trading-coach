@@ -5,8 +5,8 @@ async function signIn(page: Page, userId: string) {
   await page.goto("/sign-in");
   await page.getByLabel("Test user id").fill(userId);
   await page.getByRole("button", { name: "Sign in" }).click();
-  // The page hydrates, so the sign-in is a server action: wait for its redirect.
-  await page.waitForURL((u) => !u.pathname.startsWith("/sign-in"));
+  // The sign-in action sets the cookie and redirects; wait for it before navigating on.
+  await page.waitForURL((url) => !url.pathname.startsWith("/sign-in"));
 }
 
 async function addAccount(
