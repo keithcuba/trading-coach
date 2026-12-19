@@ -5,6 +5,7 @@ import { getDb } from "@/db";
 import { accounts, columnMaps, fills, uploads } from "@/db/schema";
 import { formatCommission, importedAccountInput, recordId, type AccountInput, type FieldErrors } from "@/lib/accounts";
 import { requireTrader } from "@/lib/auth";
+import { canAnalyze } from "@/lib/billing/config";
 import { isTimeZone } from "@/lib/profile";
 import {
   checkFiles,
@@ -46,8 +47,9 @@ export type AnalyzeState =
       errors?: Record<number, FieldErrors>;
       values?: AccountRow[];
     }
-  | { status: "error"; message: string; uploadId?: string };
+  | { status: "error"; message: string; uploadId?: string; needsSubscription?: true };
 
+const SUBSCRIPTION_REQUIRED = "Previewing is free; getting your report needs an active subscription.";
 const BAD_FORM = "Something on the page was out of date. Start the upload again.";
 const ALREADY_PROCESSED = "This upload was already processed. Start a new upload.";
 /** A pending upload this old with no fills was abandoned (at needs_mapping or needs_accounts). */
@@ -173,6 +175,8 @@ function parseAccounts(rows: AccountRow[]): { ok: true; data: AccountInput[] } |
  */
 export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
   const trader = await requireTrader();
+  // The subscription gate (lib/billing/config.ts), from the trader row this request read.
+  if (!canAnalyze(trader)) return { status: "error", message: SUBSCRIPTION_REQUIRED, needsSubscription: true };
   const db = getDb();
   const files = filesFrom(fd);
   if (typeof files === "string") return { status: "error", message: files };

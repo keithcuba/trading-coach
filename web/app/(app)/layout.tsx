@@ -13,6 +13,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         <Link href="/upload">Upload</Link>
         <Link href="/settings/profile">Profile</Link>
         <Link href="/settings/accounts">Accounts</Link>
+        <Link href="/settings/billing">Billing</Link>
         <Link href="/settings/delete">Delete data</Link>
       </nav>
       {children}

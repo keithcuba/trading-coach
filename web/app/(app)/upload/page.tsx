@@ -1,7 +1,9 @@
 import { asc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { columnMaps } from "@/db/schema";
+import Link from "next/link";
 import { requireTrader } from "@/lib/auth";
+import { canAnalyze } from "@/lib/billing/config";
 import { timeZoneOptions } from "@/lib/profile";
 import { WORKER_PARSERS, type WorkerParser } from "@/lib/upload";
 import { UploadFlow } from "./upload-flow";
@@ -25,6 +27,12 @@ export default async function UploadPage() {
       <p>
         Upload your platform&apos;s fills export as CSV. You&apos;ll see what we read before anything is saved.
       </p>
+      {!canAnalyze(trader) && (
+        <p role="note">
+          Previewing your files is free. Getting your report needs a subscription:{" "}
+          <Link href="/settings/billing">see Billing</Link>.
+        </p>
+      )}
       <UploadFlow defaultPlatform={platform} savedMaps={maps} timeZones={[...new Set([...timeZoneOptions(), "UTC"])]} />
     </main>
   );

@@ -1,0 +1,28 @@
+{
+  "id": "evt_1QfixtureCheckoutCompleted",
+  "object": "event",
+  "api_version": "2026-12-16.endive",
+  "created": 1797800000,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": { "id": null, "idempotency_key": null },
+  "type": "checkout.session.completed",
+  "data": {
+    "object": {
+      "id": "cs_test_fixture01",
+      "object": "checkout.session",
+      "client_reference_id": "__TRADER_ID__",
+      "created": 1797799990,
+      "currency": "usd",
+      "customer": "cus_fixture01",
+      "livemode": false,
+      "metadata": { "trader_id": "__TRADER_ID__" },
+      "mode": "subscription",
+      "payment_status": "paid",
+      "status": "complete",
+      "subscription": "sub_fixture01",
+      "success_url": "http://127.0.0.1:3000/settings/billing?checkout=success",
+      "cancel_url": "http://127.0.0.1:3000/settings/billing?checkout=canceled"
+    }
+  }
+}

@@ -26,6 +26,7 @@ import {
   ACCOUNT_KINDS,
   DRAWDOWN_TYPES,
   JOB_STATUSES,
+  PLAN_STATUSES,
   PLATFORMS,
   REPORT_KINDS,
   REPORT_STATUSES,
@@ -55,6 +56,7 @@ export const platform = pgEnum("platform", PLATFORMS);
 export const uploadStatus = pgEnum("upload_status", UPLOAD_STATUSES);
 export const reportStatus = pgEnum("report_status", REPORT_STATUSES);
 export const jobStatus = pgEnum("job_status", JOB_STATUSES);
+export const planStatus = pgEnum("plan_status", PLAN_STATUSES);
 
 export const traders = pgTable(
   "traders",
@@ -70,6 +72,16 @@ export const traders = pgTable(
     statedStopPts: numeric("stated_stop_pts", { precision: 10, scale: 2 }),
     /** Null = let the engine decide from the record size; "new" is sticky in the engine. */
     level: traderLevel("level"),
+    /**
+     * Billing (lib/billing). Written only from signature-verified Stripe
+     * webhooks, never from anything a client sends.
+     */
+    planStatus: planStatus("plan_status").notNull().default("free"),
+    stripeCustomerId: text("stripe_customer_id").unique(),
+    /** The subscription plan_status follows; events about other subscriptions can only replace it by activating. */
+    stripeSubscriptionId: text("stripe_subscription_id"),
+    /** `created` of the Stripe event that last set the plan; older events are ignored (Stripe doesn't order deliveries). */
+    planUpdatedAt: timestamp("plan_updated_at", { withTimezone: true }),
   },
   (t) => [
     check(
@@ -260,6 +272,16 @@ export const columnMaps = pgTable(
   },
   (t) => [unique("column_maps_trader_name_key").on(t.traderId, t.name)],
 );
+
+/**
+ * Stripe webhook event ids already processed, so a redelivery is applied once.
+ * Event id and type only: nothing that names a trader.
+ */
+export const stripeEvents = pgTable("stripe_events", {
+  id: text("id").primaryKey(),
+  type: text("type").notNull(),
+  processedAt: timestamp("processed_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 export type Trader = typeof traders.$inferSelect;
 export type Account = typeof accounts.$inferSelect;

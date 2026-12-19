@@ -6,15 +6,22 @@
  * on every foreign key cascading; the final DELETE of the trader row also
  * cascades into any table added later with a trader_id foreign key.
  *
- * Order of the two steps: the database goes first. If the auth provider then
- * fails, the trader is left with an empty account they can delete again (a
- * fresh trader row appears at their next sign-in); the other order could leave
- * data behind with no way to sign in and remove it.
+ * Order of the steps: the Stripe customer goes first, when the trader has
+ * one. Deleting it ends any subscription, and if Stripe fails nothing else has
+ * been deleted, so the trader can try again; the other order could leave them
+ * billed with no account to cancel from. Then the database. If the auth
+ * provider then fails, the trader is left with an empty account they can
+ * delete again (a fresh trader row appears at their next sign-in); the other
+ * order could leave data behind with no way to sign in and remove it.
+ *
+ * stripe_events holds event ids only, nothing linked to a trader, so it has no
+ * rows to delete here.
  */
 import { eq, inArray } from "drizzle-orm";
 import type { Db } from "@/db";
 import * as s from "@/db/schema";
 import type { AuthUserDirectory } from "@/lib/auth/users";
+import type { BillingCustomers } from "@/lib/billing/customers";
 
 export async function deleteTraderData(db: Db, traderId: string): Promise<void> {
   await db.transaction(async (tx) => {
@@ -31,12 +38,14 @@ export async function deleteTraderData(db: Db, traderId: string): Promise<void> 
   });
 }
 
-/** Delete the trader's data, then their auth user. */
+/** Delete the trader's Stripe customer (if any), their data, then their auth user. */
 export async function deleteAllForTrader(
   db: Db,
-  trader: { id: string; clerkUserId: string },
+  trader: { id: string; clerkUserId: string; stripeCustomerId?: string | null },
   users: AuthUserDirectory,
+  billing?: BillingCustomers,
 ): Promise<void> {
+  if (trader.stripeCustomerId && billing) await billing.deleteCustomer(trader.stripeCustomerId);
   await deleteTraderData(db, trader.id);
   await users.deleteUser(trader.clerkUserId);
 }

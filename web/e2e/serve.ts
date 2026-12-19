@@ -54,6 +54,10 @@ const next = spawn("pnpm", ["exec", "next", "dev", "--port", port], {
     NEXT_TELEMETRY_DISABLED: "1",
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "",
     CLERK_SECRET_KEY: "",
+    // Blanked the same way: e2e runs billing in its "not configured" state.
+    STRIPE_SECRET_KEY: "",
+    STRIPE_WEBHOOK_SECRET: "",
+    STRIPE_PRICE_ID: "",
   },
 });
 

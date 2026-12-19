@@ -57,3 +57,42 @@ describe("delete all data", () => {
     expect(users.deleted).toEqual([t.trader.clerkUserId]);
   });
 });
+
+describe("delete all data: Stripe customer", () => {
+  const recording = () => {
+    const deleted: string[] = [];
+    return { deleted, deleteCustomer: async (id: string) => void deleted.push(id) };
+  };
+
+  it("deletes the trader's Stripe customer first (which ends any subscription), then the data", async () => {
+    const t = await seedTraderEverywhere(db, wrapper);
+    const cus = `cus_del_${crypto.randomUUID()}`;
+    const { rows } = await db.$client.query(
+      "UPDATE traders SET stripe_customer_id = $1, plan_status = 'active' WHERE id = $2 RETURNING id",
+      [cus, t.trader.id],
+    );
+    expect(rows).toHaveLength(1);
+    const billing = recording();
+    await deleteAllForTrader(db, { ...t.trader, stripeCustomerId: cus }, new TestUserDirectory(), billing);
+    expect(billing.deleted).toEqual([cus]);
+    for (const n of Object.values(await countTraderRows(db, t.trader.id, await reportIdsOf(t.trader.id)))) expect(n).toBe(0);
+  });
+
+  it("keeps everything when Stripe fails, so the trader isn't left billed with no account", async () => {
+    const t = await seedTraderEverywhere(db, wrapper);
+    const failing = { deleteCustomer: async () => Promise.reject(new Error("stripe down")) };
+    const users = new TestUserDirectory();
+    await expect(
+      deleteAllForTrader(db, { ...t.trader, stripeCustomerId: "cus_fail" }, users, failing),
+    ).rejects.toThrow("stripe down");
+    expect(users.deleted).toEqual([]);
+    expect((await countTraderRows(db, t.trader.id, await reportIdsOf(t.trader.id))).traders).toBe(1);
+  });
+
+  it("skips Stripe for a trader who never subscribed", async () => {
+    const t = await seedTraderEverywhere(db, wrapper);
+    const billing = recording();
+    await deleteAllForTrader(db, t.trader, new TestUserDirectory(), billing);
+    expect(billing.deleted).toEqual([]);
+  });
+});
