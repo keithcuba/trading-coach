@@ -13,7 +13,14 @@ from types import SimpleNamespace
 import pytest
 
 from coach_engine.coach.checker import check
-from coach_engine.coach.resolve import ResolvedReport, resolve
+from coach_engine.coach.resolve import (
+    ResolvedFinding,
+    ResolvedReport,
+    ResolvedRule,
+    ResolvedStat,
+    ResolvedTarget,
+    resolve,
+)
 from coach_engine.coach.schema import DraftReport, draft_report_json_schema
 from coach_engine.coach.writer import (
     DEFAULT_MODEL,
@@ -693,6 +700,29 @@ def test_previous_report_with_a_name_in_an_id_is_dropped(result):
     assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
     sent = json.dumps(client.requests[0]["messages"], default=str)
     assert "QUOKKA-LEDGER-73104" not in sent and "Previous report" not in sent
+
+
+@pytest.mark.parametrize("where", ["finding", "rule", "target"])
+def test_previous_report_with_a_name_in_a_display_field_is_dropped(result, where):
+    # a caller-built report may hold a name in the display fields too
+    named = _named(result, "QUOKKA-LEDGER-73104")
+    previous = resolve(DraftReport.model_validate_json(_clean_json()), named)
+    name = "QUOKKA-LEDGER-73104"
+    if where == "finding":
+        item = ResolvedFinding(finding_id="find.1", title="t", evidence="e",
+                               cost=ResolvedStat(field_id="find.1.impact", display="$1"),
+                               confidence_from="find.1.confidence", confidence_label=name)
+        previous = previous.model_copy(update={"findings": [item]})
+    elif where == "rule":
+        item = ResolvedRule(rule={"kind": "max_size", "n": 1}, why="w", based_on=["find.1"], rule_text=name)
+        previous = previous.model_copy(update={"playbook": [item]})
+    else:
+        item = ResolvedTarget(target_id="target.win_rate", why="w", target_display=name)
+        previous = previous.model_copy(update={"next_100": [item]})
+    client = FakeClient([_reply(_clean_json())])
+    assert isinstance(write_report(named, None, previous, client=client), ResolvedReport)
+    sent = json.dumps(client.requests[0]["messages"], default=str)
+    assert name not in sent and "Previous report" not in sent
 
 
 # --- report CLI track: usage per attempt ------------------------------------------

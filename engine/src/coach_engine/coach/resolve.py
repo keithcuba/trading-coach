@@ -26,6 +26,19 @@ takes unsigned for any numeric kind; |abs on a date or text field is a ValueErro
 where_you_stand and each finding's cost are field ids whose numbers the trader sees:
 resolve() turns each into a ResolvedStat (id + display). A cost is shown as an
 unsigned dollar magnitude ("$1,849"), since its label already says cost.
+
+Display fields, so the web shows strings only and never reads the EngineResult:
+- each next_100 target gets baseline_display and target_display, its
+  "<target_id>.baseline" and ".target" fields formatted by format_value() (the same
+  rules as any ref: a usd expectancy is signed, "$0" unsigned); baseline_display is
+  None when the target has no baseline (the starter goal).
+- each finding gets confidence (the "<confidence_from>.label" code) and
+  confidence_label, its human name (CONFIDENCE_LABELS).
+- each playbook rule gets rule_text, a plain sentence from rule_text(); a rule's own
+  parameter is printed as the spec holds it ("2R", "09:30").
+These come from engine code only; the model writes none of them. They default to
+None so a report stored before they existed still loads; resolve() always sets them
+(except a target's missing baseline).
 """
 
 from __future__ import annotations
@@ -39,7 +52,16 @@ from pydantic import BaseModel, ConfigDict
 
 from coach_engine.coach.schema import REF_TOKEN, DraftReport
 from coach_engine.result import EngineResult, Field
-from coach_engine.simulate import RuleSpec
+from coach_engine.simulate import (
+    CapPerDay,
+    Cooldown,
+    DailyStop,
+    MaxSize,
+    NoSizeUpAfterLoss,
+    Rule,
+    RuleSpec,
+    SkipWindow,
+)
 
 FOOTER = "Not investment advice."
 MINUS = "\u2212"
@@ -182,6 +204,41 @@ def format_value(field: Field, unsigned: bool = False) -> str:
     raise ValueError(f"unknown field kind {kind!r}")
 
 
+# --- display fields -----------------------------------------------------------
+
+# A confidence label code (stats.Label) -> the name the trader sees on the chip.
+CONFIDENCE_LABELS: dict[str, str] = {
+    "strong": "Strong",
+    "worth_testing": "Worth testing",
+    "too_early": "Too early to tell",
+    "none": "Not clear",
+}
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def rule_text(rule: Rule) -> str:
+    """The rule as a plain sentence ("At most 2 trades a day"). Parameters are shown
+    as the spec holds them: a count as is, an R multiple without trailing zeros
+    ("1.5R"), a skip window's clock times as HH:MM in ET (simulate filters on ET)."""
+    match rule:
+        case CapPerDay(n=n):
+            return f"At most {_plural(n, 'trade', 'trades')} a day"
+        case DailyStop(r_multiple=r):
+            return f"Stop for the day once you are down {format(r.normalize(), 'f')}R"
+        case SkipWindow(start=start, end=end):
+            return f"No new trades from {start:%H:%M} to {end:%H:%M} ET"
+        case NoSizeUpAfterLoss():
+            return "Don't size up after a loss"
+        case Cooldown(minutes=m):
+            return f"After a losing trade, wait {_plural(m, 'minute', 'minutes')} before the next entry"
+        case MaxSize(n=n):
+            return f"Trade at most {_plural(n, 'contract', 'contracts')}"
+    raise ValueError(f"no sentence for rule kind {rule.kind!r}")
+
+
 # --- resolved report --------------------------------------------------------
 
 class _Resolved(BaseModel):
@@ -200,17 +257,22 @@ class ResolvedFinding(_Resolved):
     evidence: str
     cost: ResolvedStat  # display is an unsigned dollar magnitude
     confidence_from: str
+    confidence: str | None = None  # the label code ("strong"), for styling the chip
+    confidence_label: str | None = None  # its name ("Strong"); None only in a pre-display-fields report
 
 
 class ResolvedRule(_Resolved):
     rule: RuleSpec
     why: str
     based_on: list[str]
+    rule_text: str | None = None  # rule_text(rule); None only in a pre-display-fields report
 
 
 class ResolvedTarget(_Resolved):
     target_id: str
     why: str
+    baseline_display: str | None = None  # None: no baseline (the starter goal), or an old report
+    target_display: str | None = None  # None only in a pre-display-fields report
 
 
 class ResolvedUnsure(_Resolved):
@@ -237,7 +299,9 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     field and shows as an unsigned magnitude). confidence_from is a group prefix
     (e.g. "find.1.confidence") and is kept as an id once some registry key starts
     with it plus ".". Raises UnknownRefError for any ref, stat, cost or prefix not in
-    result.registry. based_on and item ids are kept as they are.
+    result.registry, and for a finding's "<confidence_from>.label" or a target's
+    "<target_id>.target" (its ".baseline" may be missing). based_on and item ids are
+    kept as they are. See the module docstring for the display fields.
     """
     fields = result.registry.fields
 
@@ -259,14 +323,28 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
             return format_value(fld, unsigned=unsigned)
         return REF_TOKEN.sub(one, text)
 
+    def finding(x) -> ResolvedFinding:
+        title, evidence, worth = sub(x.title), sub(x.evidence), cost(x.cost)  # in field order
+        prefix = require_prefix(fields, x.confidence_from)
+        code = str(lookup(fields, f"{prefix}.label").value)
+        if code not in CONFIDENCE_LABELS:
+            raise ValueError(f"{prefix}.label: unknown confidence label {code!r}")
+        return ResolvedFinding(finding_id=x.finding_id, title=title, evidence=evidence,
+                               cost=worth, confidence_from=prefix,
+                               confidence=code, confidence_label=CONFIDENCE_LABELS[code])
+
+    def target(x) -> ResolvedTarget:
+        baseline = fields.get(f"{x.target_id}.baseline")
+        return ResolvedTarget(target_id=x.target_id, why=sub(x.why),
+                              baseline_display=format_value(baseline) if baseline is not None else None,
+                              target_display=format_value(lookup(fields, f"{x.target_id}.target")))
+
     return ResolvedReport(
         headline=sub(draft.headline),
         where_you_stand=[stat(x) for x in draft.where_you_stand],
-        findings=[ResolvedFinding(finding_id=x.finding_id, title=sub(x.title), evidence=sub(x.evidence),
-                                  cost=cost(x.cost), confidence_from=require_prefix(fields, x.confidence_from))
-                  for x in draft.findings],
-        playbook=[ResolvedRule(rule=x.rule, why=sub(x.why), based_on=list(x.based_on))
+        findings=[finding(x) for x in draft.findings],
+        playbook=[ResolvedRule(rule=x.rule, why=sub(x.why), based_on=list(x.based_on), rule_text=rule_text(x.rule))
                   for x in draft.playbook],
-        next_100=[ResolvedTarget(target_id=x.target_id, why=sub(x.why)) for x in draft.next_100],
+        next_100=[target(x) for x in draft.next_100],
         not_sure_yet=[ResolvedUnsure(segment_id=x.segment_id, note=sub(x.note)) for x in draft.not_sure_yet],
     )

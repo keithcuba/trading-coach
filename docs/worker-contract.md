@@ -109,7 +109,28 @@ hmac.new(fingerprint_key, fill_fingerprint(f).encode(), hashlib.sha256).hexdiges
 | `engine_result_enc` | Envelope of the `EngineResult` JSON, context `reports:<trader_id>`.       |
 | `report_enc`        | Envelope of the report JSON, context `reports:<trader_id>`. `ready`: the ResolvedReport. `held`: outcome codes only, no numbers, no draft text. NULL while `pending` and on `failed`. |
 
-There is no plaintext report column. The web decrypts `report_enc` to render.
+There is no plaintext report column. The web decrypts `report_enc` to render, and
+only `report_enc`: it never opens `engine_result_enc` for display.
+
+The ResolvedReport (`coach_engine.coach.resolve`) carries every string the page
+shows, formatted by the engine (never written by the model):
+
+| Path | Value |
+|---|---|
+| `headline`, `findings[].title` / `.evidence`, `playbook[].why`, `next_100[].why`, `not_sure_yet[].note` | prose with every `{field.id}` ref resolved |
+| `where_you_stand[]`, `findings[].cost` | `{field_id, display}` |
+| `findings[].confidence` | label code: `strong` \| `worth_testing` \| `too_early` \| `none` (for styling) |
+| `findings[].confidence_label` | its name: `Strong`, `Worth testing`, `Too early to tell`, `Not clear` |
+| `playbook[].rule` | the RuleSpec (`kind`, its parameters, computed `id`) |
+| `playbook[].rule_text` | the rule as a sentence, e.g. `At most 2 trades a day` |
+| `next_100[].baseline_display` | the target's baseline (field `<target_id>.baseline`, formatted by its kind); `null` when there is none (the new-trader starter goal) |
+| `next_100[].target_display` | the target for the next 100 decisions (field `<target_id>.target`) |
+| `footer` | fixed footer text |
+
+`confidence`, `confidence_label`, `rule_text`, `baseline_display` and
+`target_display` are absent from reports stored before they existed; the web falls
+back (a "confidence not available" chip, a sentence built from the rule spec, no
+target columns) and never reads the EngineResult to fill them in.
 
 ### `jobs` (W)
 
