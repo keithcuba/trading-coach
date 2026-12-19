@@ -280,10 +280,10 @@ banned_rule_kind:
 # any of these in prose flags; a false positive only makes the writer rephrase.
 edge_language:
   - "edges?"
-  - "execution leaks?"
-  - "leaks?"
-  - "lack of skill"
-  - "stop the leak"
+  - 'execution\s+leak(?:s|ed|ing|age)?'
+  - 'leak(?:s|ed|ing|age)?'
+  - 'lack\s+of\s+skills?'
+  - 'stop\s+the\s+leak(?:s|ed|ing|age)?'
 
 # Starter-rule talk (starter_not_in_engine): flagged when the engine lists no
 # starter rules (they exist only at level new), so the report never tells the

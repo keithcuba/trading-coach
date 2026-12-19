@@ -439,10 +439,12 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     unsure = {u.ref for u in result.not_sure_yet}
     targets = {t.ref for t in result.targets}
 
-    # the record backs edge or leak talk (voice review I3): a finding that cost money, or a
-    # finding or sim the engine calls strong or worth testing; too-early segments never count
-    backed = {"strong", "worth_testing"}
-    evidence = (any(known(f"{f.ref}.impact") and Decimal(fields[f"{f.ref}.impact"].value) > 0  # type: ignore[arg-type]
+    # the record backs edge or leak talk (voice review I3, M1, M4): a finding that cost money,
+    # or a finding or sim the engine calls strong or worth testing, that this level's report
+    # can cite; too-early findings and segments never count
+    backed = {"strong", "worth_testing"} & shown
+    evidence = (any(f.confidence.label != "too_early" and known(f"{f.ref}.impact")
+                    and Decimal(fields[f"{f.ref}.impact"].value) > 0  # type: ignore[arg-type]
                     for f in result.findings)
                 or any(f.confidence.label in backed for f in result.findings)
                 or any(s.confidence.label in backed for s in result.sims))

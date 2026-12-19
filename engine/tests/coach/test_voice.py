@@ -202,6 +202,13 @@ def _codes(line: str, res: EngineResult) -> list[str]:
     "That is an execution leak, not a lack of skill.",
     "Stop the leak and the edges show.",
     "Those trades leak money.",
+    "Those trades leaked money.",
+    "You are leaking money.",
+    "The leakage is in the first hour.",
+    "That is a lack of skills, not a plan.",
+    "That is a lack\nof   skill.",
+    "That is an execution\tleak.",
+    "Stop  the\nleak.",
 ])
 def test_edge_talk_without_evidence_is_flagged(text, result):
     assert "edge_without_evidence" in _codes(text, _no_evidence(result))
@@ -211,6 +218,7 @@ def test_edge_talk_without_evidence_is_flagged(text, result):
     "Over the next 100 trades, collect clean data.",
     "Hedge nothing; you pledged to log every trade.",  # word-bounded: hedge, pledged
     "You kept a ledger of every error-free day.",
+    "You edged it and did not hedge.",
 ])
 def test_ordinary_prose_without_evidence_passes(text, result):
     assert "edge_without_evidence" not in _codes(text, _no_evidence(result))
@@ -234,8 +242,8 @@ def _single_finding(res: EngineResult, label: str, impact: str) -> EngineResult:
     ("strong", "-50", True),          # a strong finding that helped: evidence whatever its sign
     ("worth_testing", "-50", True),
     ("strong", "50", True),
-    ("too_early", "-50", False),      # too early never counts...
-    ("too_early", "50", True),        # ...but a positive impact does
+    ("too_early", "-50", False),      # too early never counts, whatever its impact
+    ("too_early", "50", False),
 ])
 def test_finding_evidence(label, impact, backed, result):
     flagged = "edge_without_evidence" in _codes("Your edge shows here.", _single_finding(result, label, impact))
@@ -249,6 +257,15 @@ def test_sim_evidence(label, backed, result):
     s = s.model_copy(update={"confidence": s.confidence.model_copy(update={"label": label})})
     res = result.model_copy(update={"findings": [], "sims": [s]})
     assert ("edge_without_evidence" in _codes("Your edge shows here.", res)) is not backed
+
+
+def test_sim_evidence_at_level_new_needs_a_citable_label(result):
+    s = result.sims[0]
+    s = s.model_copy(update={"confidence": s.confidence.model_copy(update={"label": "worth_testing"})})
+    for level, backed in (("experienced", True), ("new", False)):
+        res = result.model_copy(update={"findings": [], "sims": [s],
+                                        "meta": result.meta.model_copy(update={"level": level})})
+        assert ("edge_without_evidence" in _codes("Your edge shows here.", res)) is not backed, level
 
 
 def test_starter_talk_needs_engine_starter_rules(result):
