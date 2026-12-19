@@ -82,6 +82,13 @@ Codes:
   leaves one out (each must be there, citing its own starter ref).
 - starter_target_missing: the engine has starter rules and next_100 does not start
   with target.starter_trades.
+- edge_without_evidence: prose talks of an edge or a leak (edge_language in the
+  YAML: "edge", "leak", "execution leak", "lack of skill", "stop the leak") while
+  the record backs none: no finding has impact > 0 and no finding or sim is
+  labelled "strong" or "worth_testing" (too-early segments never count). The
+  founder's clean-data ruling: then the job is clean data, not edge talk.
+- starter_not_in_engine: prose names "starter rules" or a "starter plan" while the
+  engine lists no starter rules (they exist only at level new).
 
 Cycle review (plan Task 26): a cycle result (coach_engine.cycle.CycleResult, with a
 `cycle` section) needs a cycle_review, and any other result must not have one. Its
@@ -148,6 +155,7 @@ Code = Literal[
     "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
     "cycle_review_missing", "cycle_review_unexpected", "comparison_not_in_engine", "comparison_missing",
     "rule_verdict_not_in_plan", "rule_verdict_missing", "noise_overclaim", "direction_contradicts",
+    "edge_without_evidence", "starter_not_in_engine",
 ]
 
 # words that call a change real; refused on a comparison the engine did not find beyond noise
@@ -197,6 +205,8 @@ class _Language:
     direction: re.Pattern[str]  # one direction word, filler or punctuation mark at the end of a text
     direction_after: re.Pattern[str]  # a direction noun at the start of the text after a ref
     counterfactual: re.Pattern[str]  # "would have" at the end of the text before a direction word
+    edge: re.Pattern[str]  # edge or leak talk, allowed only when the record backs it
+    starter: re.Pattern[str]  # "starter rules", allowed only when the engine lists some
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -234,6 +244,8 @@ def _language() -> _Language:
         direction=_direction(raw["direction_words"], raw["direction_fillers"]),
         direction_after=_direction_after(raw["direction_after"]),
         counterfactual=re.compile(rf"(?<!\w)(?:{'|'.join(raw['counterfactual'])})\s+$", re.IGNORECASE),
+        edge=_bounded(raw["edge_language"]),
+        starter=_bounded(raw["starter_language"]),
     )
 
 
@@ -361,6 +373,15 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         for m in lang.banned_rules.finditer(plain):
             add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
                                           "which the coach never gives")
+        if not evidence:
+            for m in lang.edge.finditer(plain):
+                add("edge_without_evidence", path, f"{m.group(0)!r}: no finding cost money and no finding "
+                    "or sim is strong or worth testing, so the record shows no edge or leak yet; say "
+                    "nothing stands out from chance yet and the job is to collect clean data")
+        if not starters:
+            for m in lang.starter.finditer(plain):
+                add("starter_not_in_engine", path, f"{m.group(0)!r}: this report has no starter rules; "
+                    "tell the trader to trade their usual plan the same way each session instead")
 
     def money_words(path: str, before: str, after: str, ref: str, shown: str, fld: Field) -> None:
         """A usd ref and the direction its words give it, before and after: every one
@@ -417,6 +438,14 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                                              "trader's report cites strong evidence only")
     unsure = {u.ref for u in result.not_sure_yet}
     targets = {t.ref for t in result.targets}
+
+    # the record backs edge or leak talk (voice review I3): a finding that cost money, or a
+    # finding or sim the engine calls strong or worth testing; too-early segments never count
+    backed = {"strong", "worth_testing"}
+    evidence = (any(known(f"{f.ref}.impact") and Decimal(fields[f"{f.ref}.impact"].value) > 0  # type: ignore[arg-type]
+                    for f in result.findings)
+                or any(f.confidence.label in backed for f in result.findings)
+                or any(s.confidence.label in backed for s in result.sims))
 
     prose("headline", draft.headline)
     for i, ref in enumerate(draft.where_you_stand):

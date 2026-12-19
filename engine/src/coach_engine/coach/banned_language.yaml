@@ -272,3 +272,22 @@ banned_rule_kind:
   - "wait(?:s|ing)? for (?:a |the )?(?:pullbacks?|breakouts?|break(?:down)?s?|retests?|dips?|bounces?|confirmation|reversals?)"
   - "setups?|set-ups?"
   - "entry (?:location|signal|trigger|point|setup|pattern|criteria)s?"
+
+# Edge and leak talk (edge_without_evidence, voice review I5). Founder ruling:
+# the report may speak of an edge or a leak only when the record backs it, that
+# is when some finding has impact > 0, or some finding or sim is labelled
+# "strong" or "worth_testing" (too-early segments never count). Without that,
+# any of these in prose flags; a false positive only makes the writer rephrase.
+edge_language:
+  - "edges?"
+  - "execution leaks?"
+  - "leaks?"
+  - "lack of skill"
+  - "stop the leak"
+
+# Starter-rule talk (starter_not_in_engine): flagged when the engine lists no
+# starter rules (they exist only at level new), so the report never tells the
+# trader to follow rules that appear nowhere in it.
+starter_language:
+  - "starter rules?"
+  - "starter plan"

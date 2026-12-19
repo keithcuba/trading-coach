@@ -18,11 +18,13 @@ from coach_engine.coach.schema import REF_TOKEN, DraftReport
 from coach_engine.coach.writer import _prompt_file, cycle_prompt, system_prompt, voice_examples
 from coach_engine.cycle import cycle_review_result
 from coach_engine.ids import safe_token
-from coach_engine.result import EngineResult, Field, analyze
+from coach_engine.ids import starter_ref
+from coach_engine.result import EngineResult, Field, StarterRuleOut, analyze
+from coach_engine.simulate import CapPerDay
 from coach_engine.segments import _LABELS
 from test_checker import _clean
 from test_cycle_review import ACCT as CYCLE_ACCT
-from test_cycle_review import PLAN, _fills
+from test_cycle_review import PLAN, _fills, cycle_draft
 from test_result import infos, make_fills, pattern_days
 
 SOURCE_NAMES = ["Douglas", "Rosato", "Rostato", "Carmine", "Dante", "Trading in the Zone",
@@ -93,6 +95,22 @@ def _real_shape(ref: str, known: set[str]) -> bool:
     return False
 
 
+def _with_starter(res: EngineResult) -> EngineResult:
+    """res with a starter rule, as a level-new result has (for the starter example)."""
+    rule = CapPerDay(n=2)
+    return res.model_copy(update={"starter": [StarterRuleOut(ref=starter_ref(rule), rule=rule)]})
+
+
+def _for_line(line: str, res: EngineResult) -> EngineResult:
+    """The starter example names starter rules: check it against a result that has them."""
+    return _with_starter(res) if "starter" in line.lower() else res
+
+
+def _no_evidence(res: EngineResult) -> EngineResult:
+    """res with no finding and no sim: nothing in the record backs edge or leak talk."""
+    return res.model_copy(update={"findings": [], "sims": []})
+
+
 def _check_prose(line: str, res: EngineResult) -> list[str]:
     d = _clean()
     d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line}]
@@ -102,7 +120,7 @@ def _check_prose(line: str, res: EngineResult) -> list[str]:
 
 def test_voice_examples_are_refreshed():
     lines = voice_examples()
-    assert 4 <= len(lines) <= 6
+    assert 4 <= len(lines) <= 7
     assert any("first week" in x for x in lines)
     assert any("execution leak, not a lack of skill" in x for x in lines)
     assert any("clean data" in x.lower() for x in lines)
@@ -119,7 +137,19 @@ def test_voice_example_cites_real_engine_fields(line, result):
 
 @pytest.mark.parametrize("line", voice_examples())
 def test_voice_example_passes_the_real_checker(line, result):
-    assert _check_prose(line, _synthetic(result, voice_examples())) == [], line
+    assert _check_prose(line, _for_line(line, _synthetic(result, voice_examples()))) == [], line
+
+
+def test_clean_data_examples_pass_a_record_with_no_evidence(result):
+    clean = [x for x in voice_examples() if "clean data" in x.lower()]
+    assert len(clean) == 2  # one with starter rules, one without
+    starter, plain = sorted(clean, key=lambda x: "starter" not in x.lower())
+    assert "starter" in starter.lower() and "starter" not in plain.lower()
+    bare = _no_evidence(_synthetic(result, voice_examples()))
+    assert _check_prose(starter, _with_starter(bare)) == []
+    assert _check_prose(plain, bare) == []
+    # the starter line flags when the engine lists no starter rules
+    assert [v.split(":")[0] for v in _check_prose(starter, bare)] == ["starter_not_in_engine"]
 
 
 @pytest.mark.parametrize("line", _cycle_examples())
@@ -157,5 +187,84 @@ def test_prompts_never_name_the_source_traders(name):
 def test_prompt_size_budget():
     # The system prompt is sent (and cached) on every report; the cycle addition on
     # cycle reviews only. Keep both lean.
-    assert len(system_prompt().split()) <= 3400
+    assert len(system_prompt().split()) <= 3050
     assert len(cycle_prompt().split()) <= 900
+
+
+# --- edge_without_evidence and starter_not_in_engine (voice review I5) ---------
+
+def _codes(line: str, res: EngineResult) -> list[str]:
+    return [v.split(":")[0] for v in _check_prose(line, res)]
+
+
+@pytest.mark.parametrize("text", [
+    "Your edge is already in the record.",
+    "That is an execution leak, not a lack of skill.",
+    "Stop the leak and the edges show.",
+    "Those trades leak money.",
+])
+def test_edge_talk_without_evidence_is_flagged(text, result):
+    assert "edge_without_evidence" in _codes(text, _no_evidence(result))
+
+
+@pytest.mark.parametrize("text", [
+    "Over the next 100 trades, collect clean data.",
+    "Hedge nothing; you pledged to log every trade.",  # word-bounded: hedge, pledged
+    "You kept a ledger of every error-free day.",
+])
+def test_ordinary_prose_without_evidence_passes(text, result):
+    assert "edge_without_evidence" not in _codes(text, _no_evidence(result))
+
+
+def test_edge_talk_with_evidence_passes(result):
+    text = "Your edge is already in the record; the job is to stop the leak."
+    assert "edge_without_evidence" not in _codes(text, result)  # the fixture has findings that cost money
+
+
+def _single_finding(res: EngineResult, label: str, impact: str) -> EngineResult:
+    f = res.findings[0]
+    f = f.model_copy(update={"confidence": f.confidence.model_copy(update={"label": label})})
+    fields = dict(res.registry.fields)
+    fields[f"{f.ref}.impact"] = Field(value=Decimal(impact), kind="usd")
+    return res.model_copy(update={"findings": [f], "sims": [],
+                                  "registry": res.registry.model_copy(update={"fields": fields})})
+
+
+@pytest.mark.parametrize(("label", "impact", "backed"), [
+    ("strong", "-50", True),          # a strong finding that helped: evidence whatever its sign
+    ("worth_testing", "-50", True),
+    ("strong", "50", True),
+    ("too_early", "-50", False),      # too early never counts...
+    ("too_early", "50", True),        # ...but a positive impact does
+])
+def test_finding_evidence(label, impact, backed, result):
+    flagged = "edge_without_evidence" in _codes("Your edge shows here.", _single_finding(result, label, impact))
+    assert flagged is not backed
+
+
+@pytest.mark.parametrize(("label", "backed"), [("strong", True), ("worth_testing", True),
+                                                ("none", False), ("too_early", False)])
+def test_sim_evidence(label, backed, result):
+    s = result.sims[0]
+    s = s.model_copy(update={"confidence": s.confidence.model_copy(update={"label": label})})
+    res = result.model_copy(update={"findings": [], "sims": [s]})
+    assert ("edge_without_evidence" in _codes("Your edge shows here.", res)) is not backed
+
+
+def test_starter_talk_needs_engine_starter_rules(result):
+    assert not result.starter
+    for text in ("Follow the starter rules.", "Keep the starter rule.", "Your starter plan holds."):
+        assert "starter_not_in_engine" in _codes(text, result), text
+        assert "starter_not_in_engine" not in _codes(text, _with_starter(result)), text
+
+
+def test_cycle_review_is_checked_for_edge_and_starter_talk(cycle_result):
+    assert not cycle_result.starter
+    res = _no_evidence(cycle_result)
+    rules = [{"rule_ref": r.ref, "decision": "keep", "why": "Stop the leak."} for r in res.cycle.rules]
+    draft = cycle_draft(res, summary="Your edge held, and you kept the starter rules.", rules=rules)
+    got = {(v.code, v.path) for v in check(draft, res)}
+    assert ("edge_without_evidence", "cycle_review.summary") in got
+    assert ("starter_not_in_engine", "cycle_review.summary") in got
+    assert ("edge_without_evidence", "cycle_review.rules[0].why") in got
+    assert check(cycle_draft(res), res) == []  # the clean cycle draft has no such talk

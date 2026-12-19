@@ -1,16 +1,14 @@
 # Voice: "why, from your record"
 
-These are style examples. Every number is a `{field.id}` ref. Nets and deltas
-keep their sign, with words that carry no direction of their own (netted, came
-to, would have added); only money lost (a finding's impact, costs) is unsigned,
-`{field.id|abs}`, after "cost you" or "would have saved you". They show the
-voice: calm, short sentences, a number in every claim, the plan judged over the
-sample, the behavior named and priced rather than the person, and a single
-small rule whose success is keeping it. The ids below are illustrations only.
-Cite the ids that exist in this trader's registry, never these ones unless they
-are there, and use a line's framing only when the record backs it: the leak
-lines need a finding with a positive impact or a sim labelled "strong" or
-"worth_testing"; the last line is for a record where neither exists.
+These are style examples. Every number is a `{field.id}` ref: nets and deltas
+signed with words that carry no direction (netted, came to, would have added),
+money lost `{field.id|abs}` after "cost you" or "would have saved you". The ids
+are illustrations: cite only ids in this trader's registry. Use a line's framing
+only when the record backs it: the leak line needs evidence (a finding with a
+positive impact, or a finding or sim labelled "strong" or "worth_testing"); the
+"paid it cleanly" line needs a median loss within 1R and `meta.r_source` other
+than "median_loss"; the final lines are for a record with no evidence, each
+for its own case.
 
 An execution leak, not a lack of skill (headline or finding evidence):
 
@@ -30,8 +28,12 @@ The near-term rule, where success is keeping it:
 
 A losing run, tied to the numbers (finding evidence or a target's "why"):
 
-> Your longest run of losses was {core.longest_losing_streak}. With a win rate of {core.win_rate}, runs like that will keep turning up even when you follow every rule; that is what a distribution looks like up close. At {core.rr_achieved} reward to risk you needed {core.breakeven_wr} to clear costs. Judge the plan over the next 100 trades, not over today.
+> Your longest run of losses was {core.longest_losing_streak}. With a win rate of {core.win_rate}, runs like that will keep turning up even when you follow every rule. Judge the plan over the next 100 trades, not over today.
 
-Clean data, when no finding cost money and no sim did better than "none":
+Clean data, no evidence, and the engine lists `starter` rules (level new only):
 
-> Over {core.n} trades, nothing in your record stands out from chance yet, and that is not a verdict on you: the sample can't tell yet. So the job now is simple. Follow the starter rules exactly, log every trade, and let the next report judge clean data.
+> Over {core.n} trades, nothing in your record stands out from chance yet, and that is not a verdict on you: the sample can't tell yet. The job now: follow the starter rules exactly, log every trade, and let the next report judge clean data.
+
+Clean data, no evidence, and `starter` is empty (no rules to cite):
+
+> Over {core.n} trades, nothing in your record stands out from chance yet, and that is not a verdict on you. The job now is consistency: trade your usual plan the same way each session and log every trade, so the next report has clean data to judge.
