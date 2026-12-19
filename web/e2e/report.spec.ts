@@ -51,7 +51,7 @@ test("a ready report renders in the §8.4 order; another trader gets a 404", asy
   expect((await report.innerText()).trim().endsWith("Not investment advice.")).toBe(true);
   await expect(report.getByText("Strong", { exact: true })).toBeVisible();
   await expect(report.getByText("Worth testing", { exact: true })).toBeVisible();
-  await expect(report.getByText("41.7%", { exact: true })).toBeVisible();
+  await expect(report.locator('[data-section="where-you-stand"]').getByText("41.7%", { exact: true })).toBeVisible();
   const adopt = report.getByRole("checkbox", { name: "Adopt: At most 2 trades a day" });
   await adopt.check();
   await expect(adopt).toBeChecked();
