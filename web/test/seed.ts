@@ -48,7 +48,12 @@ export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUse
   });
   const ready = await seedReport(db, wrapper, trader.id, "ready");
   const held = await seedReport(db, wrapper, trader.id, "held");
-  await db.insert(s.plans).values({ traderId: trader.id, cycleNo: 1, rules: [], targets: [] });
+  await db.insert(s.plans).values({
+    traderId: trader.id,
+    cycleNo: 1,
+    planEnc: await encryptJson({ rules: [], targets: [] }, wrapper, { table: "plans", traderId: trader.id }),
+    sourceReportId: ready.id,
+  });
   await db.insert(s.jobs).values({
     traderId: trader.id,
     kind: "report",

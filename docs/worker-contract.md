@@ -128,7 +128,20 @@ Indexes: `jobs_queued_idx` (partial, `id WHERE status = 'queued'`) serves the
 claim; `jobs_running_locked_idx` (`locked_at WHERE status = 'running'`) serves
 the stale-lease sweep.
 
-### `plans`, `share_links`, `column_maps` (—)
+### `plans` (R)
+
+The web writes plans when the trader adopts rules on a report (`web/lib/plans.ts`). One row per
+cycle; the current plan is the trader's highest `cycle_no`. Re-adopting inserts the next cycle,
+and only after the trader confirms.
+
+| Column             | Value                                                                       |
+|--------------------|-----------------------------------------------------------------------------|
+| `cycle_no`         | 1, 2, …; unique per trader.                                                 |
+| `plan_enc`         | Envelope of `{"rules": [RuleSpec…], "targets": [{"metric_id", "target"}…]}`, context `plans:<trader_id>`. Rules are engine RuleSpec JSON exactly as the report's playbook wrote them (computed `id` included); `target` is a decimal string copied from the report's EngineResult (`target.<metric_id>.target`). Together with `adopted_at` this is `coach_engine.tracking.Plan`. |
+| `source_report_id` | The report the rules were adopted from; NULL once it is deleted.            |
+| `adopted_at`       | The cycle starts at the first decision entered at or after it.              |
+
+### `share_links`, `column_maps` (—)
 
 Web-only. `column_maps.map` is a saved `ColumnMap` JSON (header names only); the web sends it to
 `/preview` and `/analyze` as `column_map`. `share_links.token_hash` is the SHA-256 of the share token; the token
@@ -218,6 +231,7 @@ the trader who owns the upload and never logs it.
 | `fills.payload_enc`         | `fills:<trader_id>`    |
 | `reports.engine_result_enc` | `reports:<trader_id>`  |
 | `reports.report_enc`        | `reports:<trader_id>`  |
+| `plans.plan_enc`            | `plans:<trader_id>`    |
 
 `<trader_id>` is `str(uuid)` of the row's own `trader_id`, read from the row
 (for `fills`, the `trader_id` column), not from the job payload.

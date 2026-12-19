@@ -181,6 +181,11 @@ export const reports = pgTable(
   (t) => [index("reports_trader_idx").on(t.traderId)],
 );
 
+/**
+ * A trader's adopted plans, one row per cycle (spec §9.5). The current plan is
+ * the highest cycle_no. Adopting again inserts the next cycle_no, and only once
+ * the trader confirms (lib/plans.ts). Earlier rows are kept as history.
+ */
 export const plans = pgTable(
   "plans",
   {
@@ -189,11 +194,22 @@ export const plans = pgTable(
       .notNull()
       .references(() => traders.id, { onDelete: "cascade" }),
     cycleNo: integer("cycle_no").notNull(),
-    rules: jsonb("rules").notNull(),
-    targets: jsonb("targets").notNull(),
-    adoptedAt: timestamp("adopted_at", { withTimezone: true }),
+    /**
+     * Envelope of {"rules": RuleSpec[], "targets": [{"metric_id", "target"}]},
+     * context "plans:<trader_id>". The rules are engine RuleSpecs exactly as the
+     * report wrote them; each target is a decimal string. Trader-derived, so
+     * never stored in plaintext.
+     */
+    planEnc: bytea("plan_enc").notNull(),
+    /** The report the rules were adopted from; NULL once that report is deleted. */
+    sourceReportId: uuid("source_report_id").references(() => reports.id, { onDelete: "set null" }),
+    /** The cycle starts at the trader's first decision entered at or after this time. */
+    adoptedAt: timestamp("adopted_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [unique("plans_trader_cycle_key").on(t.traderId, t.cycleNo)],
+  (t) => [
+    unique("plans_trader_cycle_key").on(t.traderId, t.cycleNo),
+    check("plans_cycle_no_positive", sql`${t.cycleNo} >= 1`),
+  ],
 );
 
 export const jobs = pgTable(
@@ -267,4 +283,5 @@ export type NewAccount = typeof accounts.$inferInsert;
 export type Fill = typeof fills.$inferSelect;
 export type Report = typeof reports.$inferSelect;
 export type Job = typeof jobs.$inferSelect;
+export type PlanRow = typeof plans.$inferSelect;
 export type ColumnMapRow = typeof columnMaps.$inferSelect;
