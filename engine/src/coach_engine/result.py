@@ -55,7 +55,7 @@ from coach_engine.segments import OTHER, RBasis, Segment, build_segments, loss_f
 from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
 from coach_engine.targets import target_candidates
-from coach_engine.true_r import RootStops, match_stops, order_stop_r
+from coach_engine.true_r import RootStops, has_usable_stop, match_stops, order_stop_r
 
 NEW_TRADER_N = 30  # spec 9.6: "new" under about 30 decisions
 WEIGHTS = {"strong": Decimal(1), "worth_testing": Decimal("0.5")}
@@ -179,11 +179,12 @@ class RootR(BaseModel):
     value; "median_loss": |median net per contract| over the root's losing decisions;
     "none": none of these, so the root has no R and its decisions count 0 toward
     R-based day measures (a warning says so). n_matched / n_trades: trades with a
-    matched stop, of the root's trades, set only when an order history was given."""
+    matched stop, of the root's trades, set only when an order history was given;
+    left out of every dump otherwise, so output without one is as before true R."""
     usd: Decimal | None
     source: RSource
-    n_matched: int | None = None
-    n_trades: int | None = None
+    n_matched: int | None = PydField(default=None, exclude_if=lambda v: v is None)
+    n_trades: int | None = PydField(default=None, exclude_if=lambda v: v is None)
 
 
 class Meta(BaseModel):
@@ -745,12 +746,18 @@ def analyze(
             "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
         for root, x in r_info.items() if x.source == "none"
     ]
-    warnings += [
-        WarningItem(message=(
-            f"order history: a protective stop matched {x.n_matched} of {x.n_trades} trades on "
-            f"{root}, under 80%, so R on {root} keeps the {x.source.replace('_', ' ')} source."))
-        for root, x in r_info.items() if x.n_trades is not None and x.source != "order_stop"
-    ]
+    if orders is not None and not has_usable_stop(orders):
+        warnings.append(WarningItem(message=(
+            "order history: it held no usable stop orders, so R keeps its existing source on "
+            "every root.")))
+    elif orders is not None:
+        warnings += [
+            WarningItem(message=(
+                f"order history: a protective stop matched {x.n_matched} of {x.n_trades} trades "
+                f"on {root}, under 80%, so R on {root} keeps the {x.source.replace('_', ' ')} "
+                "source."))
+            for root, x in r_info.items() if x.n_trades is not None and x.source != "order_stop"
+        ]
     if level == "new" and own_stop_pts is None:
         warnings.append(WarningItem(message=(
             f"no stated stop on {primary}, so the starter plan has no daily stop: it is set in R "

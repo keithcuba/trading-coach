@@ -53,7 +53,8 @@ class Trade(BaseModel):
     outcome: Outcome | None = None
     added_to_loser: bool = False
     # Set by true_r.match_stops when an order history holds this position's protective
-    # stop (spec 6): the last stop price before the exit, the planned risk in dollars
+    # stop (spec 6): the stop price that sets R (the first stop in force at entry, or a
+    # wider one it was later moved to), the planned risk in dollars
     # (|average entry - stop| x point value x max_qty) and r_true = net / planned risk.
     stop_price: Decimal | None = None
     planned_risk_usd: Decimal | None = None

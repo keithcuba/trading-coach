@@ -30,11 +30,11 @@ def fill(side, qty, price, ts, *, acct=ACCT, symbol="MES 03-26") -> Fill:
 
 
 def stop(side, price, placed, *, acct=ACCT, symbol="MES 03-26", type_="stop",
-         status="working", order_id=None) -> Order:
+         status="working", order_id=None, cancelled=None, filled=None) -> Order:
     root, expiry = parse_symbol(symbol)
     return Order(account=acct, symbol=symbol, root=root, expiry=expiry, side=side, type=type_,
                  stop_price=D(str(price)) if price is not None else None, status=status,
-                 placed_ts=placed, order_id=order_id)
+                 placed_ts=placed, order_id=order_id, cancelled_ts=cancelled, filled_ts=filled)
 
 
 def one_trade(fills):
@@ -75,50 +75,184 @@ def test_unmatched_trade_has_no_r_true():
     assert m.r_true is None
 
 
-def test_moved_stop_uses_last_price_before_exit():
+def test_tightened_stop_keeps_the_initial_r():
+    # ruling I3: 1R is the first protective stop in force at entry; tightening never changes it
     t = long_trade()
     orders = [
-        stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1", status="cancelled"),
-        stop("S", "4998", T0 + timedelta(minutes=1), order_id="O2", status="cancelled"),
+        stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1", status="cancelled",
+             cancelled=T0 + timedelta(minutes=1)),
+        stop("S", "4998", T0 + timedelta(minutes=1), order_id="O2", status="cancelled",
+             cancelled=T0 + timedelta(minutes=4)),
         # placed after the exit: not this trade's stop
         stop("S", "4990", T0 + timedelta(minutes=5), order_id="O3"),
     ]
     (m,) = match_stops([t], list(reversed(orders)))  # input order does not matter
-    assert m.stop_price == D("4998")
-    assert m.planned_risk_usd == D(10)
-    assert m.r_true == D("28.76") / D(10)
+    assert m.stop_price == D("4996")
+    assert m.planned_risk_usd == D(20)
+    assert m.r_true == D("28.76") / D(20)
 
 
-def test_moved_stop_same_order_id_rows():
+def test_trailed_stop_does_not_inflate_r():
+    # the review's example: long 5000, initial stop 4996 trailed to 4999, out at 5006 -> 1.44R, not 5.75R
+    t = long_trade()
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1"),
+              stop("S", "4998", T0 + timedelta(minutes=1), order_id="O1"),
+              stop("S", "4999", T0 + timedelta(minutes=2), order_id="O1")]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+    assert m.r_true == D("28.76") / D(20)
+
+
+def test_widened_stop_overrides_the_initial_r():
     # a modify shown as another row of the same order, at the time the new price took effect
     t = long_trade()
     orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1"),
-              stop("S", "4997", T0 + timedelta(minutes=2), order_id="O1")]
+              stop("S", "4994", T0 + timedelta(minutes=1), order_id="O1")]
     (m,) = match_stops([t], orders)
-    assert m.stop_price == D("4997")
+    assert (m.stop_price, m.planned_risk_usd) == (D("4994"), D(30))  # 6 pts x $5
+    # widened, then tightened again: R stays at the widest distance
+    orders.append(stop("S", "4998", T0 + timedelta(minutes=2), order_id="O1"))
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4994"), D(30))
+    # widened by cancel/replace (a new order id) counts the same way
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1", status="cancelled",
+                   cancelled=T0 + timedelta(minutes=1)),
+              stop("S", "4993", T0 + timedelta(minutes=1), order_id="O2")]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4993"), D(35))
 
 
 # --- timing --------------------------------------------------------------------
 
-def test_stop_placed_before_entry_or_after_exit_not_matched():
+def test_stop_gone_before_entry_or_placed_at_exit_not_matched():
     t = long_trade()
-    before = stop("S", "4996", T0 - timedelta(seconds=1))
+    cancelled_before = stop("S", "4996", T0 - timedelta(seconds=5), status="cancelled",
+                            cancelled=T0 - timedelta(seconds=1))
+    filled_before = stop("S", "4996", T0 - timedelta(seconds=5), status="filled",
+                         filled=T0 - timedelta(seconds=1))
     at_exit = stop("S", "4996", T0 + timedelta(minutes=4))
     after = stop("S", "4996", T0 + timedelta(minutes=4, seconds=1))
-    (m,) = match_stops([t], [before, at_exit, after])
+    (m,) = match_stops([t], [cancelled_before, filled_before, at_exit, after])
     assert m.r_true is None
     at_entry = stop("S", "4996", T0)
     (m,) = match_stops([t], [at_entry])
     assert m.planned_risk_usd == D(20)
 
 
-def test_stop_at_or_through_entry_is_no_planned_risk():
-    # moved to break-even (or into profit) before the exit: no risk left to measure
+# ruling I2: a stop still working at entry, placed after the previous trade on that account
+# and root exited, is the protective stop (a bracket/OSO stop is placed with the entry order)
+
+def test_bracket_stop_placed_just_before_a_market_fill_matches():
     t = long_trade()
-    orders = [stop("S", "4996", T0 + timedelta(seconds=2)),
-              stop("S", "5000", T0 + timedelta(minutes=3))]
+    (m,) = match_stops([t], [stop("S", "4996", T0 - timedelta(milliseconds=50))])
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+
+
+def test_bracket_stop_placed_with_a_resting_limit_matches():
+    t = long_trade()
+    bracket = stop("S", "4996", T0 - timedelta(minutes=3), status="cancelled",
+                   cancelled=T0 + timedelta(minutes=4))  # OCO-cancelled at the exit
+    (m,) = match_stops([t], [bracket])
+    assert m.planned_risk_usd == D(20)
+
+
+def test_stale_stop_from_the_previous_position_does_not_match():
+    first = long_trade(start=T0 - timedelta(minutes=10))  # out at T0 - 6 min
+    second = long_trade()
+    # placed during the first trade and never cancelled: it was the first trade's stop
+    stale = stop("S", "4990", T0 - timedelta(minutes=9))
+    m1, m2 = match_stops([first, second], [stale])
+    assert m1.planned_risk_usd == D(50)  # 10 pts x $5: the first trade's own stop
+    assert m2.r_true is None
+    # a stop placed after the first trade exited, still working at the second's entry: matches
+    fresh = stop("S", "4996", T0 - timedelta(minutes=1))
+    _, m2 = match_stops([first, second], [stale, fresh])
+    assert (m2.stop_price, m2.planned_risk_usd) == (D("4996"), D(20))
+
+
+def test_previous_trade_on_another_account_does_not_block_a_bracket():
+    other = long_trade(start=T0 - timedelta(minutes=10), acct="BRAVO-ACCT-90417")
+    t = long_trade()
+    early = stop("S", "4996", T0 - timedelta(minutes=9))  # before BRAVO's exit, ALPHA's account
+    _, m = match_stops([other, t], [early])
+    assert m.planned_risk_usd == D(20)
+
+
+def test_pre_entry_stop_wins_over_a_later_tightened_one():
+    t = long_trade()
+    orders = [stop("S", "4996", T0 - timedelta(milliseconds=50), order_id="B1"),
+              stop("S", "4999", T0 + timedelta(minutes=1), order_id="B1")]
     (m,) = match_stops([t], orders)
-    assert (m.stop_price, m.planned_risk_usd, m.r_true) == (None, None, None)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+
+
+# M3: of several candidate stops, prefer one still working at the exit
+
+def test_stop_pulled_before_exit_loses_to_one_still_working():
+    t = long_trade()
+    pulled = stop("S", "4995", T0 - timedelta(seconds=1), status="cancelled",
+                  cancelled=T0 + timedelta(minutes=2))  # cancelled, nothing replaced it
+    working = stop("S", "4997", T0 - timedelta(seconds=2))
+    (m,) = match_stops([t], [pulled, working])
+    assert (m.stop_price, m.planned_risk_usd) == (D("4997"), D(15))
+
+
+def test_cancel_replace_chain_counts_as_still_working():
+    t = long_trade()
+    replaced = stop("S", "4995", T0 - timedelta(seconds=1), status="cancelled",
+                    cancelled=T0 + timedelta(minutes=1))
+    replacement = stop("S", "4998", T0 + timedelta(minutes=1))  # tightened by cancel/replace
+    pulled = stop("S", "4997", T0 - timedelta(seconds=2), status="cancelled",
+                  cancelled=T0 + timedelta(minutes=2))
+    (m,) = match_stops([t], [replaced, replacement, pulled])
+    assert (m.stop_price, m.planned_risk_usd) == (D("4995"), D(25))
+
+
+def test_oco_cancel_just_after_exit_is_still_working():
+    t = long_trade()
+    oco = stop("S", "4995", T0 - timedelta(seconds=1), status="cancelled",
+               cancelled=T0 + timedelta(minutes=4, milliseconds=300))
+    pulled = stop("S", "4997", T0 - timedelta(milliseconds=500), status="cancelled",
+                  cancelled=T0 + timedelta(minutes=1))
+    (m,) = match_stops([t], [oco, pulled])
+    assert m.stop_price == D("4995")
+
+
+def test_only_a_pulled_stop_still_counts():
+    t = long_trade()
+    pulled = stop("S", "4996", T0 + timedelta(seconds=2), status="cancelled",
+                  cancelled=T0 + timedelta(minutes=2))
+    (m,) = match_stops([t], [pulled])
+    assert m.planned_risk_usd == D(20)
+
+
+# M4: the stop must be on the trade's contract month, not only its root
+
+def test_stop_on_another_contract_month_does_not_match():
+    t = long_trade()
+    (m,) = match_stops([t], [stop("S", "4996", T0 + timedelta(seconds=2), symbol="MES 06-26")])
+    assert m.r_true is None
+    (m,) = match_stops([t], [stop("S", "4996", T0 + timedelta(seconds=2), symbol="MES 06-26"),
+                             stop("S", "4997", T0 + timedelta(seconds=3))])
+    assert m.stop_price == D("4997")
+
+
+def test_stop_trailed_to_break_even_keeps_its_original_r():
+    # ruling I3: moved to break-even (or into profit) before the exit, the trade stays matched
+    t = long_trade()
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1"),
+              stop("S", "5000", T0 + timedelta(minutes=2), order_id="O1"),
+              stop("S", "5003", T0 + timedelta(minutes=3), order_id="O1")]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+    assert m.r_true == D("28.76") / D(20)
+
+
+def test_initial_stop_at_or_through_entry_is_no_planned_risk():
+    t = long_trade()
+    for price in ("5000", "5001"):
+        (m,) = match_stops([t], [stop("S", price, T0 + timedelta(seconds=2))])
+        assert (m.stop_price, m.planned_risk_usd, m.r_true) == (None, None, None)
 
 
 # --- scale-in and partial fills ---------------------------------------------------
@@ -129,14 +263,19 @@ def test_scale_in_uses_the_positions_stop():
              fill("S", 1, 5008, T0 + timedelta(minutes=3)), fill("S", 1, 5010, T0 + timedelta(minutes=4))]
     t = one_trade(fills)
     assert t.max_qty == 2
-    # the stop was placed after the first fill and moved after the add (one stop for the position)
-    orders = [stop("S", "4996", T0 + timedelta(seconds=1)),
-              stop("S", "4997", T0 + timedelta(minutes=1, seconds=1))]
+    # the stop was placed after the first fill and moved up after the add (one stop for the position)
+    orders = [stop("S", "4996", T0 + timedelta(seconds=1), order_id="O1"),
+              stop("S", "4997", T0 + timedelta(minutes=1, seconds=1), order_id="O1")]
     (m,) = match_stops([t], orders)
-    # average entry 5001, stop 4997: 4 pts x $5 x 2 contracts
-    assert m.stop_price == D("4997")
-    assert m.planned_risk_usd == D(40)
-    assert m.r_true == t.net_usd / D(40)
+    # the initial stop sets R (ruling I3): average entry 5001, stop 4996: 5 pts x $5 x 2 contracts
+    assert m.stop_price == D("4996")
+    assert m.planned_risk_usd == D(50)
+    assert m.r_true == t.net_usd / D(50)
+    # moved down after the add (wider from the average entry): that wider stop is R
+    orders = [stop("S", "4996", T0 + timedelta(seconds=1), order_id="O1"),
+              stop("S", "4995", T0 + timedelta(minutes=1, seconds=1), order_id="O1")]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4995"), D(60))
 
 
 def test_short_trade_stop_is_a_buy_above():
@@ -255,7 +394,38 @@ def test_no_orders_leaves_r_untouched():
     fills, _ = _history(n_days=5)
     base = analyze(fills, {})
     assert base.meta.r["MES"].n_matched is None and "meta.r.MES.n_matched" not in base.registry.fields
+    # I1: no n_matched / n_trades keys at all, in to_json or in llm_view
+    assert "n_matched" not in base.to_json()
+    assert json.loads(base.to_json())["meta"]["r"]["MES"] == {"usd": "18.74", "source": "median_loss"}
+    assert base.llm_view()["meta"]["r"]["MES"] == {"usd": "18.74", "source": "median_loss"}
+    assert base.meta.r["MES"].model_dump() == {"usd": D("18.74"), "source": "median_loss"}
     assert analyze(fills, {}, orders=[]).meta.r["MES"].source == "median_loss"
+
+
+def test_bracket_stops_before_entry_switch_r_to_order_stop():
+    fills, entries = _history(n_days=5)
+    brackets = [stop("S", "4998", t - timedelta(milliseconds=50), status="cancelled",
+                     cancelled=t + timedelta(minutes=4)) for t in entries]
+    r = analyze(fills, {}, orders=brackets)
+    assert r.meta.r["MES"].source == "order_stop"
+    assert (r.meta.r["MES"].n_matched, r.meta.r["MES"].n_trades) == (15, 15)
+
+
+@pytest.mark.parametrize("orders", [
+    [],
+    [stop("S", None, T0, type_="limit"), stop("S", "4990", T0, status="rejected")],
+], ids=["empty", "no_usable_stop"])
+def test_order_history_without_stops_warns_once(orders):
+    # M5: one warning for the whole history, not one per root
+    fills, entries = _history(n_days=5)
+    nq = [fill("B", 1, 21000, entries[0] + timedelta(minutes=10), symbol="MNQ 03-26"),
+          fill("S", 1, 20990, entries[0] + timedelta(minutes=12), symbol="MNQ 03-26")]
+    r = analyze(fills + nq, {}, orders=orders)
+    msgs = [w.message for w in r.warnings if "order history" in w.message]
+    assert msgs == [("order history: it held no usable stop orders, so R keeps its existing "
+                     "source on every root.")]
+    assert r.meta.r["MES"].source == "median_loss"
+    assert (r.meta.r["MES"].n_matched, r.meta.r["MES"].n_trades) == (0, 15)
 
 
 def test_order_stop_beats_stated_stop():
@@ -371,3 +541,13 @@ def test_cli_orders_needs_a_map(tmp_path, ocmap, capsys):
     code, _, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "missing.csv"),
                         "--orders-map", str(tmp_path / "omap.json"))
     assert code == 1 and "file not found" in err
+
+
+# --- docs (review Minor 1 and 2) ---------------------------------------------------
+
+def test_system_prompt_describes_the_order_stop_source():
+    from coach_engine.coach import starter
+    system = (Path(starter.__file__).parent / "prompts" / "system.md").read_text()
+    assert "order_stop" in system
+    assert "stop orders" in system
+    assert "order stop" in starter.__doc__ and "order stop" in starter.starter_rules.__doc__

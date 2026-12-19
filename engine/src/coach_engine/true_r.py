@@ -1,17 +1,34 @@
 """True R from order history (spec 6, Task 29b).
 
-match_stops() finds each trade's protective stop in an order history: an order on
-the same account and root, on the side opposite the position (a sell stop under a
-long, a buy stop over a short), of a stop type (models.STOP_TYPES), not rejected,
-and placed while the position was open: at or after the entry, before the exit. A
-stop the trader moved shows up as another row placed later (models.Order), so the
-last one placed before the exit is the stop that counts. One stop covers the whole
+match_stops() finds each trade's protective stop in an order history. A candidate is
+an order on the trade's account, root and contract month, on the side opposite the
+position (a sell stop under a long, a buy stop over a short), of a stop type
+(models.STOP_TYPES), not rejected, with a stop price. Each order row is one stop
+price in force from its placed_ts until it was cancelled, filled, or superseded by a
+later row of the same order_id (a modify); a stop moved by cancel/replace is a new
+order placed when the old one was cancelled.
+
+1R is the first protective stop in force at entry (review ruling I3):
+- a stop working at entry: placed at or before the entry, after the previous trade on
+  that account and root exited (so not an earlier position's stop), and not cancelled
+  or filled by the entry. This is how a bracket/OSO stop shows up: it is placed with
+  the entry order, ms (market) or minutes (resting limit) before the fill (ruling I2).
+- else the first stop placed while the position was open (at or after the entry,
+  before the exit).
+Of several such stops, one still working at the exit wins over one pulled before it
+(M3): a stop counts as still working if it lasted until the exit (within SLACK: an OCO
+cancels just after the exit fill) or was replaced, within SLACK of its end, by a stop
+that did. Then the one placed nearest the entry.
+A stop later widened beyond that initial distance overrides it: R is the widest
+distance of the stops placed while the position was open that were still working at
+the exit (the protective chain). Tightening or trailing never changes R, so a trade
+trailed to break-even or into profit keeps its original R. One stop covers the whole
 position, scale-ins included.
 
 Planned risk = |average entry price - stop| x point value x max_qty, the same per
 contract basis as 1R everywhere else (segments.r_multiple); r_true = net / planned
-risk. A last stop at or through the average entry (moved to break-even or into
-profit) leaves no risk to measure: the trade stays unmatched.
+risk. An initial stop at or through the average entry, never widened past it, leaves
+no risk to measure: the trade stays unmatched.
 
 order_stop_r() lifts that to the R the rest of the engine uses. Scope is the root,
 because 1R is set per root (result._root_r): when at least MATCH_SHARE of a root's
@@ -27,13 +44,55 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from decimal import Decimal
+from itertools import pairwise
 from statistics import median
 
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.models import STOP_TYPES, Decision, Order, Trade
 
 MATCH_SHARE = Decimal("0.8")
+SLACK = timedelta(seconds=2)  # an OCO cancel just after the exit; a cancel/replace gap
+
+
+def _usable(o: Order) -> bool:
+    return o.type in STOP_TYPES and o.status != "rejected" and o.stop_price is not None
+
+
+def has_usable_stop(orders: Sequence[Order]) -> bool:
+    """Whether an order history holds any stop order match_stops could use."""
+    return any(_usable(o) for o in orders)
+
+
+@dataclass(frozen=True)
+class _Row:
+    order: Order
+    end: datetime | None  # when this stop price stopped being in force; None: never seen to
+
+    @property
+    def placed(self) -> datetime:
+        return self.order.placed_ts
+
+
+def _rows(orders: Sequence[Order]) -> list[_Row]:
+    """Usable stop rows with their end: cancel, fill, or the next row of the same order."""
+    nxt: dict[int, datetime] = {}
+    by_id: dict[tuple[str, str], list[Order]] = defaultdict(list)
+    for o in orders:
+        if o.order_id is not None:
+            by_id[(o.account, o.order_id)].append(o)
+    for chain in by_id.values():
+        chain.sort(key=lambda o: o.placed_ts)
+        for a, b in pairwise(chain):
+            nxt[id(a)] = b.placed_ts
+    out = []
+    for o in orders:
+        if not _usable(o):
+            continue
+        ends = [x for x in (o.cancelled_ts, o.filled_ts, nxt.get(id(o))) if x is not None]
+        out.append(_Row(o, min(ends) if ends else None))
+    return out
 
 
 def _avg_entry(t: Trade) -> Decimal:
@@ -41,35 +100,64 @@ def _avg_entry(t: Trade) -> Decimal:
     return sum((leg.entry_price * leg.qty for leg in t.legs), Decimal(0)) / qty
 
 
-def _protective(t: Trade, orders: Sequence[Order]) -> Order | None:
-    """The last stop placed while t was open, on t's account and root, opposite side."""
+def _distance(t: Trade, r: _Row) -> Decimal:
+    """Points from t's average entry to r's stop, positive on the losing side."""
+    assert r.order.stop_price is not None
+    sign = 1 if t.direction == "long" else -1
+    return (_avg_entry(t) - r.order.stop_price) * sign
+
+
+def _protective(t: Trade, rows: Sequence[_Row], prev_exit: datetime | None) -> _Row | None:
+    """The stop that sets t's R (see the module docstring), or None."""
     side = "S" if t.direction == "long" else "B"
-    found = [o for o in orders
-             if o.account == t.account and o.root == t.root and o.side == side
-             and o.type in STOP_TYPES and o.status != "rejected" and o.stop_price is not None
-             and t.entry_ts <= o.placed_ts < t.exit_ts]
-    return max(found, key=lambda o: o.placed_ts) if found else None
+    mine = [r for r in rows
+            if r.order.account == t.account and r.order.root == t.root
+            and r.order.expiry == t.expiry and r.order.side == side and r.placed < t.exit_ts]
+    carried: dict[int, bool] = {}
+
+    def to_exit(r: _Row) -> bool:
+        if id(r) not in carried:
+            carried[id(r)] = False  # guards a cycle of same-time rows
+            end = r.end
+            carried[id(r)] = end is None or end >= t.exit_ts - SLACK or any(
+                abs(n.placed - end) <= SLACK and n.placed > r.placed and to_exit(n) for n in mine)
+        return carried[id(r)]
+
+    at_entry = [r for r in mine if r.placed <= t.entry_ts
+                and (prev_exit is None or r.placed > prev_exit)
+                and (r.end is None or r.end > t.entry_ts)]
+    opened = [r for r in mine if t.entry_ts < r.placed]
+    pool = at_entry or opened
+    if not pool:
+        return None
+    initial = min(pool, key=lambda r: (not to_exit(r), abs(r.placed - t.entry_ts)))
+    widened = [r for r in opened if to_exit(r) and _distance(t, r) > _distance(t, initial)]
+    return max(widened, key=lambda r: (_distance(t, r), r.placed)) if widened else initial
 
 
 def match_stops(trades: Sequence[Trade], orders: Sequence[Order]) -> list[Trade]:
     """Copies of trades, in order, with stop_price / planned_risk_usd / r_true set
     where a protective stop matched (see the module docstring)."""
-    by_key: dict[tuple[str, str], list[Order]] = defaultdict(list)
-    for o in orders:
-        by_key[(o.account, o.root)].append(o)
+    by_key: dict[tuple[str, str], list[_Row]] = defaultdict(list)
+    for r in _rows(orders):
+        by_key[(r.order.account, r.order.root)].append(r)
+    exits: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    for t in trades:
+        exits[(t.account, t.root)].append(t.exit_ts)
     out: list[Trade] = []
     for t in trades:
-        o = _protective(t, by_key.get((t.account, t.root), []))
-        if o is None or o.stop_price is None:
+        key = (t.account, t.root)
+        prev = max((x for x in exits[key] if x <= t.entry_ts), default=None)
+        r = _protective(t, by_key.get(key, []), prev)
+        if r is None or r.order.stop_price is None:
             out.append(t)
             continue
-        sign = 1 if t.direction == "long" else -1
-        per_contract = (_avg_entry(t) - o.stop_price) * sign * CONTRACT_SPECS[t.root].point_value
+        per_contract = _distance(t, r) * CONTRACT_SPECS[t.root].point_value
         if per_contract <= 0:
             out.append(t)
             continue
         risk = per_contract * t.max_qty
-        out.append(t.model_copy(update={"stop_price": o.stop_price, "planned_risk_usd": risk,
+        out.append(t.model_copy(update={"stop_price": r.order.stop_price, "planned_risk_usd": risk,
                                         "r_true": t.net_usd / risk}))
     return out
 
