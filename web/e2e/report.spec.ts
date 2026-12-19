@@ -55,7 +55,11 @@ test("a ready report renders in the §8.4 order; another trader gets a 404", asy
   const adopt = report.getByRole("checkbox", { name: "Adopt: At most 2 trades a day" });
   await adopt.check();
   await expect(adopt).toBeChecked();
-  await expect(report.getByRole("row", { name: /Win rate/ })).toBeVisible();
+  const winRate = report.getByRole("row", { name: /Win rate/ });
+  await expect(winRate).toBeVisible();
+  // Baseline and next-100 target, as the engine wrote them.
+  await expect(winRate.getByRole("cell", { name: "41.7%", exact: true })).toBeVisible();
+  await expect(winRate.getByRole("cell", { name: "45.0%", exact: true })).toBeVisible();
 
   const other = await (await browser.newContext()).newPage();
   await signIn(other, `${user}-other`);
