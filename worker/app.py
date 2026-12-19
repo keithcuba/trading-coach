@@ -16,6 +16,7 @@ POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser 
         open_positions [...], tz_warning (the time-zone cluster warning or null),
         warnings [...], orders (null without an orders file, else {file, n_orders,
         n_stop_orders, accounts, unreadable_rows, warnings})}
+    Every 422 detail about the orders file starts with "[orders] " (ORDERS_PREFIX).
     An orders file that isn't a Tradovate orders export (`_timestamp`, Account,
     Contract, B/S, Type, Stop Price) or holds no readable order -> 422.
     -> {"status": "needs_mapping", file, header, map_fields}: no parser recognises the
@@ -31,7 +32,10 @@ POST /analyze  multipart: upload_id (an uploads row made by the web app: its tra
     needs_accounts. Then stores each fill encrypted (envelope v1, one data key per
     fill, context fills:<trader_id>) with its keyed fingerprint, stores each order
     on one of the trader's accounts encrypted (context orders:<trader_id>; orders on
-    other accounts are skipped with a warning), marks the upload
+    other accounts are skipped with a count-only warning, never stored or guessed
+    onto an account: an order-only account would need its own account settings, and
+    a typo'd account must not become a new one; unreadable order rows are skipped
+    with a count-only warning too), marks the upload
     'parsed' with its warnings, creates a 'pending' report and queues a 'report'
     job (see jobs.py), all in one transaction. docs/worker-contract.md is the spec.
     -> {"status": "queued", upload_id, report_id, job_id (int), platform, files, n_fills,
@@ -70,6 +74,7 @@ from parsing import BadInput, NeedsMapping, Parsed, ParsedOrders, parse_orders_u
 
 MAX_FILES = 20
 MAX_FILE_BYTES = 20 * 1024 * 1024
+ORDERS_PREFIX = "[orders] "  # starts every 422 detail about the orders file (web lib/worker.ts)
 MAX_BODY_BYTES = MAX_FILES * MAX_FILE_BYTES + 1024 * 1024  # every file at its cap, plus form overhead
 TOKEN_ENV = "WORKER_TOKEN"
 REPORT_KINDS = ("initial", "cycle")
@@ -200,7 +205,8 @@ async def _save(files: list[UploadFile], into: Path, orders: UploadFile | None =
     for i, f in enumerate([*files, *([orders] if orders is not None else [])]):
         data = await f.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
-            raise BadInput(f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+            mark = ORDERS_PREFIX if orders is not None and i == len(files) else ""
+            raise BadInput(f"{mark}{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
         path = into / f"{i}.csv"  # never the client's name as a path
         path.write_bytes(data)
         out.append((Path(f.filename or f"file{i}.csv").name, path))
@@ -251,7 +257,12 @@ def _preview(parsed: Parsed, orders: ParsedOrders | None = None) -> dict:
 def _parse_both(saved: list[tuple[str, Path]], orders: tuple[str, Path] | None, platform: str,
                 source_tz: str | None, cmap: ColumnMap | None) -> tuple[Parsed, ParsedOrders | None]:
     parsed = parse_uploads(saved, platform, source_tz, cmap)
-    return parsed, (parse_orders_upload(*orders) if orders is not None else None)
+    if orders is None:
+        return parsed, None
+    try:
+        return parsed, parse_orders_upload(*orders)
+    except BadInput as e:  # marked, so a fills file of the same name is never blamed
+        raise BadInput(f"{ORDERS_PREFIX}{e}") from None
 
 
 @api.post("/preview")
@@ -322,6 +333,10 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
                       env.seal(o.model_dump_json().encode(), "orders", trader_id)) for o in keep])
             n_orders = len(keep)
             warnings += parsed_orders.warnings
+            if parsed_orders.unreadable_rows:  # a count only, never the rows' content
+                warnings.append({"message": f"{len(parsed_orders.unreadable_rows)} order row(s) in the orders "
+                                            "export couldn't be read and were skipped.",
+                                 "file": parsed_orders.file})
             if len(keep) < len(parsed_orders.orders):
                 warnings.append({"message": f"{len(parsed_orders.orders) - len(keep)} order row(s) on accounts "
                                             "you haven't added were skipped.", "file": parsed_orders.file})

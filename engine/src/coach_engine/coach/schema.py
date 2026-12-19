@@ -16,6 +16,12 @@ What this schema enforces, and what it leaves to the checker:
   (at least 1 finding for an experienced trader when the engine has one that cost
   money, at most 3 at level new, no duplicates, the starter plan at level new),
   plus the content rules of §9.4.
+- The schema is static: the RuleSpec union offers every rule kind, the process rule
+  `exit_at_plan` included, to every report, orders or not, so the model-facing JSON
+  schema is one fixed (cacheable) document. Whether a kind may appear is the
+  checker's call: exit_at_plan without the engine offering it (EngineResult.process)
+  and citing `process.exit_at_plan` is an unknown_ref / rule_not_simulated. The
+  EngineResult itself is byte-identical without orders.
 """
 
 from __future__ import annotations

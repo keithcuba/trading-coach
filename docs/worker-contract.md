@@ -110,11 +110,18 @@ warnings}`, or null without one) and `/analyze` (answer key `n_orders`: rows sto
 its header: `_timestamp`, `Account`, `Contract`, `B/S`, `Type`, `Stop Price`; `Status`,
 `Order ID`, `Fill Time`, `Cancelled Time` are used when present). Times are **UTC**: the engine
 (`coach_engine.parsers.orders`) reads each order's placed time from `_timestamp`, and the other
-time columns as UTC, whatever the upload's `source_tz`. A file that isn't such an export, or
-holds no readable order, is a 422 (`<file>: not a Tradovate orders export` / `<file>: no readable
-orders`) and nothing is stored. Rows are stored in the transaction that stores the fills (after
+time columns as UTC, whatever the upload's `source_tz`; `Fill Time` and `Cancelled Time` each
+get their own format, sniffed from the column's first non-blank value. A file that isn't such an export, or
+holds no readable order, is a 422 (`[orders] <file>: not a Tradovate orders export` / `[orders] <file>:
+no readable orders`) and nothing is stored. Every 422 detail about the orders file (these, `not UTF-8
+text`, `larger than N MB`, ...) starts with `[orders] `, so a fills file of the same name is never
+blamed for it. Rows are stored in the transaction that stores the fills (after
 the needs_accounts check), **only for accounts the trader already has**; the rest are skipped
-with an upload warning (no account names in it).
+with an upload warning (a count, no account names in it). Unknown accounts in the orders file
+never trigger needs_accounts and are never created: an order-only account has no fills to
+coach, and a typo must not become an account. Unreadable order rows are skipped with an upload
+warning too (`<n> order row(s) in the orders export couldn't be read and were skipped.`, a count
+only).
 
 | Column        | Value                                                                        |
 |---------------|------------------------------------------------------------------------------|
@@ -123,9 +130,13 @@ with an upload warning (no account names in it).
 | `payload_enc` | Envelope of the engine `Order` JSON (`order.model_dump_json()`), context `orders:<trader_id>`. One fresh data key per order. |
 
 Report and cycle review jobs load every order the trader has uploaded, in upload order, and
-merge them upload by upload (`parsing.merge_orders`): a row equal to one an earlier upload holds
-is the same order exported again and is dropped; copies within one upload are kept (as
-`ingest.dedupe` treats fills). A trader who never uploaded orders gets `orders=None`, so the
+merge them upload by upload (`parsing.merge_orders`). Rows with a Tradovate `Order ID` are
+deduped by (account, order id): only the rows of the upload showing that order's latest state
+are kept (terminal over working, then the latest time shown, then the longer modify chain; a
+tie goes to the later upload), so a working order exported again once filled or cancelled is
+superseded, whichever upload came first. Rows without an order id: a row equal to one an
+earlier upload holds is the same order exported again and is dropped; copies within one
+upload are kept (as `ingest.dedupe` treats fills). A trader who never uploaded orders gets `orders=None`, so the
 engine runs exactly as without an order history.
 
 ### `reports` (W)

@@ -218,7 +218,7 @@ describe("the orders export", () => {
   });
 
   it("a file that isn't an orders export: a fixed message that never names it", async () => {
-    answers.push({ status: 422, body: { detail: "APEX-9 orders.csv: not a Tradovate orders export" } });
+    answers.push({ status: 422, body: { detail: "[orders] APEX-9 orders.csv: not a Tradovate orders export" } });
     const res = await previewUpload(withOrders({ platform: "auto" }, orders("APEX-9 orders.csv")));
     expect(res).toMatchObject({ status: "error", message: expect.stringMatching(/^The orders export isn't a Tradovate orders export/) });
     expect(JSON.stringify(res)).not.toContain("APEX");

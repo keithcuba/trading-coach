@@ -4,23 +4,42 @@ stop loss and the profit target, never a clock).
 classify_exits() labels each closed trade by how its exit contracts were filled:
 
 - stop: filled by a protective stop order (models.STOP_TYPES: stop, stop-limit,
-  trailing stop), wherever it was by then (a stop trailed into profit still counts).
+  trailing stop), wherever it was by then (a stop trailed into profit still counts),
+  unless it was dragged to the market (below).
 - target: filled by a limit order on the profit side of the trade's average entry
   that was already working before the exit: placed by the entry (within true_r.SLACK,
-  as a bracket/OCO target is) or at least FLATTEN_WINDOW before the fill.
+  as a bracket/OCO target is) or at least FLATTEN_WINDOW before the fill, and placed
+  after the previous trade on that account and root exited (true_r's previous-exit
+  rule, whole-second stamps included): a limit left working from an earlier position
+  is not this trade's target. A target first placed mid-trade, at least
+  FLATTEN_WINDOW before it filled, counts as plan: a target the trader set and left.
 - manual: anything else: a market order, a limit placed at or just before the exit
-  to flatten (inside FLATTEN_WINDOW), a limit on the losing side, any other type.
+  to flatten (inside FLATTEN_WINDOW), a limit on the losing side, any other type,
+  and a stop or target dragged to the market.
+
+Dragged to the market (review I2): the row in force at the fill is a modify (a later
+row of the same order id) placed inside FLATTEN_WINDOW of the fill that changed the
+price. A limit modify always counts as a price change (the history has no limit-price
+column); a stop modify with the same stop price does not (it changed the quantity).
+Exempt, as a trail step: a trailing_stop order (its updates are automatic), or a
+stop whose late move tightened it (up under a long, down over a short) after an
+earlier move of the same order, placed before the window, tightened it too: the stop
+was already being trailed. A first tightening inside the window, or a widening, is a
+manual exit. Known gaps: a stop moved by cancel/replace (a new order id) placed
+inside the window reads as a fresh stop, not a drag (it can't be told from a stop
+placed just after a market entry and hit at once); a trader who drags a stop twice,
+once early and once at the last second, reads as a trail.
 
 Linking an exit fill to its order: by order id when the fill carries one (Tradovate
-fills have an `Order ID`) and the order history holds that id on the same account;
-a modify chain (rows sharing an order id) takes its first placed time and the type
-of the row in force at the fill. Without that link: an order on the same account,
-root, contract month and side, not rejected, whose filled time is within
-true_r.SLACK of the fill, the nearest; a tie between orders of different classes
-links none. The order history has no quantity or limit-price column (parsers.orders),
-so time and side are all the fallback can match on. A fill no order links to leaves
-its trade unclassified (exit_kind None): the history may not cover it, and calling
-it manual would be a guess.
+fills have an `Order ID`) and the order history holds that id on the same account.
+Without that link: an order on the same account, root, contract month and side, not
+rejected, whose filled time is within true_r.SLACK of the fill, the nearest; a
+time-linked row with an order id brings its whole modify chain, so both links feed
+the same rows to the one classifier (_class) and classify alike. A tie between
+orders of different classes links none. The order history has no quantity or
+limit-price column (parsers.orders), so time and side are all the fallback can match
+on. A fill no order links to leaves its trade unclassified (exit_kind None): the
+history may not cover it, and calling it manual would be a guess.
 
 A trade's exit contracts are its legs, grouped by exit time and price; each group is
 the closing part of a fill (a flip fill also opens the next trade). Quantity-weighted:
@@ -36,14 +55,15 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
+from itertools import pairwise
 from typing import Literal
 
 from coach_engine.models import STOP_TYPES, Decision, ExitKind, Fill, Order, Trade
-from coach_engine.true_r import SLACK, _avg_entry
+from coach_engine.true_r import SLACK, _after_prev_exit, _avg_entry
 
-FLATTEN_WINDOW = timedelta(seconds=5)  # a limit placed this close to its fill is a flatten
+FLATTEN_WINDOW = timedelta(seconds=5)  # a limit placed, or an order modified, this close to its fill
 SHORT_HOLD = timedelta(minutes=1)  # segments' "<1m" hold key
 
 ExitClass = Literal["stop", "target", "manual"]
@@ -59,25 +79,73 @@ def _chains(orders: Sequence[Order]) -> dict[tuple[str, str], list[Order]]:
     return out
 
 
-def _class(t: Trade, f: Fill, chain: list[Order]) -> ExitClass:
-    """The exit class of fill f (closing trade t), filled by the order `chain`."""
+def _protective_step(side: str, before: Order, after: Order) -> bool | None:
+    """Whether moving a stop from `before` to `after` tightened it (up under a long's
+    sell stop, down over a short's buy stop); None if a price is missing."""
+    if before.stop_price is None or after.stop_price is None:
+        return None
+    return after.stop_price > before.stop_price if side == "S" else after.stop_price < before.stop_price
+
+
+def _late_modify(f: Fill, chain: list[Order]) -> bool:
+    """Whether the row in force at fill f is a modify (not the chain's first row) placed
+    inside FLATTEN_WINDOW of the fill that changed the price. A stop row with the
+    same stop price as the row before it changed something else (quantity): not a
+    price change. A limit row always counts: the history has no limit-price column."""
+    in_force = [o for o in chain if o.placed_ts <= f.ts]
+    if len(in_force) < 2 or in_force[-1].placed_ts <= f.ts - FLATTEN_WINDOW:
+        return False
+    last, before = in_force[-1], in_force[-2]
+    return not (last.type in STOP_TYPES and last.stop_price is not None
+                and last.stop_price == before.stop_price)
+
+
+def _trail_step(f: Fill, chain: list[Order]) -> bool:
+    """Whether a late stop modify (see _late_modify) is a step of a trail: the order is
+    a trailing stop (its updates are automatic), or the late move tightened the stop
+    and an earlier move of the same order, placed before FLATTEN_WINDOW, tightened it
+    too (the stop was already being trailed). A first tightening inside the window is
+    a stop dragged to the market: a manual exit."""
+    in_force = [o for o in chain if o.placed_ts <= f.ts]
+    if in_force[-1].type == "trailing_stop":
+        return True
+    side = in_force[-1].side
+    if not _protective_step(side, in_force[-2], in_force[-1]):
+        return False
+    return any(_protective_step(side, a, b) and b.placed_ts <= f.ts - FLATTEN_WINDOW
+               for a, b in pairwise(in_force[:-1]))
+
+
+def _class(t: Trade, f: Fill, chain: list[Order], prev_exit: datetime | None) -> ExitClass:
+    """The exit class of fill f (closing trade t), filled by the order `chain` (its
+    modify rows, oldest first). The only classifier: the order-id link and the time
+    fallback both end here. prev_exit: the previous trade's exit on t's account and
+    root (a target placed before it is the previous position's, ruling M4)."""
     in_force = [o for o in chain if o.placed_ts <= f.ts] or chain
     otype = in_force[-1].type
+    late = _late_modify(f, chain)
     if otype in STOP_TYPES:
-        return "stop"
-    if otype == "limit":
+        return "manual" if late and not _trail_step(f, chain) else "stop"
+    if otype == "limit" and not late:
         avg = _avg_entry(t)
         profit = f.price > avg if t.direction == "long" else f.price < avg
         placed = chain[0].placed_ts
+        mine = _after_prev_exit(placed, prev_exit, t.entry_ts)
         resting = placed <= t.entry_ts + SLACK or placed <= f.ts - FLATTEN_WINDOW
-        if profit and resting:
+        if profit and resting and mine:
             return "target"
     return "manual"
 
 
-def _by_time(f: Fill, orders: Sequence[Order]) -> list[Order] | None:
-    """The order filled within SLACK of f on its account, contract and side (nearest);
-    None if none, or if the nearest are of different types."""
+def _link(t: Trade, f: Fill, orders: Sequence[Order], chains: dict[tuple[str, str], list[Order]],
+          prev_exit: datetime | None) -> ExitClass | None:
+    """The class of exit fill f: by order id when the history holds f's order id on its
+    account, else by time (an order on the same account, root, contract month and
+    side, not rejected, filled within SLACK of f, the nearest). A time-linked row
+    with an order id brings its whole modify chain, so both links see the same rows.
+    None if nothing links, or the nearest orders differ in class."""
+    if f.order_id is not None and (chain := chains.get((f.account, f.order_id))):
+        return _class(t, f, chain, prev_exit)
     near = [o for o in orders
             if o.account == f.account and o.root == f.root and o.expiry == f.expiry
             and o.side == f.side and o.status != "rejected" and o.filled_ts is not None
@@ -86,9 +154,9 @@ def _by_time(f: Fill, orders: Sequence[Order]) -> list[Order] | None:
         return None
     best = min(abs(o.filled_ts - f.ts) for o in near if o.filled_ts is not None)
     tied = [o for o in near if o.filled_ts is not None and abs(o.filled_ts - f.ts) == best]
-    if len({o.type for o in tied}) > 1:
-        return None
-    return [tied[0]]
+    classes = {_class(t, f, (chains.get((o.account, o.order_id)) if o.order_id is not None else None)
+                      or [o], prev_exit) for o in tied}
+    return classes.pop() if len(classes) == 1 else None
 
 
 def classify_exits(trades: Sequence[Trade], fills: Sequence[Fill],
@@ -96,6 +164,9 @@ def classify_exits(trades: Sequence[Trade], fills: Sequence[Fill],
     """Copies of trades, in order, with exit_kind / exit_plan_share set where every exit
     fill links to an order (see the module docstring)."""
     chains = _chains(orders)
+    exits: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    for t in trades:
+        exits[(t.account, t.root)].append(t.exit_ts)
     by_key: dict[tuple, list[Fill]] = defaultdict(list)
     for f in fills:
         by_key[(f.account, f.root, f.expiry, f.side, f.ts, f.price)].append(f)
@@ -103,6 +174,7 @@ def classify_exits(trades: Sequence[Trade], fills: Sequence[Fill],
     out: list[Trade] = []
     for t in trades:
         side = "S" if t.direction == "long" else "B"
+        prev_exit = max((x for x in exits[(t.account, t.root)] if x <= t.entry_ts), default=None)
         groups: dict[tuple, int] = {}
         for leg in t.legs:
             k = (leg.exit_ts, leg.exit_price)
@@ -116,12 +188,11 @@ def classify_exits(trades: Sequence[Trade], fills: Sequence[Fill],
                     continue
                 left[id(f)] -= take
                 need -= take
-                chain = (chains.get((f.account, f.order_id)) if f.order_id is not None else None) \
-                    or _by_time(f, orders)
-                if chain is None:
+                cls = _link(t, f, orders, chains, prev_exit)
+                if cls is None:
                     known = False
                 else:
-                    qty[_class(t, f, chain)] += take
+                    qty[cls] += take
                 if need == 0:
                     break
             if need > 0:

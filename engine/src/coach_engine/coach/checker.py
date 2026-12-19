@@ -122,9 +122,18 @@ Process rules (EngineResult.process, "process.exit_at_plan"): a playbook rule wh
 spec is one of the engine's process rules and whose based_on cites its own process
 ref (ids.process_ref) needs no sim, like a starter rule: it is measured by adherence,
 not simulated. It is never evidence (edge_without_evidence ignores it), and:
-- process_rule_priced: its why prices it: cites a sim's delta, or says what it would
-  have saved, added or made ("would have saved you"). Nobody knows what a manual
-  exit would have made at the stop or the target.
+- process_rule_priced: a sentence about exits at the plan prices them: it cites a
+  sim's delta, or says what exiting at the stop or the target would have saved, added
+  or made ("would have saved you", "would add", "cost you {exits.manual.net}";
+  hold_time_skip.gain and process_rule.priced in the YAML). Nobody knows what a
+  manual exit would have made at the stop or the target. Checked in every prose
+  field (headline, findings, playbook whys, targets, not-sure-yet notes, the cycle
+  review): a sentence is about exits when it cites an `exits.` or `process.` ref,
+  or takes them from the sentence before (when it cites nothing itself), or names
+  the rule (process_rule.names: "stop or target", "exit ... plan"); every sentence
+  of the process rule's own why counts. Observed nets ("hand exits netted
+  {exits.manual.net}") pass. A sentence naming the stop or target next to a sim's
+  delta for another rule flags too: keep those apart.
 A process ref the engine does not list is an unknown_ref.
 
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
@@ -229,6 +238,8 @@ class _Language:
     hold_time: re.Pattern[str]  # a rule on time held (founder ruling: never)
     skip: re.Pattern[str]  # skipping trades ("skipping them", "without those")
     skip_gain: re.Pattern[str]  # ... priced as a gain ("would have saved you")
+    process_names: re.Pattern[str]  # names exits at the plan / the exit_at_plan rule
+    process_priced: re.Pattern[str]  # money words on exits beyond skip_gain ("cost you {}")
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -271,6 +282,9 @@ def _language() -> _Language:
         hold_time=_bounded(raw["hold_time_rule"]),
         skip=_bounded(raw["hold_time_skip"]["skip"]),
         skip_gain=_bounded(raw["hold_time_skip"]["gain"]),
+        process_names=_bounded(raw["process_rule"]["names"]),
+        process_priced=re.compile("|".join(f"(?:{x})" for x in raw["process_rule"]["priced"]),
+                                  re.IGNORECASE),
     )
 
 
@@ -360,7 +374,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             return False
         return True
 
-    def prose(path: str, text: str) -> None:
+    def prose(path: str, text: str, process: bool = False) -> None:
         for m in REF_TOKEN.finditer(text):
             ref, unsigned = m.group(1), m.group(2) is not None
             if not known(ref):
@@ -403,6 +417,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                 "lasts follows its stop and its target, never a clock: describe the hold times and "
                 "point to exits at the stop or the target instead")
         hold_skip(path, text)
+        process_priced(path, text, process)
         if not evidence:
             for m in lang.edge.finditer(plain):
                 add("edge_without_evidence", path, f"{m.group(0)!r}: no finding cost money and no finding "
@@ -427,6 +442,33 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             add("hold_time_skip", path, f"{{{hold}}} is a hold-time group: skipping trades by how long "
                 "they lasted is a time rule in disguise; cite its cost, then point to exits at the "
                 "stop or the target")
+
+    def process_priced(path: str, text: str, whole: bool) -> None:
+        """process_rule_priced: a sentence about exits at the plan (it cites an `exits.` or
+        `process.` ref, names the rule, or is in the process rule's own why: `whole`)
+        that prices them: a sim's delta, or money words. A sentence that cites nothing
+        takes the refs of the sentence before it, as hold_skip does."""
+        prev: list[str] = []
+        for sentence in _SENTENCE.findall(text):
+            refs = extract_ref_tokens(sentence) or prev
+            prev = refs
+            plain = REF_TOKEN.sub(" ", sentence)
+            about = (whole or lang.process_names.search(plain) is not None
+                     or any(r.startswith(("exits.", "process.")) for r in refs))
+            if not about:
+                continue
+            for x in extract_ref_tokens(sentence):
+                if x.startswith("sim.") and x.endswith(".delta"):
+                    add("process_rule_priced", path, f"{{{x}}}: exits at the stop or the target are a "
+                        "process rule, measured by how often it is kept; it was never simulated, so "
+                        "don't price it with a sim")
+            gain = (lang.skip_gain.search(plain)
+                    or lang.process_priced.search(REF_TOKEN.sub("{}", sentence)))
+            if gain:
+                add("process_rule_priced", path, f"{gain.group(0)!r}: nobody knows what an exit made "
+                    "by hand would have made at the stop or the target, so say what the exit plan "
+                    "asks and how often it was kept, with observed nets only, not what it would "
+                    "have saved, added or made")
 
     def money_words(path: str, before: str, after: str, ref: str, shown: str, fld: Field) -> None:
         """A usd ref and the direction its words give it, before and after: every one
@@ -578,16 +620,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         if is_starter:
             pass  # a fixed starter default: no sim behind it, and none needed
         elif is_process:
-            # measured by adherence, never simulated: its why must not price it
-            priced = [x for x in extract_ref_tokens(r.why) if x.startswith("sim.") and x.endswith(".delta")]
-            for x in priced:
-                add("process_rule_priced", f"{p}.why", f"{{{x}}}: {r.rule.id} is a process rule, measured "
-                    "by how often it is kept; it was never simulated, so don't price it with a sim")
-            gain = lang.skip_gain.search(REF_TOKEN.sub(" ", r.why))
-            if gain:
-                add("process_rule_priced", f"{p}.why", f"{gain.group(0)!r}: {r.rule.id} is a process rule; "
-                    "nobody knows what an exit made by hand would have made at the stop or the target, "
-                    "so say what it asks and how often you kept it, not what it would have made")
+            pass  # measured by adherence, never simulated; its why is priced-checked in full below
         elif own not in sims:
             add("rule_not_simulated", f"{p}.rule", f"the rule {r.rule.id} is not one the engine simulated "
                                                     f"(no {own}); use a simulated rule's exact spec")
@@ -601,7 +634,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             elif strict and sims[own] not in shown:
                 add("evidence_not_strong", f"{p}.rule", f"{own}, the rule's own sim, is not strong; a "
                                                          "new trader's playbook uses strong sims only")
-        prose(f"{p}.why", r.why)
+        prose(f"{p}.why", r.why, process=is_process or own_process in processes)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
             if ref.startswith("process."):

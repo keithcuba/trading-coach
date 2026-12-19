@@ -197,10 +197,15 @@ export async function analyzeFiles(
 const GENERIC_BAD = "These files couldn't be read. Check that each one is a fills export saved as CSV.";
 const UNAVAILABLE = "The analysis service isn't reachable right now. Please try again in a minute.";
 
+/** The worker starts every 422 detail about the orders file with this (worker app.py ORDERS_PREFIX). */
+const ORDERS_PREFIX = "[orders] ";
+
 /**
  * A message for the trader that never repeats the worker's text: known details
  * become fixed sentences, and a file is named by its position in `fileNames`,
- * or as "The orders export" when it is `ordersName`.
+ * or as "The orders export" when the worker marked the detail as the orders
+ * file's (ORDERS_PREFIX), checked first, so a fills file with the orders file's
+ * name is never blamed for it.
  */
 export function workerErrorMessage(err: unknown, fileNames: string[], ordersName?: string | null): string {
   if (!(err instanceof WorkerError)) return UNAVAILABLE;
@@ -216,13 +221,16 @@ export function workerErrorMessage(err: unknown, fileNames: string[], ordersName
   }
   let detail = err.detail ?? "";
   let which = "";
-  const idx = fileNames.findIndex((n) => detail.startsWith(`${n}: `));
-  if (idx >= 0) {
-    which = `File ${idx + 1}`;
-    detail = detail.slice(fileNames[idx].length + 2);
-  } else if (ordersName && detail.startsWith(`${ordersName}: `)) {
+  if (detail.startsWith(ORDERS_PREFIX)) {
     which = "The orders export";
-    detail = detail.slice(ordersName.length + 2);
+    detail = detail.slice(ORDERS_PREFIX.length);
+    if (ordersName && detail.startsWith(`${ordersName}: `)) detail = detail.slice(ordersName.length + 2);
+  } else {
+    const idx = fileNames.findIndex((n) => detail.startsWith(`${n}: `));
+    if (idx >= 0) {
+      which = `File ${idx + 1}`;
+      detail = detail.slice(fileNames[idx].length + 2);
+    }
   }
   if (/^not a Tradovate orders export$/.test(detail)) {
     return "The orders export isn't a Tradovate orders export. Export it from Tradovate's Orders tab as CSV, or leave it out.";

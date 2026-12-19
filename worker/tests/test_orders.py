@@ -93,14 +93,27 @@ def test_a_fills_file_is_refused_as_the_orders_export(synth):
     (fills, _), _ = synth
     r = TestClient(app).post("/preview", files=_files(fills, fills), headers=AUTH)
     assert r.status_code == 422
-    assert r.json()["detail"] == "orders.csv: not a Tradovate orders export"
+    assert r.json()["detail"] == "[orders] orders.csv: not a Tradovate orders export"
 
 
 def test_an_orders_export_without_a_readable_order_is_refused(synth):
     (fills, orders), _ = synth
     header = orders.splitlines()[0]
     r = TestClient(app).post("/preview", files=_files(fills, header + "\n"), headers=AUTH)
-    assert r.status_code == 422 and r.json()["detail"] == "orders.csv: no readable orders"
+    assert r.status_code == 422 and r.json()["detail"] == "[orders] orders.csv: no readable orders"
+
+
+def test_orders_errors_are_marked_even_when_a_fills_file_shares_its_name(synth, monkeypatch):
+    (fills, _), _ = synth
+    files = [("files", ("same.csv", fills.encode(), "text/csv")),
+             ("orders", ("same.csv", b"\xff\xfe not text", "text/csv"))]
+    r = TestClient(app).post("/preview", files=files, headers=AUTH)
+    assert r.status_code == 422 and r.json()["detail"] == "[orders] same.csv: not UTF-8 text"
+    import app as app_module
+    monkeypatch.setattr(app_module, "MAX_FILE_BYTES", len(fills) + 1)
+    files[1] = ("orders", ("same.csv", fills.encode() * 2, "text/csv"))
+    r = TestClient(app).post("/preview", files=files, headers=AUTH)
+    assert r.status_code == 422 and r.json()["detail"].startswith("[orders] same.csv: larger than")
 
 
 def test_the_orders_file_counts_toward_the_file_cap(synth, monkeypatch):
@@ -134,6 +147,54 @@ def test_orders_on_unknown_accounts_are_skipped_with_a_warning(dsn, conn, synth)
     assert out["n_orders"] == 66
     assert "1 order row(s) on accounts you haven't added were skipped." in out["warnings"]
     assert not any("SYN-OTHER-1" in w for w in out["warnings"])
+
+
+def test_orders_on_another_traders_account_are_skipped(dsn, conn, synth):
+    """The orders' account exists, but under another trader: never stored for this one,
+    and the other trader's rows are untouched (skip with a count-only warning)."""
+    (fills, orders), _ = synth
+    owner = _trader(conn, "user_owner")
+    me = str(conn.execute("INSERT INTO traders (clerk_user_id) VALUES ('user_me') RETURNING id").fetchone()[0])
+    conn.execute("INSERT INTO accounts (trader_id, external_name, kind, commission_per_side)"
+                 " VALUES (%s, 'SYN-MINE-1', 'eval', 0.62)", (me,))
+    mine = fills.replace(EXIT_ACCOUNT, "SYN-MINE-1")  # my fills; the orders name the owner's account
+    out = _upload(conn, me, mine, orders)
+    assert out["n_orders"] == 0
+    assert "66 order row(s) on accounts you haven't added were skipped." in out["warnings"]
+    assert not any(EXIT_ACCOUNT in w for w in out["warnings"])
+    assert conn.execute("SELECT count(*) FROM orders WHERE trader_id = %s", (me,)).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM orders WHERE trader_id = %s", (owner,)).fetchone()[0] == 0
+    assert jobs._load_orders(conn, me, _env()) is None
+
+
+def test_unreadable_order_rows_are_warned_by_count(dsn, conn, synth):
+    (fills, orders), _ = synth
+    tid = _trader(conn)
+    bad = orders.rstrip("\n").splitlines()[1].replace("MESZ6", "NOPE")
+    out = _upload(conn, tid, fills, orders + bad + "\n" + bad + "\n")
+    assert out["n_orders"] == 66
+    assert "2 order row(s) in the orders export couldn't be read and were skipped." in out["warnings"]
+    assert not any("NOPE" in w for w in out["warnings"])
+
+
+def test_fill_and_cancel_times_get_their_own_formats(synth):
+    """Fill Time in one format, Cancelled Time in another: both columns read."""
+    import csv
+    import io
+    from datetime import datetime
+    (_, orders), _ = synth
+    rows = list(csv.reader(io.StringIO(orders)))
+    head, body = rows[0], rows[1:]
+    c = head.index("Cancelled Time")
+    for r in body:
+        if r[c]:
+            r[c] = datetime.strptime(r[c], "%Y-%m-%d %H:%M:%S.%f").strftime("%m/%d/%Y %I:%M:%S %p")  # noqa: DTZ007 - a format change only
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows([head, *body])
+    res = parse_orders_upload("o.csv", _tmp(buf.getvalue()))
+    assert not res.unreadable_rows and len(res.orders) == 66
+    assert sum(o.cancelled_ts is not None for o in res.orders) > 0
+    assert sum(o.filled_ts is not None for o in res.orders) > 0
 
 
 def test_a_bad_orders_file_stores_nothing(dsn, conn, synth):
@@ -210,6 +271,33 @@ def test_merge_orders_keeps_copies_within_an_upload(synth):
     assert len(merge_orders([one, one])) == len(one)
     assert len(merge_orders([one + one[:1], one])) == len(one) + 1
     assert len(merge_orders([one[:1], one + one[:1]])) == len(one) + 1
+
+
+def _working(o):
+    """o as a stale export saw it: still working, no fill or cancel yet."""
+    return o.model_copy(update={"status": "working", "filled_ts": None, "cancelled_ts": None})
+
+
+def test_merge_orders_keeps_the_latest_state_per_order_id(synth):
+    (_, orders), _ = synth
+    one = parse_orders_upload("o.csv", _tmp(orders)).orders
+    done = [o for o in one if o.status in ("filled", "cancelled")]
+    stale = [_working(o) for o in done]
+    for batches in ([stale, done], [done, stale]):  # the final state wins, whichever came first
+        merged = merge_orders(batches)
+        assert len(merged) == len(done)
+        assert all(o.status in ("filled", "cancelled") for o in merged)
+    # a re-export whose modify chain grew: the longer chain replaces the shorter
+    x = next(o for o in done if o.type == "stop")
+    end = x.filled_ts or x.cancelled_ts
+    assert end is not None and x.stop_price is not None
+    moved = x.model_copy(update={"placed_ts": x.placed_ts + (end - x.placed_ts) / 2, "stop_price": x.stop_price + 1})
+    first = x.model_copy(update={"status": "other", "filled_ts": None, "cancelled_ts": None})
+    merged = merge_orders([[x], [first, moved]])
+    assert merged == sorted([first, moved], key=lambda o: o.placed_ts)
+    # rows without an order id keep whole-row dedup
+    anon = [o.model_copy(update={"order_id": None}) for o in one[:3]]
+    assert len(merge_orders([anon, anon])) == 3
 
 
 def test_progress_measures_exit_at_plan_with_orders(dsn, conn, synth):

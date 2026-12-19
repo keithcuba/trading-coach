@@ -30,6 +30,10 @@ from typing import get_args
     "Use a hold-time rule.",
     "A time-based exit would help.",
     "Give each trade at least {find.1.n} minutes.",
+    "Stay in each trade for at least two minutes.",
+    "Stay in your trades for longer than a minute.",
+    "Let trades run for at least a minute.",
+    "Hold your winners longer than your losers.",
 ])
 def test_hold_time_rules_flag(big, text):  # noqa: F811
     vs = check(_with("playbook", 0, why=text), big)
@@ -46,6 +50,8 @@ def test_hold_time_rules_flag(big, text):  # noqa: F811
     "Exit only at your stop or your target.",
     "Take fewer trades within the first hour of your session.",
     "Your trades held under a minute won {find.1.win_rate}.",
+    "Holding losers longer than winners cost you money.",
+    "Holding losers longer than winners was your costliest habit.",
 ])
 def test_hold_time_descriptions_pass(big, text):  # noqa: F811
     vs = check(_with("playbook", 0, why=text), big)
@@ -62,6 +68,7 @@ def _hold(result: EngineResult) -> EngineResult:
     "Trades under a minute cost you {find.1.impact|abs}; skipping them would have saved you that.",
     "Skipping {find.1.label} would have saved you {find.1.impact|abs}.",
     "Those trades cost you {find.1.impact|abs}. Avoiding them would have added that back.",
+    "Trades under a minute cost you {find.1.impact|abs}. Cut them and you'd keep that.",
 ])
 def test_hold_time_skip_flags(big, text):  # noqa: F811
     vs = check(_with("findings", 0, evidence=text), _hold(big))

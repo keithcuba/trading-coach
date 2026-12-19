@@ -183,21 +183,21 @@ class ParsedOrders:
                 "warnings": [w["message"] for w in self.warnings]}
 
 
-def _time_format(path: Path, cols: list[str]) -> str:
-    """The first ORDER_TIME_FORMATS entry that reads the first non-blank value of cols."""
+def _time_format(path: Path, col: str) -> str:
+    """The first ORDER_TIME_FORMATS entry that reads the first non-blank value of col
+    (each time column is sniffed on its own: Fill Time and Cancelled Time may differ)."""
     with path.open(newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
-            for c in cols:
-                raw = (row.get(c) or "").strip()
-                if not raw:
-                    continue
-                for fmt in ORDER_TIME_FORMATS:
-                    try:
-                        datetime.strptime(raw, fmt)
-                        return fmt
-                    except ValueError:
-                        pass
-                return ORDER_TIME_FORMATS[0]  # unreadable: its rows count as unreadable
+            raw = (row.get(col) or "").strip()
+            if not raw:
+                continue
+            for fmt in ORDER_TIME_FORMATS:
+                try:
+                    datetime.strptime(raw, fmt)
+                    return fmt
+                except ValueError:
+                    pass
+            return ORDER_TIME_FORMATS[0]  # unreadable: its rows count as unreadable
     return ORDER_TIME_FORMATS[0]
 
 
@@ -208,11 +208,11 @@ def parse_orders_upload(name: str, path: Path) -> ParsedOrders:
     if TRADOVATE_UTC_COLUMN not in header or any(c not in header for c in ORDER_REQUIRED.values()):
         raise BadInput(f"{name}: not a Tradovate orders export")
     optional = {k: c for k, c in ORDER_OPTIONAL.items() if c in header}
-    times = [c for k, c in optional.items() if k in ("filled", "cancelled")]
+    formats = {f"{k}_format": _time_format(path, c) for k, c in optional.items() if k in ("filled", "cancelled")}
     cmap = OrderColumnMap(
-        **ORDER_REQUIRED, **optional,
+        **ORDER_REQUIRED, **optional, **formats,
         placed=TRADOVATE_UTC_COLUMN,  # the engine reads placed from _timestamp in a Tradovate export
-        timestamp_format=_time_format(path, times) if times else ORDER_TIME_FORMATS[0],
+        timestamp_format=ORDER_TIME_FORMATS[0],  # placed comes from _timestamp; each time column has its own
         side_values=ORDER_SIDES, type_values=ORDER_TYPES,  # type: ignore[arg-type]
         status_values=ORDER_STATUSES)  # type: ignore[arg-type]
     try:
@@ -232,19 +232,46 @@ def parse_orders_upload(name: str, path: Path) -> ParsedOrders:
                         warnings=[{"message": w, "file": name} for w in res.warnings])
 
 
+def _order_state(rows: list[Order]) -> tuple[bool, datetime, int]:
+    """How far one upload's rows of one order got: terminal (filled, cancelled or
+    rejected) beats working, then the latest time any row shows (placed, filled or
+    cancelled), then the number of rows (a longer modify chain)."""
+    terminal = any(o.status in ("filled", "cancelled", "rejected") or o.filled_ts is not None
+                   or o.cancelled_ts is not None for o in rows)
+    latest = max(t for o in rows for t in (o.placed_ts, o.filled_ts, o.cancelled_ts) if t is not None)
+    return (terminal, latest, len(rows))
+
+
 def merge_orders(batches: list[list[Order]]) -> list[Order]:
-    """Upload batches (in upload order) -> one order history. A row equal to one an
-    earlier upload already holds is the same order exported again and is dropped;
-    copies within one upload are kept (as engine ingest.dedupe treats fills)."""
+    """Upload batches (in upload order) -> one order history.
+
+    A row with a Tradovate order id: per (account, order id), the rows of the one
+    upload that shows the latest state of that order are kept (_order_state; a tie
+    goes to the later upload), all of them, since an order's modify rows share its
+    id. So a working order exported again once it filled or was cancelled is
+    replaced by its final state, whichever upload came first, and never kept twice.
+    A row without an order id: a row equal to one an earlier upload already holds is
+    the same order exported again and is dropped; copies within one upload are kept
+    (as engine ingest.dedupe treats fills)."""
+    by_id: dict[tuple[str, str], list[tuple[int, Order]]] = {}
     seen: Counter[str] = Counter()
     out: list[Order] = []
-    for batch in batches:
+    for i, batch in enumerate(batches):
         mine: Counter[str] = Counter()
         for o in batch:
+            if o.order_id is not None:
+                by_id.setdefault((o.account, o.order_id), []).append((i, o))
+                continue
             key = o.model_dump_json()
             mine[key] += 1
             if mine[key] > seen[key]:
                 out.append(o)
         for key, n in mine.items():
             seen[key] = max(seen[key], n)
+    for rows in by_id.values():
+        per_upload: dict[int, list[Order]] = {}
+        for i, o in rows:
+            per_upload.setdefault(i, []).append(o)
+        best = max(per_upload, key=lambda i: (*_order_state(per_upload[i]), i))
+        out.extend(per_upload[best])
     return sorted(out, key=lambda o: o.placed_ts)

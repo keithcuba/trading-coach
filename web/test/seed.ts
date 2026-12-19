@@ -29,6 +29,22 @@ export async function seedReport(
   return row;
 }
 
+/** A valid engine Order (coach_engine.models.Order JSON, as the worker stores it) on SIM-ACCT-1. */
+export const SEED_ORDER = {
+  account: "SIM-ACCT-1",
+  symbol: "MESH6",
+  root: "MES",
+  expiry: "2026-03",
+  side: "S",
+  type: "stop",
+  stop_price: "4990.00",
+  status: "working",
+  placed_ts: "2026-03-02T09:35:00-05:00",
+  cancelled_ts: null,
+  filled_ts: null,
+  order_id: "SEED-1",
+};
+
 export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUserId = `user_seed_${randomUUID()}`) {
   const [trader] = await db.insert(s.traders).values({ clerkUserId }).returning();
   const [account] = await db
@@ -50,10 +66,7 @@ export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUse
     traderId: trader.id,
     uploadId: upload.id,
     accountId: account.id,
-    payloadEnc: await encryptJson({ symbol: "MESH6", side: "S", type: "stop", stop_price: "4990.00" }, wrapper, {
-      table: "orders",
-      traderId: trader.id,
-    }),
+    payloadEnc: await encryptJson(SEED_ORDER, wrapper, { table: "orders", traderId: trader.id }),
   });
   const ready = await seedReport(db, wrapper, trader.id, "ready");
   const held = await seedReport(db, wrapper, trader.id, "held");

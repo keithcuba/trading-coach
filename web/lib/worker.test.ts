@@ -187,11 +187,30 @@ describe("workerErrorMessage", () => {
   it("names the orders export as such, never by its name", () => {
     const err = (detail: string) => new WorkerError("bad_input", 422, detail);
     const o = "APEX-123456 orders.csv";
-    expect(workerErrorMessage(err(`${o}: not a Tradovate orders export`), names, o)).toMatch(
+    expect(workerErrorMessage(err(`[orders] ${o}: not a Tradovate orders export`), names, o)).toMatch(
       /^The orders export isn't a Tradovate orders export/,
     );
-    expect(workerErrorMessage(err(`${o}: no readable orders`), names, o)).toBe("No readable orders were found in the orders export.");
-    expect(workerErrorMessage(err(`${o}: not UTF-8 text`), names, o)).toBe("The orders export isn't UTF-8 text. Export it again as CSV.");
+    expect(workerErrorMessage(err(`[orders] ${o}: no readable orders`), names, o)).toBe(
+      "No readable orders were found in the orders export.",
+    );
+    expect(workerErrorMessage(err(`[orders] ${o}: not UTF-8 text`), names, o)).toBe(
+      "The orders export isn't UTF-8 text. Export it again as CSV.",
+    );
+  });
+
+  it("blames the orders export, not a fills file of the same name, for an orders error", () => {
+    const err = (detail: string) => new WorkerError("bad_input", 422, detail);
+    const same = ["same.csv"];
+    expect(workerErrorMessage(err("[orders] same.csv: not UTF-8 text"), same, "same.csv")).toBe(
+      "The orders export isn't UTF-8 text. Export it again as CSV.",
+    );
+    expect(workerErrorMessage(err("[orders] same.csv: larger than 20 MB"), same, "same.csv")).toBe(
+      "The orders export is larger than 20 MB.",
+    );
+    // the same detail without the mark is the fills file's
+    expect(workerErrorMessage(err("same.csv: not UTF-8 text"), same, "same.csv")).toBe(
+      "File 1 isn't UTF-8 text. Export it again as CSV.",
+    );
   });
 
   it("never echoes an unknown detail", () => {

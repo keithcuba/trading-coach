@@ -14,7 +14,8 @@ canonical models.Order and maps the file's side, type and status words onto it.
 - A stop type with no readable stop price makes the row unreadable; other types may
   leave the stop price blank.
 - placed (required), cancelled and filled are read with timestamp_format in source_tz
-  and stored in ET; a blank cancelled / filled time is None.
+  (cancelled_format / filled_format, when set, for that column) and stored in ET; a
+  blank cancelled / filled time is None.
 - A Tradovate export (its header has a `_timestamp` column, as the fills export does)
   states its zone: placed comes from `_timestamp`, read as UTC like parsers.tradovate
   does ("2026-02-09 16:06:42.144Z"), whatever column the map names and whatever
@@ -50,7 +51,9 @@ class OrderColumnMap(BaseModel):
     cancelled: str | None = None
     filled: str | None = None
     order_id: str | None = None
-    timestamp_format: str  # strptime format, for every time column
+    timestamp_format: str  # strptime format, for every time column without its own below
+    cancelled_format: str | None = None  # the cancelled column's own format, if it differs
+    filled_format: str | None = None  # the filled column's own format, if it differs
     side_values: dict[str, Literal["B", "S"]]
     type_values: dict[str, OrderType]
     status_values: dict[str, OrderStatus] = Field(default_factory=dict)
@@ -87,15 +90,15 @@ def _columns(cmap: OrderColumnMap) -> list[str]:
     return cols + [c for c in (cmap.status, cmap.cancelled, cmap.filled, cmap.order_id) if c]
 
 
-def _time(raw: str, cmap: OrderColumnMap, source_tz: str) -> datetime:
-    return to_eastern(datetime.strptime(raw.strip(), cmap.timestamp_format), source_tz)
+def _time(raw: str, cmap: OrderColumnMap, source_tz: str, fmt: str | None = None) -> datetime:
+    return to_eastern(datetime.strptime(raw.strip(), fmt or cmap.timestamp_format), source_tz)
 
 
 def _optional_time(row: dict[str, str], col: str | None, cmap: OrderColumnMap,
-                   source_tz: str) -> datetime | None:
+                   source_tz: str, fmt: str | None = None) -> datetime | None:
     if not col or not row[col].strip():
         return None
-    return _time(row[col], cmap, source_tz)
+    return _time(row[col], cmap, source_tz, fmt)
 
 
 def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
@@ -122,8 +125,8 @@ def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
     return Order(
         account=account, symbol=symbol, root=root, expiry=expiry, side=side, type=otype,
         stop_price=stop_price, status=status, placed_ts=placed,
-        cancelled_ts=_optional_time(row, cmap.cancelled, cmap, source_tz),
-        filled_ts=_optional_time(row, cmap.filled, cmap, source_tz), order_id=order_id,
+        cancelled_ts=_optional_time(row, cmap.cancelled, cmap, source_tz, cmap.cancelled_format),
+        filled_ts=_optional_time(row, cmap.filled, cmap, source_tz, cmap.filled_format), order_id=order_id,
     )
 
 

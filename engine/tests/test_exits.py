@@ -17,7 +17,7 @@ from coach_engine.contracts import parse_symbol
 from coach_engine.cycle import _kept, progress, progress_view
 from coach_engine.decisions import group_decisions
 from coach_engine.exits import FLATTEN_WINDOW, classify_exits, exit_stats
-from coach_engine.models import AccountInfo, Fill, Order
+from coach_engine.models import Fill, Order
 from coach_engine.parsers.orders import OrderColumnMap, parse_orders
 from coach_engine.parsers.tradovate import TradovateParser
 from coach_engine.reconstruct import build_trades
@@ -160,13 +160,104 @@ def test_stop_trailed_into_profit_is_still_the_stop():
     assert t.exit_kind == "plan"
 
 
-def test_limit_target_modified_keeps_its_first_placed_time():
-    # target placed with the entry, dragged closer 1 s before it filled: still the target
+def test_limit_target_dragged_inside_the_flatten_window_is_manual():
+    # target placed with the entry, modified 1 s before it filled: dragged to the market
     fills = [fill("B", 1, 5000, T0, oid="1"), fill("S", 1, 5004, T0 + s(200), oid="3")]
     orders = [order("S", "limit", T0, oid="3", status="other"),
               order("S", "limit", T0 + s(199), oid="3", filled=T0 + s(200))]
     (t,) = classify(fills, orders)
+    assert t.exit_kind == "manual"
+    # modified earlier than the window: still the resting target
+    orders = [order("S", "limit", T0, oid="3", status="other"),
+              order("S", "limit", T0 + s(200) - FLATTEN_WINDOW, oid="3", filled=T0 + s(200))]
+    (t,) = classify(fills, orders)
     assert t.exit_kind == "plan"
+
+
+def _stop_chain(prices_at, *, type_="stop", fill_at=300, fill_price=None):
+    """A long from 5000 whose sell stop (order id "2") is modified at the given
+    (seconds, price) steps, the last one filling at fill_at."""
+    last = prices_at[-1][1]
+    fills = [fill("B", 1, 5000, T0, oid="1"),
+             fill("S", 1, fill_price if fill_price is not None else last, T0 + s(fill_at), oid="2")]
+    orders = [order("S", type_, T0 + s(at), oid="2", stop=p, status="other") for at, p in prices_at[:-1]]
+    at, p = prices_at[-1]
+    orders.append(order("S", type_, T0 + s(at), oid="2", stop=p, filled=T0 + s(fill_at)))
+    return fills, orders
+
+
+def test_stop_dragged_to_the_market_inside_the_window_is_manual():
+    # stop at 4996 from the entry, dragged up to 5003 one second before it filled
+    fills, orders = _stop_chain([(0, 4996), (299, 5003)])
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "manual"
+    # the same single move made before the window: a stop moved and then hit
+    fills, orders = _stop_chain([(0, 4996), (300 - FLATTEN_WINDOW.total_seconds(), 5003)])
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "plan"
+
+
+def test_stop_modified_without_a_price_change_stays_the_stop():
+    fills, orders = _stop_chain([(0, 4996), (299, 4996)], fill_price=4996)
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "plan"
+
+
+def test_trailing_stop_updated_inside_the_window_is_the_stop():
+    fills, orders = _stop_chain([(0, 4996), (120, 4999), (299, 5002)], type_="trailing_stop")
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "plan"
+
+
+def test_stop_trail_step_inside_the_window_is_the_stop():
+    # trailed up before the window, then one more protective step just before the fill
+    fills, orders = _stop_chain([(0, 4996), (120, 4999), (299, 5002)])
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "plan"
+    # a late move away from the market (widened) is not a trail step
+    fills, orders = _stop_chain([(0, 4996), (120, 4999), (299, 4995)], fill_price=4995)
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "manual"
+
+
+def _without_fill_ids(fills):
+    return [f.model_copy(update={"order_id": None}) for f in fills]
+
+
+@pytest.mark.parametrize("case", ["dragged_target", "resting_target", "dragged_stop", "moved_stop",
+                                  "trailing", "trail_step", "flatten_limit", "same_price"])
+def test_order_id_and_time_fallback_classify_alike(case):
+    lim = [fill("B", 1, 5000, T0, oid="1"), fill("S", 1, 5004, T0 + s(200), oid="3")]
+    histories = {
+        "dragged_target": (lim, [order("S", "limit", T0, oid="3", status="other"),
+                                 order("S", "limit", T0 + s(199), oid="3", filled=T0 + s(200))]),
+        "resting_target": (lim, [order("S", "limit", T0, oid="3", filled=T0 + s(200))]),
+        "flatten_limit": (lim, [order("S", "limit", T0 + s(198), oid="3", filled=T0 + s(200))]),
+        "dragged_stop": _stop_chain([(0, 4996), (299, 5003)]),
+        "moved_stop": _stop_chain([(0, 4996), (200, 5003)]),
+        "trailing": _stop_chain([(0, 4996), (120, 4999), (299, 5002)], type_="trailing_stop"),
+        "trail_step": _stop_chain([(0, 4996), (120, 4999), (299, 5002)]),
+        "same_price": _stop_chain([(0, 4996), (299, 4996)], fill_price=4996),
+    }
+    fills, orders = histories[case]
+    (by_id,) = classify(fills, orders)
+    (by_time,) = classify(_without_fill_ids(fills), orders)
+    assert by_id.exit_kind is not None
+    assert (by_time.exit_kind, by_time.exit_plan_share) == (by_id.exit_kind, by_id.exit_plan_share)
+
+
+def test_stale_target_from_the_previous_position_is_not_a_target():
+    # a profit-side sell limit left working from an earlier long fills this long's exit
+    fills = [fill("B", 1, 5000, T0, oid="1"), fill("S", 1, 4998, T0 + s(60), oid="2"),
+             fill("B", 1, 5000, T0 + s(120), oid="3"), fill("S", 1, 5004, T0 + s(400), oid="9")]
+    orders = [order("S", "market", T0 + s(60), oid="2", filled=T0 + s(60)),
+              order("S", "limit", T0, oid="9", filled=T0 + s(400))]  # placed with the first entry
+    a, b = classify(fills, orders)
+    assert (a.exit_kind, b.exit_kind) == ("manual", "manual")
+    # placed after the previous exit, before this entry: this trade's resting target
+    orders[1] = order("S", "limit", T0 + s(90), oid="9", filled=T0 + s(400))
+    a, b = classify(fills, orders)
+    assert b.exit_kind == "plan"
 
 
 def test_flatten_limit_and_market_are_manual():
@@ -204,11 +295,21 @@ def test_fallback_by_time_without_order_id():
     assert t.exit_kind == "plan"
 
 
-def test_fallback_tie_between_types_is_unclassified():
+def test_fallback_tie_between_classes_is_unclassified():
     fills = [fill("B", 1, 5000, T0), fill("S", 1, 5004, T0 + s(90))]
     orders = [order("S", "limit", T0, filled=T0 + s(90)), order("S", "market", T0 + s(90), filled=T0 + s(90))]
     (t,) = classify(fills, orders)
     assert t.exit_kind is None and t.exit_plan_share is None
+    # two tied limits, one resting (target) and one placed to flatten (manual): none links
+    orders = [order("S", "limit", T0, filled=T0 + s(90)), order("S", "limit", T0 + s(89), filled=T0 + s(90))]
+    (t,) = classify(fills, orders)
+    assert t.exit_kind is None
+    # two tied orders of different types but the same class (stop, trailing stop): links
+    fills = [fill("B", 1, 5000, T0), fill("S", 1, 4996, T0 + s(90))]
+    orders = [order("S", "stop", T0, stop=4996, filled=T0 + s(90)),
+              order("S", "trailing_stop", T0, stop=4996, filled=T0 + s(90))]
+    (t,) = classify(fills, orders)
+    assert t.exit_kind == "plan"
 
 
 def test_unlinked_exit_is_unclassified_and_warned():
@@ -339,10 +440,17 @@ def test_checker_accepts_offered_process_rule(fx):
 
 
 def test_checker_refuses_process_rule_not_offered(fx):
-    fills, _ = fx
+    # The model-facing schema is static (schema.py): it offers exit_at_plan to every
+    # report, so the checker refuses it wherever the engine didn't offer it.
+    fills, orders = fx
     r = analyze(fills, {})
     vs = check(_draft(r, "Keep every exit at the plan."), r)
     assert "unknown_ref" in _codes(vs) and "rule_not_simulated" in _codes(vs)
+    for based_on in (["find.1"], ["sim.exit_at_plan"]):
+        assert "rule_not_simulated" in _codes(check(_draft(r, "Keep every exit at the plan.", based_on), r))
+    # offered, but based_on doesn't cite its process ref: no sim stands behind it either
+    r = analyze(fills, {}, orders=orders)
+    assert "rule_not_simulated" in _codes(check(_draft(r, GOOD_WHY, ["find.1"]), r))
 
 
 def test_checker_refuses_pricing_a_process_rule(fx):
@@ -358,3 +466,97 @@ def test_process_rule_is_not_evidence_for_edge_talk(fx):
     assert not r.findings and not any(x.confidence.label in ("strong", "worth_testing") for x in r.sims)
     vs = check(_draft(r, GOOD_WHY, headline="Your edge shows when you keep the plan, over {core.n} trades."), r)
     assert "edge_without_evidence" in _codes(vs)
+
+
+# --- process_rule_priced anywhere in the report (review I1) ----------------------
+
+def _report(**fields) -> DraftReport:
+    base = {"headline": "Over {core.n} trades your net was {core.net}.", "where_you_stand": ["core.net"],
+            "findings": [], "next_100": [], "not_sure_yet": [], "playbook": []}
+    return DraftReport.model_validate({**base, **fields})
+
+
+def _priced_paths(vs):
+    return {v.path for v in vs if v.code == "process_rule_priced"}
+
+
+PRICED = [
+    "Leaving exits to your stop or target would have saved you {exits.manual.net}, over {core.n} trades.",
+    "Over {core.n} trades, exiting at your stop or target would add {exits.manual.net}.",
+    "{exits.n_manual} trades were closed by hand. Leaving them alone would have added back plenty.",
+    "Exiting only at your stop or your target would have made you more money.",
+    "If you had kept every exit at the plan you would have saved money.",
+    "Closing by hand cost you {exits.manual.net}.",
+    "Your hand exits netted {exits.manual.net}, and {sim.cap_per_day.2.delta} is what changes.",
+]
+
+
+@pytest.mark.parametrize("text", PRICED)
+def test_exit_money_claim_flags_in_headline(fx, text):
+    fills, orders = fx
+    r = analyze(fills, {}, orders=orders)
+    assert "headline" in _priced_paths(check(_report(headline=text), r)), text
+
+
+def test_exit_money_claim_flags_in_every_prose_field(fx):
+    fills, orders = fx
+    r = analyze(fills, {}, orders=orders)
+    text = PRICED[1]
+    d = _report(
+        findings=[{"finding_id": "find.1", "title": "Exits", "evidence": text, "cost": "core.net",
+                   "confidence_from": "find.1.confidence"}],
+        next_100=[{"target_id": "target.x", "why": text}],
+        not_sure_yet=[{"segment_id": "unsure.1", "note": text}],
+        playbook=[{"rule": {"kind": "exit_at_plan"}, "why": GOOD_WHY + " " + text,
+                   "based_on": ["process.exit_at_plan"]}])
+    paths = _priced_paths(check(d, r))
+    assert {"findings[0].evidence", "next_100[0].why", "not_sure_yet[0].note", "playbook[0].why"} <= paths
+
+
+@pytest.mark.parametrize("text", [
+    GOOD_WHY,
+    ("Trades you closed by hand netted {exits.manual.net}; trades that ended at your stop or target "
+     "netted {exits.plan.net}."),
+    "Over {core.n} trades your net was {core.net}. Exit only at your stop or your target.",
+    "Holding size steady after a loss would have added {sim.cap_per_day.2.delta}.",  # no exit talk
+])
+def test_exit_descriptions_pass(fx, text):
+    fills, orders = fx
+    r = analyze(fills, {}, orders=orders)
+    assert not _priced_paths(check(_report(headline=text), r)), text
+
+
+def test_exit_money_claim_flags_in_cycle_review():
+    fills, orders = _day_history(50)
+    from coach_engine.coach.schema import CycleDraftReport
+    from coach_engine.cycle import cycle_review_result
+    plan = Plan(rules=[ExitAtPlan()], targets=[], adopted_at=EARLY)
+    r = cycle_review_result(fills, {}, plan, 1, orders=orders)
+    d = CycleDraftReport.model_validate({
+        "headline": "Over {core.n} trades your net was {core.net}.", "where_you_stand": ["core.net"],
+        "findings": [], "next_100": [], "not_sure_yet": [], "playbook": [],
+        "cycle_review": {"summary": "Exiting at your stop or target would have added {exits.manual.net}.",
+                         "changes": [], "rules": [{"rule_ref": "track.rule.1", "decision": "keep",
+                                                   "why": "Keeping exits at the plan saves you money."}]}})
+    paths = _priced_paths(check(d, r))
+    assert {"cycle_review.summary", "cycle_review.rules[0].why"} <= paths
+
+
+def test_level_new_with_orders_offers_starter_and_process_rules_together(fx):
+    """Level new with an order history: the playbook holds every starter rule and the
+    process rule side by side (review minor 9); the process rule is never evidence."""
+    fills, orders = fx
+    r = analyze(fills, {}, orders=orders)
+    assert r.meta.level == "new" and r.starter and [p.ref for p in r.process] == ["process.exit_at_plan"]
+    playbook = [{"rule": x.rule.model_dump(mode="json"), "why": "A fixed safe default while you collect "
+                 "clean data, not drawn from your record.", "based_on": [x.ref]} for x in r.starter]
+    playbook.append({"rule": {"kind": "exit_at_plan"}, "why": GOOD_WHY, "based_on": ["process.exit_at_plan"]})
+    d = _report(headline="Over {core.n} trades nothing stands out from chance yet; this is not a verdict "
+                         "on you. Follow the starter rules and collect clean data.",
+                playbook=playbook,
+                next_100=[{"target_id": "target.starter_trades",
+                           "why": "Follow the starter rules for {target.starter_trades.target} trades."}])
+    assert check(d, r) == []
+    # leaving a starter rule out still flags, process rule or not
+    d2 = d.model_copy(update={"playbook": d.playbook[1:]})
+    assert "starter_rule_missing" in _codes(check(d2, r))
