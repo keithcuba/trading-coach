@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 ACCOUNT = "SYN-CYCLE-EVAL-7"
@@ -86,12 +86,38 @@ def cycle_uploads() -> tuple[str, str]:
 # Every trade enters with a market buy and rests a protective stop (STOP_PTS below)
 # and a target limit (TARGET_PTS above) at entry. It exits at the target, at the
 # stop, or by hand (a market sell; both resting orders cancelled). The fills carry
-# the orders' Order IDs, so the engine links each exit to its order. Made up.
+# the orders' Order IDs, so the engine links each exit to its order. The orders CSV
+# is in the real Tradovate Orders export layout (one row per order in its final
+# state, times on the export's fixed UTC-5 clock, no cancel time, cells with a
+# leading space), with made-up values.
 
 EXIT_ACCOUNT = "SYN-EXIT-EVAL-9"
 STOP_PTS, TARGET_PTS = 4.0, 6.0
-ORDERS_HEADER = ["_timestamp", "Order ID", "Account", "Contract", "B/S", "Type", "Stop Price", "Limit Price",
-                 "Quantity", "Status", "Fill Time", "Cancelled Time"]
+ORDERS_HEADER = ["orderId", "Account", "Order ID", "B/S", "Contract", "Product", "Product Description", "avgPrice",
+                 "filledQty", "Fill Time", "lastCommandId", "Status", "_priceFormat", "_priceFormatType",
+                 "_tickSize", "spreadDefinitionId", "Version ID", "Timestamp", "Date", "Quantity", "Text", "Type",
+                 "Limit Price", "Stop Price", "decimalLimit", "decimalStop", "Filled Qty", "Avg Fill Price",
+                 "decimalFillAvg", "Venue", "Notional Value", "Currency"]
+ORDERS_CLOCK = timezone(timedelta(hours=-5))  # the export's fixed UTC-5 clock
+
+
+def orders_row(o: int, side: str, typ: str, status: str, placed: datetime, *, filled: datetime | None = None,
+               fill_px: float | None = None, stop_px: float | None = None, limit_px: float | None = None,
+               account: str = EXIT_ACCOUNT, contract: str = "MESZ6", text: str = "DOM", qty: int = 1) -> list:
+    """One row of a Tradovate Orders export (ORDERS_HEADER), placed/filled given in any zone."""
+    def clock(ts: datetime) -> str:
+        return ts.astimezone(ORDERS_CLOCK).strftime("%m/%d/%Y %H:%M:%S")
+
+    def px(v: float | None, fmt: str = "{:.2f}") -> str:
+        return fmt.format(v) if v is not None else ""
+
+    done = filled is not None
+    day = placed.astimezone(ORDERS_CLOCK)
+    return [o, account, o, f" {side}", contract, "MES", "Micro E-mini S&P 500", px(fill_px, "{}") if done else "",
+            qty if done else "", clock(filled) if done else "", o, f" {status}", -2, 0, 0.25, "", o, clock(placed),
+            f"{day.month}/{day.day}/{day:%y}", qty, text, f" {typ}", px(limit_px), px(stop_px),
+            px(limit_px, "{}"), px(stop_px, "{}"), qty if done else "", px(fill_px) if done else "",
+            px(fill_px, "{}") if done else "", "", f"{(fill_px or 0) * 5 * qty:,.2f}" if done else "", "USD"]
 
 
 def _exit_kind(n: int, manual_every: int) -> str:
@@ -109,7 +135,6 @@ def exits_csvs(start: date, per_day: list[int], first_id: int, manual_every: int
     ow.writerow(ORDERS_HEADER)
     fid, oid = first_id, 50000 + first_id * 4
     utc = "%Y-%m-%d %H:%M:%S.000Z"
-    plain = "%Y-%m-%d %H:%M:%S.000"
     for i, (day, n) in enumerate(zip(_weekdays(start, len(per_day)), per_day, strict=True)):
         for k in range(n):
             entry = datetime(day.year, day.month, day.day, 13, 35, tzinfo=UTC) + timedelta(minutes=30 * k)
@@ -122,20 +147,14 @@ def exits_csvs(start: date, per_day: list[int], first_id: int, manual_every: int
             exit_price = {"target": target, "stop": stop, "manual": price + (1.0 if k % 2 else -1.5)}[kind]
             exit_id = {"target": t_id, "stop": s_id, "manual": m_id}[kind]
 
-            def order(ts, o, side, typ, stop_px, limit_px, status, filled, cancelled):
-                ow.writerow([ts.strftime(utc), o, EXIT_ACCOUNT, "MESZ6", side, typ,
-                             f"{stop_px:.2f}" if stop_px is not None else "",
-                             f"{limit_px:.2f}" if limit_px is not None else "", 1, status,
-                             filled.strftime(plain) if filled else "", cancelled.strftime(plain) if cancelled else ""])
-
-            order(entry, e_id, "Buy", "Market", None, None, "Filled", entry, None)
-            order(entry, s_id, "Sell", "Stop", stop, None, "Filled" if kind == "stop" else "Canceled",
-                  out_ts if kind == "stop" else None, None if kind == "stop" else out_ts + timedelta(milliseconds=50))
-            order(entry, t_id, "Sell", "Limit", None, target, "Filled" if kind == "target" else "Canceled",
-                  out_ts if kind == "target" else None,
-                  None if kind == "target" else out_ts + timedelta(milliseconds=50))
+            ow.writerow(orders_row(e_id, "Buy", "Market", "Filled", entry, filled=entry, fill_px=price))
+            ow.writerow(orders_row(s_id, "Sell", "Stop", "Filled" if kind == "stop" else "Canceled", entry,
+                                   filled=out_ts if kind == "stop" else None, fill_px=stop, stop_px=stop))
+            ow.writerow(orders_row(t_id, "Sell", "Limit", "Filled" if kind == "target" else "Canceled", entry,
+                                   filled=out_ts if kind == "target" else None, fill_px=target, limit_px=target))
             if kind == "manual":
-                order(out_ts, m_id, "Sell", "Market", None, None, "Filled", out_ts, None)
+                ow.writerow(orders_row(m_id, "Sell", "Market", "Filled", out_ts, filled=out_ts,
+                                       fill_px=exit_price, text="Exit"))
             for action, side, px, ts, o in ((0, "Buy", price, entry, e_id), (1, "Sell", exit_price, out_ts, exit_id)):
                 fw.writerow([fid, o, 1, ts.strftime(utc), day.isoformat(), action, 1, f"{px:.2f}", "true", 1,
                              10000 + fid, o, "", "", EXIT_ACCOUNT, f" {side}", 1, f"{px:.2f}", -2, 0, 0.25,

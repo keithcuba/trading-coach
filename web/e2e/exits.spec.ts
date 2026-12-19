@@ -8,7 +8,8 @@
  * stubbed (fakes.StubWriterClient: a draft built from the request's llm_view, which
  * adopts any process rule the engine offers). No API key exists in tests; the real
  * API is never called. Synthetic data only (e2e/fixtures/exits-*, from
- * worker/tests/synth.py).
+ * worker/tests/synth.py); the orders files are in the real Tradovate Orders export
+ * layout (final-state rows on a fixed UTC-5 clock, no cancel time), invented values.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";

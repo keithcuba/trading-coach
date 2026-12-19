@@ -85,6 +85,8 @@ const previewOk = z.object({
       n_stop_orders: z.number().int(),
       accounts: z.array(z.string()),
       unreadable_rows: z.array(z.number().int()),
+      /** The zone the order times were read in (found from the fills, else fixed UTC-5). */
+      source_tz: z.string().nullish(),
       warnings: z.array(z.string()),
     })
     .nullish(),

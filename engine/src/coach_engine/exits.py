@@ -28,7 +28,11 @@ was already being trailed. A first tightening inside the window, or a widening, 
 manual exit. Known gaps: a stop moved by cancel/replace (a new order id) placed
 inside the window reads as a fresh stop, not a drag (it can't be told from a stop
 placed just after a market entry and hit at once); a trader who drags a stop twice,
-once early and once at the last second, reads as a trail.
+once early and once at the last second, reads as a trail. A Tradovate Orders export
+lists each order once, in its final state (parsers.orders): it has no modify rows, so
+a stop or target dragged to the market there reads as a stop or target exit, unless
+the row is flagged modified (its final state follows modifies it doesn't list): that
+fill's class can't be told, so it links to no class and the trade is unclassified.
 
 Linking an exit fill to its order: by order id when the fill carries one (Tradovate
 fills have an `Order ID`) and the order history holds that id on the same account.
@@ -116,12 +120,15 @@ def _trail_step(f: Fill, chain: list[Order]) -> bool:
                for a, b in pairwise(in_force[:-1]))
 
 
-def _class(t: Trade, f: Fill, chain: list[Order], prev_exit: datetime | None) -> ExitClass:
+def _class(t: Trade, f: Fill, chain: list[Order], prev_exit: datetime | None) -> ExitClass | None:
     """The exit class of fill f (closing trade t), filled by the order `chain` (its
     modify rows, oldest first). The only classifier: the order-id link and the time
     fallback both end here. prev_exit: the previous trade's exit on t's account and
-    root (a target placed before it is the previous position's, ruling M4)."""
+    root (a target placed before it is the previous position's, ruling M4). None: a
+    final-state row flagged modified, with no modify rows to tell a drag from a plan."""
     in_force = [o for o in chain if o.placed_ts <= f.ts] or chain
+    if len(chain) == 1 and chain[0].modified:
+        return None
     otype = in_force[-1].type
     late = _late_modify(f, chain)
     if otype in STOP_TYPES:

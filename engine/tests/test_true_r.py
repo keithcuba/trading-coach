@@ -5,7 +5,6 @@ import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -381,40 +380,6 @@ def test_parse_orders_missing_column(ocmap, tmp_path):
         parse_orders(p, ocmap, "America/New_York")
 
 
-TRADOVATE_ORDERS_HEADER = "_timestamp,orderId,Account,Contract,B/S,Type,Stop Price,Status,Timestamp,Cancelled"
-
-
-@pytest.fixture
-def tradovate_ocmap() -> OrderColumnMap:
-    # the map names the local Timestamp column for placed; a Tradovate export's UTC
-    # _timestamp is used instead, like the fills parser does
-    return OrderColumnMap(
-        account="Account", symbol="Contract", side="B/S", type="Type", stop_price="Stop Price",
-        placed="Timestamp", status="Status", cancelled="Cancelled", order_id="orderId",
-        timestamp_format="%Y-%m-%d %H:%M:%S", side_values={"Buy": "B", "Sell": "S"},
-        type_values={"Stop": "stop"}, status_values={"Canceled": "cancelled"},
-    )
-
-
-def test_tradovate_orders_read_utc_timestamp(tradovate_ocmap, tmp_path):
-    # round-2 Minor 3: a Tradovate order export's _timestamp is UTC, whatever the tz given
-    p = tmp_path / "Orders.csv"
-    p.write_text(TRADOVATE_ORDERS_HEADER + "\n"
-                 "2026-03-02 14:35:12.250Z,1,ACC1,MESH6,Sell,Stop,4996.25,Canceled,"
-                 "2026-03-02 09:35:12,2026-03-02 14:41:02\n")
-    for tz in ("UTC", "America/New_York"):
-        (o,) = parse_orders(p, tradovate_ocmap, tz).orders
-        assert o.placed_ts == datetime(2026, 3, 2, 9, 35, 12, 250000, tzinfo=ET)
-    # other time columns default to UTC for a Tradovate export
-    (o,) = parse_orders(p, tradovate_ocmap, None).orders
-    assert o.cancelled_ts == datetime(2026, 3, 2, 9, 41, 2, tzinfo=ET)
-    # a mapped (non-Tradovate) export still needs a time zone
-    plain = tmp_path / "plain.csv"
-    plain.write_text("orderId,Account,Contract,B/S,Type,Stop Price,Status,Timestamp,Cancelled\n")
-    with pytest.raises(ValueError, match="time zone"):
-        parse_orders(plain, tradovate_ocmap, None)
-
-
 # --- analyze: the 80% rule ----------------------------------------------------------
 
 def _history(n_days=6, per_day=(5, -4, -3), qty=1):
@@ -620,28 +585,6 @@ def test_cli_orders_needs_a_map(tmp_path, ocmap, capsys):
     code, _, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "missing.csv"),
                         "--orders-map", str(tmp_path / "omap.json"))
     assert code == 1 and "file not found" in err
-
-
-def test_cli_tradovate_orders_default_to_utc_not_tz(tmp_path, tradovate_ocmap, capsys):
-    # round-2 Minor 3: fills read with --tz America/New_York; the Tradovate orders file's
-    # times are UTC without --orders-tz (its local Timestamp column is on a Chicago clock)
-    _write_cli_inputs(tmp_path, 0)
-    _, entries = _history(n_days=5)
-    utc = ZoneInfo("UTC")
-    rows = [TRADOVATE_ORDERS_HEADER]
-    rows += [f"{(t + timedelta(seconds=1)).astimezone(utc):%Y-%m-%d %H:%M:%S.000Z},S{i},{ACCT},MESH6,"
-             f"Sell,Stop,4998,Canceled,{(t + timedelta(seconds=1, hours=-1)):%Y-%m-%d %H:%M:%S},"
-             for i, t in enumerate(entries)]
-    (tmp_path / "orders.csv").write_text("\n".join(rows) + "\n")
-    (tmp_path / "omap.json").write_text(tradovate_ocmap.model_dump_json())
-    code = main(["analyze", str(tmp_path / "fills.csv"), "--map", str(tmp_path / "map.json"),
-                 "--tz", "America/New_York", "--orders", str(tmp_path / "orders.csv"),
-                 "--orders-map", str(tmp_path / "omap.json")])
-    out, err = capsys.readouterr()
-    assert code == 0, err
-    data = json.loads(out)
-    assert data["meta"]["r_source"] == "order_stop"
-    assert data["meta"]["r"]["MES"]["n_matched"] == 15
 
 
 # --- docs (review Minor 1 and 2) ---------------------------------------------------
