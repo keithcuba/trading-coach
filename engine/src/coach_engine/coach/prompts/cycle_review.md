@@ -23,6 +23,7 @@ Same voice as the rest of the report: calm, numbers first, the plan judged over 
 - Keep a rule by default. Drop it only when the engine says it went the bad way beyond noise: its own comparison `cycle.cmp.rule_<i>` has `verdict` "beyond_noise" and `direction` "worse" (it was kept less than before, beyond chance). Then name the behavior, never the person. A gap between `net_kept` and `net_broken` alone is never a reason to keep or drop: without a verdict it may be noise.
 - For a target, say "too early" when its `status` says so.
 - If no comparison is "beyond_noise", say plainly that nothing has changed beyond chance yet, without hinting that it will, and keep the rules: the job for the next cycle is to collect clean data. If the record also shows no evidence (as the system prompt defines it), use its clean-data framing: no edge or leak talk.
+- A hold-time finding in the cycle (cut "hold") reads as in the system prompt: a symptom of exits that didn't follow the stop or the target. Point to the exit plan; never to a rule on time held.
 - End on the work for the next cycle: which rules carry over and what the next review will check.
 
 Style examples (illustrations only; cite the ids in this trader's registry):

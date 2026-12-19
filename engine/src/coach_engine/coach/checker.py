@@ -37,6 +37,15 @@ Codes:
   rule keeps its own code. analyze() already drops all of these at level new; this
   catches a result that holds them anyway.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
+- hold_time_rule: prose that proposes or implies a rule on time held ("don't take
+  trades under a minute", "hold for at least", "skip short trades"; hold_time_rule
+  in the YAML). Founder ruling: time held follows the stop loss and the profit
+  target, never a clock. Describing hold times passes ("your short hold times").
+- hold_time_skip: a sentence that prices skipping trades by how long they lasted
+  ("skipping them would have saved you ...", hold_time_skip in the YAML) while it,
+  or the sentence before it when it cites nothing itself, cites a hold-time finding
+  or segment (cut "hold": find.N / unsure.N / seg.hold.*). A short hold is a symptom
+  of exits that didn't follow the stop or target: cite its cost, point to the exit plan.
 - market_language: prose that reads as a market call or trade signal.
 - finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
   id is not one of the engine's findings / not-sure-yet segments.
@@ -155,7 +164,7 @@ Code = Literal[
     "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
     "cycle_review_missing", "cycle_review_unexpected", "comparison_not_in_engine", "comparison_missing",
     "rule_verdict_not_in_plan", "rule_verdict_missing", "noise_overclaim", "direction_contradicts",
-    "edge_without_evidence", "starter_not_in_engine",
+    "edge_without_evidence", "starter_not_in_engine", "hold_time_rule", "hold_time_skip",
 ]
 
 # words that call a change real; refused on a comparison the engine did not find beyond noise
@@ -207,6 +216,9 @@ class _Language:
     counterfactual: re.Pattern[str]  # "would have" at the end of the text before a direction word
     edge: re.Pattern[str]  # edge or leak talk, allowed only when the record backs it
     starter: re.Pattern[str]  # "starter rules", allowed only when the engine lists some
+    hold_time: re.Pattern[str]  # a rule on time held (founder ruling: never)
+    skip: re.Pattern[str]  # skipping trades ("skipping them", "without those")
+    skip_gain: re.Pattern[str]  # ... priced as a gain ("would have saved you")
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -246,6 +258,9 @@ def _language() -> _Language:
         counterfactual=re.compile(rf"(?<!\w)(?:{'|'.join(raw['counterfactual'])})\s+$", re.IGNORECASE),
         edge=_bounded(raw["edge_language"]),
         starter=_bounded(raw["starter_language"]),
+        hold_time=_bounded(raw["hold_time_rule"]),
+        skip=_bounded(raw["hold_time_skip"]["skip"]),
+        skip_gain=_bounded(raw["hold_time_skip"]["gain"]),
     )
 
 
@@ -373,6 +388,11 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         for m in lang.banned_rules.finditer(plain):
             add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
                                           "which the coach never gives")
+        for m in lang.hold_time.finditer(plain):
+            add("hold_time_rule", path, f"{m.group(0)!r} reads as a rule on time held; how long a trade "
+                "lasts follows its stop and its target, never a clock: describe the hold times and "
+                "point to exits at the stop or the target instead")
+        hold_skip(path, text)
         if not evidence:
             for m in lang.edge.finditer(plain):
                 add("edge_without_evidence", path, f"{m.group(0)!r}: no finding cost money and no finding "
@@ -382,6 +402,21 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             for m in lang.starter.finditer(plain):
                 add("starter_not_in_engine", path, f"{m.group(0)!r}: this report has no starter rules; "
                     "tell the trader to trade their usual plan the same way each session instead")
+
+    def hold_skip(path: str, text: str) -> None:
+        """hold_time_skip: a sentence pricing the skip of a hold-time finding or segment.
+        A sentence that cites nothing takes the refs of the sentence before it."""
+        prev: list[str] = []
+        for sentence in _SENTENCE.findall(text):
+            refs = extract_ref_tokens(sentence) or prev
+            prev = refs
+            plain = REF_TOKEN.sub(" ", sentence)
+            hold = next((r for r in refs if hold_owner(r)), None)
+            if hold is None or not lang.skip.search(plain) or not lang.skip_gain.search(plain):
+                continue
+            add("hold_time_skip", path, f"{{{hold}}} is a hold-time group: skipping trades by how long "
+                "they lasted is a time rule in disguise; cite its cost, then point to exits at the "
+                "stop or the target")
 
     def money_words(path: str, before: str, after: str, ref: str, shown: str, fld: Field) -> None:
         """A usd ref and the direction its words give it, before and after: every one
@@ -410,6 +445,14 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         **{r: ("sim", lab) for r, lab in sims.items()},
         **{r: ("find", lab) for r, lab in findings.items()},
     }
+
+    # hold-time groups (cut "hold"): findings, not-sure-yet items and segments
+    hold_refs = {x.ref for x in (*result.findings, *result.not_sure_yet, *result.segments)
+                 if x.cut == "hold"}
+
+    def hold_owner(ref: str) -> bool:
+        parts = ref.split(".")
+        return any(".".join(parts[:k]) in hold_refs for k in range(len(parts), 1, -1))
 
     def owner(ref: str) -> tuple[str, str, str] | None:
         """The finding, sim or segment ref belongs to (longest matching prefix)."""
