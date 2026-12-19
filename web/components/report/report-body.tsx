@@ -9,6 +9,7 @@
  */
 import type { ReactNode } from "react";
 import { AdoptCheckbox } from "./adopt-checkbox";
+import { CycleReviewSection } from "./cycle-review";
 import {
   FAILED_MESSAGE,
   FOOTER,
@@ -61,6 +62,8 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
       <Section id="headline" title="The headline">
         <p className="headline">{report.headline}</p>
       </Section>
+
+      {report.cycle_review && <CycleReviewSection review={report.cycle_review} />}
 
       <Section id="where-you-stand" title="Where you stand">
         <dl className="stats">

@@ -30,14 +30,16 @@ unsigned dollar magnitude ("$1,849"), since its label already says cost.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from coach_engine.coach.schema import REF_TOKEN, DraftReport
+from coach_engine.coach.schema import REF_TOKEN, CycleDraftReport, DraftReport
 from coach_engine.result import EngineResult, Field
 from coach_engine.simulate import RuleSpec
 
@@ -229,6 +231,46 @@ class ResolvedReport(_Resolved):
     footer: str = FOOTER
 
 
+class ResolvedChange(_Resolved):
+    """A cycle comparison: the coach's note, plus the engine's verdict, direction and
+    before/after display strings (the verdict shown is the engine's, never the model's)."""
+    comparison_id: str
+    note: str
+    verdict: str
+    direction: str
+    before: ResolvedStat | None
+    after: ResolvedStat | None
+
+
+class ResolvedRuleVerdict(_Resolved):
+    rule_ref: str
+    rule: RuleSpec  # the plan's rule, from the engine
+    decision: str  # keep | drop
+    why: str
+    days_kept: ResolvedStat
+    days_total: ResolvedStat
+
+
+class ResolvedCycleReview(_Resolved):
+    cycle_no: ResolvedStat
+    summary: str
+    changes: list[ResolvedChange]
+    rules: list[ResolvedRuleVerdict]
+
+
+class ResolvedCycleReport(ResolvedReport):
+    """A cycle review: the full report (its playbook and next_100 are the next plan) plus cycle_review."""
+    cycle_review: ResolvedCycleReview
+
+
+def load_resolved(text: str | bytes) -> ResolvedReport:
+    """A stored report JSON as ResolvedCycleReport when it holds a cycle_review, else ResolvedReport."""
+    data: Any = json.loads(text)
+    if isinstance(data, dict) and "cycle_review" in data:
+        return ResolvedCycleReport.model_validate(data)
+    return ResolvedReport.model_validate(data)
+
+
 def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     """Substitute every `{field.id}` in draft's prose with its formatted value
     (`{field.id|abs}` with its unsigned magnitude; ValueError unless abs_allowed()).
@@ -259,7 +301,7 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
             return format_value(fld, unsigned=unsigned)
         return REF_TOKEN.sub(one, text)
 
-    return ResolvedReport(
+    report = ResolvedReport(
         headline=sub(draft.headline),
         where_you_stand=[stat(x) for x in draft.where_you_stand],
         findings=[ResolvedFinding(finding_id=x.finding_id, title=sub(x.title), evidence=sub(x.evidence),
@@ -270,3 +312,32 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
         next_100=[ResolvedTarget(target_id=x.target_id, why=sub(x.why)) for x in draft.next_100],
         not_sure_yet=[ResolvedUnsure(segment_id=x.segment_id, note=sub(x.note)) for x in draft.not_sure_yet],
     )
+    if not isinstance(draft, CycleDraftReport):
+        return report
+    cycle = getattr(result, "cycle", None)  # a coach_engine.cycle.CycleResult
+    if cycle is None:
+        raise ValueError("a cycle review needs a cycle result")
+    comparisons = {c.ref: c for c in cycle.comparisons}
+    plan_rules = {r.ref: r.rule for r in cycle.rules}
+
+    def maybe(ref: str) -> ResolvedStat | None:
+        return stat(ref) if ref in fields else None
+
+    changes = []
+    for x in draft.cycle_review.changes:
+        c = comparisons.get(x.comparison_id)
+        if c is None:
+            raise UnknownRefError(x.comparison_id)
+        changes.append(ResolvedChange(comparison_id=x.comparison_id, note=sub(x.note), verdict=c.verdict,
+                                      direction=c.direction, before=maybe(f"{c.ref}.before"),
+                                      after=maybe(f"{c.ref}.after")))
+    rules = []
+    for x in draft.cycle_review.rules:
+        if x.rule_ref not in plan_rules:
+            raise UnknownRefError(x.rule_ref)
+        rules.append(ResolvedRuleVerdict(rule_ref=x.rule_ref, rule=plan_rules[x.rule_ref], decision=x.decision,
+                                         why=sub(x.why), days_kept=stat(f"{x.rule_ref}.days_kept"),
+                                         days_total=stat(f"{x.rule_ref}.days_total")))
+    review = ResolvedCycleReview(cycle_no=stat("cycle.no"), summary=sub(draft.cycle_review.summary),
+                                 changes=changes, rules=rules)
+    return ResolvedCycleReport(**dict(report), cycle_review=review)

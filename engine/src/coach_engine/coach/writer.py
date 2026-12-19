@@ -12,6 +12,10 @@ so every earlier thinking block is sent after the exact prefix it was signed und
 a refusal, cut-off or empty reply restarts from the original request, [first]. After max_retries
 retries (max_retries + 1 calls) it returns a HeldReport and logs it. It never
 returns a draft that check() hasn't passed.
+A cycle result (coach_engine.cycle.CycleResult, plan Task 26) is written as a cycle
+review: the reply schema is CycleDraftReport (DraftReport plus cycle_review), and the
+first turn adds prompts/cycle_review.md after the previous report. Every other result
+gets exactly the request it got before.
 write_report_traced() returns the same report plus every Attempt (the passing one
 last, outcome "passed"), each with the call's token usage from response.usage.
 
@@ -62,8 +66,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from coach_engine.coach.checker import Violation, check
-from coach_engine.coach.resolve import ResolvedReport, UnknownRefError, resolve
-from coach_engine.coach.schema import DraftReport, draft_report_json_schema
+from coach_engine.coach.resolve import (
+    ResolvedCycleReport,
+    ResolvedReport,
+    UnknownRefError,
+    resolve,
+)
+from coach_engine.coach.schema import (
+    CycleDraftReport,
+    DraftReport,
+    draft_report_json_schema,
+)
 from coach_engine.result import EngineResult, PrivacyError
 
 log = logging.getLogger(__name__)
@@ -140,6 +153,18 @@ def _prompt_file(name: str) -> str:
 def system_prompt() -> str:
     """The stable system prompt: rules, then voice examples. Byte-identical every call (cached)."""
     return _prompt_file("system.md").rstrip() + "\n\n" + _prompt_file("voice_examples.md").rstrip() + "\n"
+
+
+@cache
+def cycle_prompt() -> str:
+    """The cycle review addition (prompts/cycle_review.md), sent in the first turn of a
+    cycle review only, so the system prompt stays the same for every report."""
+    return _prompt_file("cycle_review.md").rstrip() + "\n"
+
+
+def _draft_model(result: EngineResult) -> type[DraftReport]:
+    """CycleDraftReport for a cycle result (coach_engine.cycle.CycleResult), else DraftReport."""
+    return CycleDraftReport if getattr(result, "cycle", None) is not None else DraftReport
 
 
 def voice_examples() -> list[str]:
@@ -245,6 +270,11 @@ def _report_prose(report: ResolvedReport) -> list[str]:
         texts += [r.why, *r.based_on]
     texts += [x for t in report.next_100 for x in (t.target_id, t.why)]
     texts += [x for u in report.not_sure_yet for x in (u.segment_id, u.note)]
+    if isinstance(report, ResolvedCycleReport):
+        cr = report.cycle_review
+        texts.append(cr.summary)
+        texts += [x for c in cr.changes for x in (c.comparison_id, c.note)]
+        texts += [x for r in cr.rules for x in (r.rule_ref, r.why)]
     return texts
 
 
@@ -269,6 +299,8 @@ def _first_turn(result: EngineResult, context: TraderContext | None,
         else:
             blocks.append({"type": "text", "text": "Previous report (its numbers are old, never copy them):\n"
                            + previous.model_dump_json()})
+    if getattr(result, "cycle", None) is not None:
+        blocks.append({"type": "text", "text": cycle_prompt()})
     blocks.append({"type": "text", "text": "Write the report as JSON matching the schema."})
     blocks[-1]["cache_control"] = _CACHE  # system + this whole turn is the stable prefix across retries
     return {"role": "user", "content": blocks}
@@ -300,13 +332,14 @@ def _default_client() -> Any:
     return anthropic.Anthropic()
 
 
-def _request(model: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+def _request(model: str, messages: list[dict[str, Any]],
+             draft_model: type[DraftReport] = DraftReport) -> dict[str, Any]:
     return {
         "model": model,
         "max_tokens": MAX_TOKENS,
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": EFFORT,
-                          "format": {"type": "json_schema", "schema": draft_report_json_schema()}},
+                          "format": {"type": "json_schema", "schema": draft_report_json_schema(draft_model)}},
         "system": [{"type": "text", "text": system_prompt(), "cache_control": _CACHE}],
         "messages": messages,
     }
@@ -344,13 +377,14 @@ def write_report_traced(result: EngineResult, context: TraderContext | None = No
         raise ValueError("max_retries must be >= 0")
     model = model or os.environ.get(MODEL_ENV) or DEFAULT_MODEL
     first = _first_turn(result, context, previous)  # privacy checks before any client exists
+    draft_model = _draft_model(result)
     client = client if client is not None else _default_client()
 
     messages: list[dict[str, Any]] = [first]
     attempts: list[Attempt] = []
     for n in range(1, max_retries + 2):
         try:
-            with client.messages.stream(**_request(model, messages)) as stream:
+            with client.messages.stream(**_request(model, messages, draft_model)) as stream:
                 response = stream.get_final_message()
         except Exception as e:
             e.partial_attempts = list(attempts)  # type: ignore[attr-defined]  # billed so far
@@ -375,7 +409,7 @@ def write_report_traced(result: EngineResult, context: TraderContext | None = No
         # exact prefix it was signed under
         retry = [*messages, {"role": "assistant", "content": response.content}]
         try:
-            draft = DraftReport.model_validate_json(text)
+            draft = draft_model.model_validate_json(text)
         except ValidationError as e:
             errors = _schema_errors(e)
             attempts.append(Attempt(n=n, outcome="schema_error", errors=errors, usage=usage))

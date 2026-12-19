@@ -205,6 +205,17 @@ export const plans = pgTable(
     sourceReportId: uuid("source_report_id").references(() => reports.id, { onDelete: "set null" }),
     /** The cycle starts at the trader's first decision entered at or after this time. */
     adoptedAt: timestamp("adopted_at", { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * Envelope of the cycle's progress (coach_engine.cycle.ProgressView JSON: display
+     * strings only), context "plans:<trader_id>". The worker rewrites it after each
+     * upload's report job; NULL until the first one after adoption.
+     */
+    progressEnc: bytea("progress_enc"),
+    progressAt: timestamp("progress_at", { withTimezone: true }),
+    /** The cycle review report, set once when the cycle reaches 100 decisions (so it runs once). */
+    cycleReportId: uuid("cycle_report_id")
+      .unique("plans_cycle_report_key")
+      .references(() => reports.id, { onDelete: "set null" }),
   },
   (t) => [
     unique("plans_trader_cycle_key").on(t.traderId, t.cycleNo),

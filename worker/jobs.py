@@ -21,6 +21,22 @@ is the jobs.trader_id column):
        the encrypted ResolvedReport (report_enc), or status 'held' with report_enc =
        outcome codes only (no numbers, no draft text)
 
+    5. progress (plan Task 26): if the trader has adopted a plan, the current cycle's
+       tracking (coach_engine.cycle.progress) is stored as plans.progress_enc (the
+       ProgressView: display strings only). When the cycle reaches 100 decisions and
+       the plan has no cycle review yet, a 'cycle' report and a 'cycle_review' job are
+       created and plans.cycle_report_id is set, all in the same transaction, so the
+       review runs once per plan.
+
+Job kind 'cycle_review', payload {report_id, plan_id}:
+    1. load every fill, decrypt, dedupe/merge (as above) and the plan (plans.plan_enc)
+    2. coach_engine.cycle.cycle_review_result: analyze() plus the cycle's tracking and
+       before-vs-after comparisons
+    3. write_report with `previous` = the report the plan was adopted from (else the
+       trader's latest ready report): a cycle review (CycleDraftReport) checked and
+       resolved like any report
+    4. store as for 'report'
+
 Idempotent: a job whose report is already ready or held is marked done without
 calling the model again, and the store and the done mark commit together.
 
@@ -50,11 +66,14 @@ try:
 except ImportError:  # pragma: no cover - the engine depends on it
     anthropic = None
 
-from coach_engine.coach.resolve import ResolvedReport
+from coach_engine.coach.resolve import ResolvedReport, load_resolved
 from coach_engine.coach.writer import HeldReport, write_report
+from coach_engine.cycle import cycle_review_result, progress, progress_view
 from coach_engine.ingest import dedupe
 from coach_engine.models import AccountInfo, Fill
-from coach_engine.result import PrivacyError, WarningItem, analyze
+from coach_engine.result import EngineResult, PrivacyError, WarningItem, analyze
+from coach_engine.tracking import CYCLE_LEN, Plan
+
 from crypto import Envelope, EnvelopeError, default_envelope
 from db import connect, dsn
 
@@ -188,7 +207,7 @@ def _report_id(payload: Any) -> str | None:
 
 
 def _fail_report(conn: psycopg.Connection, kind: str, payload: Any, trader_id: str) -> None:
-    report_id = _report_id(payload) if kind == "report" else None
+    report_id = _report_id(payload) if kind in ("report", "cycle_review") else None
     if report_id:
         conn.execute("UPDATE reports SET status = 'failed'"
                      " WHERE id = %s AND trader_id = %s AND status = 'pending'", (report_id, trader_id))
@@ -292,14 +311,17 @@ def _accounts(conn: psycopg.Connection, trader_id: str) -> dict[str, AccountInfo
 
 
 def _previous(conn: psycopg.Connection, trader_id: str, report_id: str,
-              env: Envelope) -> ResolvedReport | None:
+              env: Envelope, prefer: str | None = None) -> ResolvedReport | None:
+    """The report `prefer` names if it is ready, else the trader's latest ready report
+    (never report_id itself)."""
     row = conn.execute(
         """SELECT report_enc FROM reports
            WHERE trader_id = %s AND status = 'ready' AND id <> %s AND report_enc IS NOT NULL
-           ORDER BY created_at DESC, id DESC LIMIT 1""", (trader_id, report_id)).fetchone()
+           ORDER BY (id = %s) DESC, created_at DESC, id DESC LIMIT 1""",
+        (trader_id, report_id, prefer)).fetchone()
     if row is None:
         return None
-    return ResolvedReport.model_validate_json(env.open(bytes(row[0]), "reports", trader_id))
+    return load_resolved(env.open(bytes(row[0]), "reports", trader_id))
 
 
 def held_json(held: HeldReport) -> dict[str, Any]:
@@ -342,28 +364,124 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
     fills, warnings = _load_fills(conn, trader_id, upload_id, env)
     if not fills:
         raise JobError("no fills for this trader", code="no_fills")
+    accounts = _accounts(conn, trader_id)
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
-    result = analyze(fills, _accounts(conn, trader_id), stated_stop_pts=stops, level_hint=level,
-                     input_warnings=warnings)
+    result = analyze(fills, accounts, stated_stop_pts=stops, level_hint=level, input_warnings=warnings)
+    plan = _plan(conn, trader_id, env)  # the current plan, if any
+    tracked = progress(fills, accounts, plan[1], result) if plan else None
     previous = _previous(conn, trader_id, report_id, env) if kind == "cycle" else None
     check()  # don't spend model calls on a job another worker owns
     report = write_report(result, None, previous, client=client)
     check()
 
+    sealed = _sealed(report, result, env, trader_id)
+    with conn.transaction():
+        _finish(conn, job)  # lease-guarded: LeaseLost rolls the report write back too
+        _store(conn, report_id, trader_id, sealed)
+        if plan is not None and tracked is not None:
+            plan_row, _ = plan
+            conn.execute("UPDATE plans SET progress_enc = %s, progress_at = now() WHERE id = %s AND trader_id = %s",
+                         (env.seal(progress_view(tracked).model_dump_json().encode(), "plans", trader_id),
+                          plan_row.id, trader_id))
+            if tracked.n_so_far >= CYCLE_LEN and plan_row.cycle_report_id is None:
+                _start_cycle_review(conn, trader_id, plan_row.id)
+    log.info("job %s: report %s", job.id, sealed[0])
+
+
+@dataclass(frozen=True)
+class PlanRow:
+    id: str
+    cycle_no: int
+    source_report_id: str | None
+    cycle_report_id: str | None
+
+
+def _plan(conn: psycopg.Connection, trader_id: str, env: Envelope,
+          plan_id: str | None = None) -> tuple[PlanRow, Plan] | None:
+    """The trader's plan `plan_id`, or their current plan (highest cycle_no); None if none."""
+    row = conn.execute(
+        """SELECT id, cycle_no, source_report_id, cycle_report_id, plan_enc, adopted_at FROM plans
+           WHERE trader_id = %s AND (%s::uuid IS NULL OR id = %s::uuid)
+           ORDER BY cycle_no DESC LIMIT 1""", (trader_id, plan_id, plan_id)).fetchone()
+    if row is None:
+        return None
+    pid, cycle_no, source, cycle_report, blob, adopted_at = row
+    body = json.loads(env.open(bytes(blob), "plans", trader_id))
+    plan = Plan.model_validate({**body, "adopted_at": adopted_at})
+    return PlanRow(str(pid), cycle_no, source and str(source), cycle_report and str(cycle_report)), plan
+
+
+def _start_cycle_review(conn: psycopg.Connection, trader_id: str, plan_id: str) -> None:
+    """Create the plan's cycle report and queue its job, once: the guarded UPDATE claims
+    plans.cycle_report_id, and a plan that already has one gets nothing."""
+    report_id = str(conn.execute("INSERT INTO reports (trader_id, kind) VALUES (%s, 'cycle') RETURNING id",
+                                 (trader_id,)).fetchone()[0])
+    claimed = conn.execute("UPDATE plans SET cycle_report_id = %s WHERE id = %s AND trader_id = %s"
+                           " AND cycle_report_id IS NULL RETURNING id", (report_id, plan_id, trader_id)).fetchone()
+    if claimed is None:
+        conn.execute("DELETE FROM reports WHERE id = %s", (report_id,))
+        return
+    enqueue(conn, trader_id, "cycle_review", {"report_id": report_id, "plan_id": plan_id})
+
+
+def _sealed(report: ResolvedReport | HeldReport, result: EngineResult, env: Envelope,
+            trader_id: str) -> tuple[str, bytes, bytes]:
     if isinstance(report, ResolvedReport):
         status, body = "ready", report.model_dump(mode="json")
     else:
         status, body = "held", held_json(report)
-    report_enc = env.seal(json.dumps(body).encode(), "reports", trader_id)
-    result_enc = env.seal(result.to_json().encode(), "reports", trader_id)
+    return (status, env.seal(json.dumps(body).encode(), "reports", trader_id),
+            env.seal(result.to_json().encode(), "reports", trader_id))
+
+
+def _store(conn: psycopg.Connection, report_id: str, trader_id: str, sealed: tuple[str, bytes, bytes]) -> None:
+    status, report_enc, result_enc = sealed
+    conn.execute("UPDATE reports SET status = %s, report_enc = %s, engine_result_enc = %s"
+                 " WHERE id = %s AND trader_id = %s", (status, report_enc, result_enc, report_id, trader_id))
+
+
+def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
+                         envelope: Envelope | None = None, lease: Heartbeat | None = None) -> None:
+    trader_id = job.trader_id  # from the jobs row, never the payload
+    p = job.payload if isinstance(job.payload, dict) else {}
+    report_id, plan_id = _uuid(p, "report_id"), _uuid(p, "plan_id")
+    check = lease.check if lease is not None else (lambda: None)
+    row = conn.execute("SELECT status, kind FROM reports WHERE id = %s AND trader_id = %s",
+                       (report_id, trader_id)).fetchone()
+    if row is None or row[1] != "cycle":
+        raise JobError("cycle report not found for this trader", code="report_not_found")
+    if row[0] in ("ready", "held"):  # stored by an earlier run of this job
+        with conn.transaction():
+            _finish(conn, job)
+        return
+    trader = conn.execute("SELECT stated_stop_pts, level FROM traders WHERE id = %s", (trader_id,)).fetchone()
+    if trader is None:
+        raise JobError("trader not found", code="trader_not_found")
+    stop_pts, level = trader
+    env = envelope or default_envelope()
+    found = _plan(conn, trader_id, env, plan_id)
+    if found is None:
+        raise JobError("plan not found for this trader", code="plan_not_found")
+    plan_row, plan = found
+
+    fills, _ = _load_fills(conn, trader_id, "", env)
+    if not fills:
+        raise JobError("no fills for this trader", code="no_fills")
+    stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
+    result = cycle_review_result(fills, _accounts(conn, trader_id), plan, plan_row.cycle_no,
+                                 stated_stop_pts=stops, level_hint=level)
+    previous = _previous(conn, trader_id, report_id, env, prefer=plan_row.source_report_id)
+    check()
+    report = write_report(result, None, previous, client=client)
+    check()
+    sealed = _sealed(report, result, env, trader_id)
     with conn.transaction():
-        _finish(conn, job)  # lease-guarded: LeaseLost rolls the report write back too
-        conn.execute("UPDATE reports SET status = %s, report_enc = %s, engine_result_enc = %s"
-                     " WHERE id = %s AND trader_id = %s", (status, report_enc, result_enc, report_id, trader_id))
-    log.info("job %s: report %s", job.id, status)
+        _finish(conn, job)
+        _store(conn, report_id, trader_id, sealed)
+    log.info("job %s: cycle review %s", job.id, sealed[0])
 
 
-HANDLERS = {"report": run_report_job}
+HANDLERS = {"report": run_report_job, "cycle_review": run_cycle_review_job}
 
 
 # --- the poller --------------------------------------------------------------

@@ -49,7 +49,7 @@ a colon, and the owning trader's id.
 
 - `table` is the table name exactly as in the schema (`^[a-z][a-z0-9_]*$`):
   `fills` for `fills.payload_enc`, `reports` for `reports.engine_result_enc`
-  and `reports.report_enc`, `plans` for `plans.plan_enc`.
+  and `reports.report_enc`, `plans` for `plans.plan_enc` and `plans.progress_enc`.
 - `trader_id` is the trader's uuid in canonical form: lowercase hex with
   hyphens, 36 characters, exactly as Postgres prints a `uuid`
   (`str(uuid.UUID(...))` in Python). Writers and readers must reject any
@@ -171,7 +171,7 @@ record.
    and, if that fails authentication, with the previous key (GCM tells them
    apart; no format change is needed).
 2. A background job walks every encrypted column (`fills.payload_enc`,
-   `reports.engine_result_enc`, `reports.report_enc`, `plans.plan_enc`), decrypts each envelope
+   `reports.engine_result_enc`, `reports.report_enc`, `plans.plan_enc`, `plans.progress_enc`), decrypts each envelope
    with its context and writes a fresh envelope (new DEK, new nonces) under the
    new key, in batches, each row in its own short transaction.
 3. When a full pass finds nothing under the old key, remove

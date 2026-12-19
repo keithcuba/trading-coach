@@ -105,3 +105,31 @@ export const FAILED_MESSAGE = "We couldn't finish this report. Please try upload
 export const PENDING_MESSAGE = "Your report is being written. This page refreshes on its own.";
 /** Shown when a stored report somehow lacks its footer (final wording: Task 27). */
 export const FOOTER = "Not investment advice.";
+
+/** Cycle review verdicts (coach_engine.cycle): whether a before-vs-after change is beyond noise. */
+export const VERDICT_TEXT: Record<string, string> = {
+  beyond_noise: "Beyond noise",
+  suggestive: "Maybe real, not proven",
+  within_noise: "Within noise",
+  too_early: "Too early to tell",
+};
+
+const COMPARISON_TEXT: Record<string, string> = {
+  expectancy: "Expectancy per trade",
+  win_rate: "Win rate",
+  trades_per_day: "Trades per day",
+};
+
+/** A name for a cycle comparison id ("cycle.cmp.win_rate" -> "Win rate"; rule_<i> -> "Kept: <rule>"). */
+export function comparisonLabel(comparisonId: string, rules: { rule_ref: string; rule: RuleSpec }[]): string {
+  const key = comparisonId.replace(/^cycle\.cmp\./, "");
+  const m = /^rule_([1-9][0-9]*)$/.exec(key);
+  if (m) {
+    const r = rules.find((x) => x.rule_ref === `track.rule.${m[1]}`);
+    return r ? `Kept: ${ruleText(r.rule)}` : "Rule kept";
+  }
+  return COMPARISON_TEXT[key] ?? humanize(key);
+}
+
+/** Dashboard target status (coach_engine.tracking.Status). */
+export const STATUS_TEXT: Record<string, string> = { on_track: "On track", behind: "Behind", too_early: "Too early to tell" };

@@ -1,0 +1,330 @@
+"""The cycle review's inputs (spec 5 item 6, 9.5; plan Task 26) and the per-upload
+progress view.
+
+When a plan's cycle reaches CYCLE_LEN decisions, cycle_review_result() builds the
+EngineResult the coach writes the cycle review from: analyze() over the whole
+history, plus the cycle's tracking (tracking.register_tracking: track.*) and the
+before-vs-after comparisons (cycle.cmp.*) in the registry, and a `cycle` section
+in llm_view(). It is a CycleResult, an EngineResult subclass, so an initial
+result's JSON and llm_view() are unchanged.
+
+Before vs after (compare):
+- after = the cycle: the first CYCLE_LEN decisions entered at or after adopted_at
+  (as tracking.track); before = the CYCLE_LEN decisions entered just before
+  adopted_at (the record the plan was drawn from, the same length as a cycle).
+- Comparisons, in this order: expectancy (net per decision), win rate (wins among
+  non-scratch decisions), trades per day (decisions per trading day with a
+  decision; lower is better), then each plan rule's adherence (the share of
+  decisions that kept it, judged as tracking judges it; unmeasured decisions are
+  left out), keyed rule_<i> like track.rule.<i>.
+- Each compares the mean of the after sample with the before sample by the
+  bootstrap CI of (after mean - before mean) (stats.bootstrap_diff_ci, each side
+  resampled at its own size). The alpha rule is Task 9's, split across the
+  comparisons made (Bonferroni over n_tested): "beyond_noise" when the CI at
+  FAMILY_ALPHA / n_tested excludes 0, "suggestive" when only the CI at
+  WORTH_ALPHA / n_tested does, else "within_noise". "too_early" when either sample
+  has fewer than MIN_N values (stats.MIN_N, the same floor as a segment).
+  Share metrics are resampled in percentage points, so their CI keeps four
+  decimals rather than stats' cents.
+- direction: "better" / "worse" / "same" by the sign of the change, lower being
+  better for trades per day.
+
+progress_view() turns a Tracking into display strings (resolve.format_value) for
+the dashboard, so the web shows engine-formatted numbers only.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+from coach_engine.coach.resolve import format_value
+from coach_engine.decisions import group_decisions
+from coach_engine.models import AccountInfo, Decision, Fill, Order
+from coach_engine.reconstruct import build_trades
+from coach_engine.result import (
+    EngineResult,
+    Field,
+    Kind,
+    WarningItem,
+    _check_private,
+    _per_side,
+    analyze,
+)
+from coach_engine.simulate import RuleSpec
+from coach_engine.stats import FAMILY_ALPHA, MIN_N, WORTH_ALPHA, bootstrap_diff_ci
+from coach_engine.tracking import (
+    CYCLE_LEN,
+    Plan,
+    Status,
+    Tracking,
+    _flags,
+    register_tracking,
+    track,
+)
+from coach_engine.true_r import match_stops
+
+Verdict = Literal["beyond_noise", "suggestive", "within_noise", "too_early"]
+Direction = Literal["better", "worse", "same"]
+Metric = Literal["expectancy", "win_rate", "trades_per_day", "rule_kept"]
+
+_KIND: dict[str, Kind] = {"expectancy": "usd", "win_rate": "pct", "trades_per_day": "num", "rule_kept": "pct"}
+_SCALE = {"expectancy": Decimal(1), "win_rate": Decimal(100), "trades_per_day": Decimal(1),
+          "rule_kept": Decimal(100)}
+_LOWER_IS_BETTER = frozenset({"trades_per_day"})
+
+
+# --- decisions --------------------------------------------------------------
+
+def decisions(fills: list[Fill], accounts: dict[str, AccountInfo],
+              commission_per_side: dict[str, Decimal] | None = None,
+              orders: list[Order] | None = None) -> list[Decision]:
+    """The decisions analyze() computes its stats from, built the same way (accounts
+    missing from `accounts` count as live, the same commissions and stop matching)."""
+    names = sorted({f.account for f in fills})
+    infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
+    trades, _ = build_trades(fills, _per_side(fills, infos, commission_per_side))
+    if orders is not None:
+        trades = match_stops(trades, orders)
+    return group_decisions(trades, infos)
+
+
+def _order(ds: Sequence[Decision]) -> list[Decision]:
+    return sorted(ds, key=lambda d: (d.entry_ts, d.id))
+
+
+def split_at_adoption(ds: Sequence[Decision], plan: Plan) -> tuple[list[Decision], list[Decision]]:
+    """(before, cycle): the CYCLE_LEN decisions entered just before adopted_at, and the
+    cycle (the first CYCLE_LEN entered at or after it), each in (entry_ts, id) order."""
+    ordered = _order(ds)
+    before = [d for d in ordered if d.entry_ts < plan.adopted_at][-CYCLE_LEN:]
+    cycle = [d for d in ordered if d.entry_ts >= plan.adopted_at][:CYCLE_LEN]
+    return before, cycle
+
+
+# --- comparisons ------------------------------------------------------------
+
+class Comparison(BaseModel):
+    key: str  # "expectancy", "win_rate", "trades_per_day", "rule_<i>"
+    metric: Metric
+    before: Decimal | None
+    after: Decimal | None
+    delta: Decimal | None
+    ci_low: Decimal | None
+    ci_high: Decimal | None
+    n_before: int  # sample sizes: decisions, or trading days for trades_per_day
+    n_after: int
+    n_tested: int
+    verdict: Verdict
+    direction: Direction
+
+
+def _days(ds: Sequence[Decision]) -> dict[Any, list[Decision]]:
+    days: dict[Any, list[Decision]] = defaultdict(list)
+    for d in _order(ds):
+        days[d.trading_day].append(d)
+    return days
+
+
+def _kept(rule: Any, ds: Sequence[Decision], r_by_root: dict[str, Decimal] | None) -> list[Decimal]:
+    out: list[Decimal] = []
+    for day in _days(ds).values():
+        out += [Decimal(f == "kept") for f in _flags(rule, day, r_by_root) if f != "unmeasured"]
+    return out
+
+
+def _samples(metric: str, ds: Sequence[Decision]) -> list[Decimal]:
+    if metric == "expectancy":
+        return [d.net_usd for d in ds]
+    if metric == "win_rate":
+        return [Decimal(d.outcome == "win") for d in ds if d.outcome != "scratch"]
+    if metric == "trades_per_day":
+        return [Decimal(len(day)) for day in _days(ds).values()]
+    raise ValueError(metric)
+
+
+def _mean(xs: Sequence[Decimal]) -> Decimal | None:
+    return sum(xs, Decimal(0)) / len(xs) if xs else None
+
+
+def _compare_one(key: str, metric: Metric, before: list[Decimal], after: list[Decimal],
+                 n_tested: int) -> Comparison:
+    b, a = _mean(before), _mean(after)
+    delta = None if a is None or b is None else a - b
+    lo = hi = None
+    verdict: Verdict = "too_early"
+    if len(before) >= MIN_N and len(after) >= MIN_N:
+        s = _SCALE[metric]
+        scaled = lambda xs: [x * s for x in xs]
+        lo, hi = (x / s for x in bootstrap_diff_ci(scaled(after), scaled(before), FAMILY_ALPHA / n_tested))
+        w_lo, w_hi = bootstrap_diff_ci(scaled(after), scaled(before), WORTH_ALPHA / n_tested)
+        verdict = ("beyond_noise" if lo > 0 or hi < 0
+                   else "suggestive" if w_lo > 0 or w_hi < 0 else "within_noise")
+    sign = 0 if delta is None else (delta > 0) - (delta < 0)
+    if metric in _LOWER_IS_BETTER:
+        sign = -sign
+    direction: Direction = "better" if sign > 0 else "worse" if sign < 0 else "same"
+    return Comparison(key=key, metric=metric, before=b, after=a, delta=delta, ci_low=lo, ci_high=hi,
+                      n_before=len(before), n_after=len(after), n_tested=n_tested,
+                      verdict=verdict, direction=direction)
+
+
+def compare(before: Sequence[Decision], cycle: Sequence[Decision], plan: Plan,
+            r_by_root: dict[str, Decimal] | None = None) -> list[Comparison]:
+    """Before vs after for each metric and each plan rule's adherence (module doc)."""
+    specs: list[tuple[str, Metric, list[Decimal], list[Decimal]]] = [
+        (m, m, _samples(m, before), _samples(m, cycle))  # type: ignore[misc]
+        for m in ("expectancy", "win_rate", "trades_per_day")]
+    for i, rule in enumerate(plan.rules, start=1):
+        specs.append((f"rule_{i}", "rule_kept", _kept(rule, before, r_by_root), _kept(rule, cycle, r_by_root)))
+    return [_compare_one(key, metric, b, a, len(specs)) for key, metric, b, a in specs]
+
+
+# --- the cycle's EngineResult -------------------------------------------------
+
+class ComparisonOut(Comparison):
+    ref: str  # "cycle.cmp.<key>"
+
+
+class PlanRuleOut(BaseModel):
+    ref: str  # "track.rule.<i>", i from 1 in plan order
+    rule: RuleSpec
+
+
+class CycleOut(BaseModel):
+    cycle_no: int
+    adopted_at: datetime
+    comparisons: list[ComparisonOut]
+    rules: list[PlanRuleOut]
+    tracking: Tracking
+
+
+class CycleResult(EngineResult):
+    """An EngineResult for a cycle review: analyze()'s result plus `cycle`, with the
+    cycle's track.* and cycle.cmp.* fields in the registry."""
+    cycle: CycleOut
+
+    def llm_view(self) -> dict[str, Any]:
+        view = super().llm_view()
+        view["cycle"] = self.cycle.model_dump(mode="json", exclude={"tracking"})
+        _check_private(view, [("account name", self.private_names())])
+        return view
+
+
+def register_comparisons(result: EngineResult, cycle_no: int, comparisons: Sequence[Comparison]) -> None:
+    reg = result.registry
+    reg.add("cycle.no", cycle_no, "count")
+    for c in comparisons:
+        kind = _KIND[c.metric]
+        p = f"cycle.cmp.{c.key}"
+        for name in ("before", "after", "delta", "ci_low", "ci_high"):
+            reg.add(f"{p}.{name}", getattr(c, name), kind)
+        for name in ("n_before", "n_after", "n_tested"):
+            reg.add(f"{p}.{name}", getattr(c, name), "count")
+        for name in ("metric", "verdict", "direction"):
+            reg.add(f"{p}.{name}", getattr(c, name), "text")
+
+
+def _r_by_root(result: EngineResult) -> dict[str, Decimal]:
+    return {root: x.usd for root, x in result.meta.r.items() if x.usd is not None}
+
+
+def cycle_review_result(fills: list[Fill], accounts: dict[str, AccountInfo], plan: Plan, cycle_no: int, *,
+                        stated_stop_pts: dict[str, Decimal] | None = None, level_hint: str | None = None,
+                        commission_per_side: dict[str, Decimal] | None = None,
+                        input_warnings: list[WarningItem] | None = None,
+                        orders: list[Order] | None = None) -> CycleResult:
+    """analyze() plus the cycle's tracking and comparisons (module doc). ValueError
+    unless the cycle has reached CYCLE_LEN decisions."""
+    base = analyze(fills, accounts, stated_stop_pts=stated_stop_pts, level_hint=level_hint,
+                   commission_per_side=commission_per_side, input_warnings=input_warnings, orders=orders)
+    ds = decisions(fills, accounts, commission_per_side, orders)
+    r = _r_by_root(base)
+    tracking = track(ds, plan, r)
+    if tracking.n_so_far < CYCLE_LEN:
+        raise ValueError(f"the cycle has {tracking.n_so_far} decisions; a review needs {CYCLE_LEN}")
+    before, cycle = split_at_adoption(ds, plan)
+    comparisons = compare(before, cycle, plan, r)
+    out = CycleResult(
+        **{k: getattr(base, k) for k in EngineResult.model_fields},
+        cycle=CycleOut(
+            cycle_no=cycle_no, adopted_at=plan.adopted_at,
+            comparisons=[ComparisonOut(ref=f"cycle.cmp.{c.key}", **c.model_dump()) for c in comparisons],
+            rules=[PlanRuleOut(ref=f"track.rule.{i}", rule=rule) for i, rule in enumerate(plan.rules, start=1)],
+            tracking=tracking,
+        ),
+    )
+    register_tracking(out, tracking)
+    register_comparisons(out, cycle_no, comparisons)
+    return out
+
+
+def progress(fills: list[Fill], accounts: dict[str, AccountInfo], plan: Plan, result: EngineResult,
+             commission_per_side: dict[str, Decimal] | None = None) -> Tracking:
+    """The plan's tracking over the current cycle, with 1R per root from `result` (the
+    analyze() result of the same fills)."""
+    return track(decisions(fills, accounts, commission_per_side), plan, _r_by_root(result))
+
+
+# --- the dashboard's view ------------------------------------------------------
+
+class RuleProgressView(BaseModel):
+    rule: RuleSpec
+    scope: str
+    days_kept: str
+    days_total: str
+    decisions_kept: str
+    decisions_total: str
+    days_unmeasured: str
+    net_kept: str
+    net_broken: str
+
+
+class TargetProgressView(BaseModel):
+    metric_id: str
+    value: str  # "n/a" when undefined
+    target: str
+    n_so_far: str
+    of: str
+    status: Status
+
+
+class ProgressView(BaseModel):
+    """Tracking as display strings: every number is engine-formatted."""
+    n_so_far: str
+    of: str
+    cycle_complete: bool
+    rules: list[RuleProgressView]
+    targets: list[TargetProgressView]
+
+
+_TARGET_KINDS: dict[str, Kind] = {"win_rate": "pct", "trades_per_day": "num", "expectancy": "usd",
+                                  "starter_trades": "count"}
+
+
+def _show(value: Decimal | int | None, kind: Kind) -> str:
+    return "n/a" if value is None else format_value(Field(value=value, kind=kind))
+
+
+def progress_view(t: Tracking) -> ProgressView:
+    return ProgressView(
+        n_so_far=_show(t.n_so_far, "count"), of=_show(t.of, "count"), cycle_complete=t.n_so_far >= t.of,
+        rules=[RuleProgressView(
+            rule=a.rule, scope=a.scope,
+            days_kept=_show(a.days_kept, "count"), days_total=_show(a.days_total, "count"),
+            decisions_kept=_show(a.decisions_kept, "count"),
+            decisions_total=_show(a.decisions_total, "count"),
+            days_unmeasured=_show(a.days_unmeasured, "count"),
+            net_kept=_show(a.net_kept, "usd"), net_broken=_show(a.net_broken, "usd"),
+        ) for a in t.per_rule],
+        targets=[TargetProgressView(
+            metric_id=p.metric_id, value=_show(p.value, _TARGET_KINDS[p.metric_id]),
+            target=_show(p.target, _TARGET_KINDS[p.metric_id]),
+            n_so_far=_show(p.n_so_far, "count"), of=_show(p.of, "count"), status=p.status,
+        ) for p in t.per_target],
+    )

@@ -24,11 +24,50 @@ import { findOwnReport } from "@/lib/reports";
 
 export type PlanTarget = { metric_id: string; target: string };
 export type PlanBody = { rules: RuleSpec[]; targets: PlanTarget[] };
+/**
+ * The current cycle's progress, as the worker stores it after each upload
+ * (coach_engine.cycle.ProgressView in plans.progress_enc): display strings only.
+ */
+const progressSchema = z.object({
+  n_so_far: z.string(),
+  of: z.string(),
+  cycle_complete: z.boolean(),
+  rules: z.array(
+    z.object({
+      rule: resolvedReportSchema.shape.playbook.element.shape.rule,
+      scope: z.string(),
+      days_kept: z.string(),
+      days_total: z.string(),
+      decisions_kept: z.string(),
+      decisions_total: z.string(),
+      days_unmeasured: z.string(),
+      net_kept: z.string(),
+      net_broken: z.string(),
+    }),
+  ),
+  targets: z.array(
+    z.object({
+      metric_id: z.string(),
+      value: z.string(),
+      target: z.string(),
+      n_so_far: z.string(),
+      of: z.string(),
+      status: z.enum(["on_track", "behind", "too_early"]),
+    }),
+  ),
+});
+export type PlanProgress = z.infer<typeof progressSchema>;
+
 export type StoredPlan = PlanBody & {
   id: string;
   cycleNo: number;
   adoptedAt: Date;
   sourceReportId: string | null;
+  /** Null until the worker's first report job after adoption. */
+  progress: PlanProgress | null;
+  progressAt: Date | null;
+  /** The cycle review report, once the cycle reached 100 decisions. */
+  cycleReportId: string | null;
 };
 
 export type AdoptRequest = {
@@ -80,8 +119,19 @@ export async function adoptableRuleIds(db: Db, wrapper: KeyWrapper, traderId: st
 }
 
 async function openPlan(row: s.PlanRow, wrapper: KeyWrapper): Promise<StoredPlan> {
-  const body = planBodySchema.parse(await decryptJson(row.planEnc, wrapper, planContext(row.traderId)));
-  return { id: row.id, cycleNo: row.cycleNo, adoptedAt: row.adoptedAt, sourceReportId: row.sourceReportId, ...body };
+  const ctx = planContext(row.traderId);
+  const body = planBodySchema.parse(await decryptJson(row.planEnc, wrapper, ctx));
+  const progress = row.progressEnc ? progressSchema.parse(await decryptJson(row.progressEnc, wrapper, ctx)) : null;
+  return {
+    id: row.id,
+    cycleNo: row.cycleNo,
+    adoptedAt: row.adoptedAt,
+    sourceReportId: row.sourceReportId,
+    ...body,
+    progress,
+    progressAt: row.progressAt,
+    cycleReportId: row.cycleReportId,
+  };
 }
 
 /** The trader's current plan (the highest cycle), or null if they never adopted one. */
@@ -119,7 +169,7 @@ export async function adoptPlan(db: Db, wrapper: KeyWrapper, traderId: string, r
       .returning();
     return {
       status: "adopted",
-      plan: { id: row.id, cycleNo: row.cycleNo, adoptedAt: row.adoptedAt, sourceReportId: row.sourceReportId, ...body },
+      plan: await openPlan(row, wrapper),
     } as const;
   });
 }

@@ -138,7 +138,7 @@ describe("schema", () => {
     uploads: ["id", "trader_id", "platform", "source_tz", "status", "warnings", "created_at"],
     fills: ["id", "trader_id", "upload_id", "account_id", "payload_enc", "fingerprint", "fill_id"],
     reports: ["id", "trader_id", "kind", "engine_result_enc", "report_enc", "status", "created_at"],
-    plans: ["id", "trader_id", "cycle_no", "plan_enc", "source_report_id", "adopted_at"],
+    plans: ["id", "trader_id", "cycle_no", "plan_enc", "source_report_id", "adopted_at", "progress_enc", "progress_at", "cycle_report_id"],
     jobs: ["id", "trader_id", "kind", "payload", "status", "attempts", "locked_at", "error", "created_at"],
     share_links: ["id", "report_id", "token_hash", "created_at", "revoked_at"],
     column_maps: ["id", "trader_id", "name", "map", "created_at"],
@@ -172,7 +172,7 @@ describe("schema", () => {
     ]) {
       expect(type.get(c), c).toBe("numeric");
     }
-    for (const c of ["fills.payload_enc", "reports.engine_result_enc", "reports.report_enc", "plans.plan_enc", "share_links.token_hash"]) {
+    for (const c of ["fills.payload_enc", "reports.engine_result_enc", "reports.report_enc", "plans.plan_enc", "plans.progress_enc", "share_links.token_hash"]) {
       expect(type.get(c), c).toBe("bytea");
     }
     for (const c of ["uploads.warnings", "jobs.payload", "column_maps.map"]) {

@@ -102,6 +102,10 @@ hmac.new(fingerprint_key, fill_fingerprint(f).encode(), hashlib.sha256).hexdiges
 
 ### `reports` (W)
 
+`/analyze` creates the upload's report (`kind` as the web asked, normally `initial`); a `report`
+job creates a `cycle` report when a plan's cycle completes (see `plans`).
+
+
 | Column              | Value                                                                    |
 |---------------------|--------------------------------------------------------------------------|
 | `kind`              | `initial` \| `cycle` (Postgres enum; pass the plain string).              |
@@ -117,8 +121,8 @@ There is no plaintext report column. The web decrypts `report_enc` to render.
 |-------------|------------------------------------------------------------------------------|
 | `id`        | bigint identity: increases with insertion, so `ORDER BY id` is FIFO.          |
 | `trader_id` | The job's trader; deleting the trader deletes the job (cascade).              |
-| `kind`      | `report`.                                                                     |
-| `payload`   | jsonb, **ids and the report kind only**: `{"upload_id", "report_id", "report_kind"}`. Never account names, fills or numbers. |
+| `kind`      | `report` \| `cycle_review`.                                                    |
+| `payload`   | jsonb, **ids and the report kind only**. `report`: `{"upload_id", "report_id", "report_kind"}`. `cycle_review`: `{"report_id", "plan_id"}`. Never account names, fills or numbers. |
 | `status`    | `queued` → `running` → `done` \| `failed`; `running` → `queued` on a lost lease (below). |
 | `attempts`  | Incremented at each claim.                                                    |
 | `locked_at` | The lease's start: set at claim and on each heartbeat, NULL in every other status. A CHECK enforces `(status = 'running') = (locked_at IS NOT NULL)`. |
@@ -128,11 +132,12 @@ Indexes: `jobs_queued_idx` (partial, `id WHERE status = 'queued'`) serves the
 claim; `jobs_running_locked_idx` (`locked_at WHERE status = 'running'`) serves
 the stale-lease sweep.
 
-### `plans` (R)
+### `plans` (R, W progress and cycle review)
 
 The web writes plans when the trader adopts rules on a report (`web/lib/plans.ts`). One row per
 cycle; the current plan is the trader's highest `cycle_no`. Re-adopting inserts the next cycle,
-and only after the trader confirms.
+and only after the trader confirms. The worker reads the current plan in every `report` job and
+writes the three columns at the end of the table below.
 
 | Column             | Value                                                                       |
 |--------------------|-----------------------------------------------------------------------------|
@@ -140,12 +145,37 @@ and only after the trader confirms.
 | `plan_enc`         | Envelope of `{"rules": [RuleSpec…], "targets": [{"metric_id", "target"}…]}`, context `plans:<trader_id>`. Rules are engine RuleSpec JSON exactly as the report's playbook wrote them (computed `id` included); `target` is a decimal string copied from the report's EngineResult (`target.<metric_id>.target`). Together with `adopted_at` this is `coach_engine.tracking.Plan`. |
 | `source_report_id` | The report the rules were adopted from; NULL once it is deleted.            |
 | `adopted_at`       | The cycle starts at the first decision entered at or after it.              |
+| `progress_enc`     | W. Envelope of the current cycle's progress, `coach_engine.cycle.ProgressView` JSON (display strings only: the web formats nothing), context `plans:<trader_id>`. Rewritten by every `report` job of a trader with a plan, in the job's finishing transaction. NULL until then. |
+| `progress_at`      | W. When `progress_enc` was written.                                         |
+| `cycle_report_id`  | W. The plan's cycle review report (unique). Set once, by the `report` job that finds the cycle at 100 decisions, in the same transaction that creates the `cycle` report (status `pending`) and queues its `cycle_review` job: the guarded `UPDATE … WHERE cycle_report_id IS NULL` makes the review run once per plan. |
 
 ### `share_links`, `column_maps` (—)
 
 Web-only. `column_maps.map` is a saved `ColumnMap` JSON (header names only); the web sends it to
 `/preview` and `/analyze` as `column_map`. `share_links.token_hash` is the SHA-256 of the share token; the token
 is shown once and never stored.
+
+## The cycle review job
+
+(spec §5 item 6, §9.5; plan Task 26.) A `cycle_review` job, queued by a `report` job as above:
+
+1. Loads every fill of the trader (decrypt, dedupe/merge as for `report`) and the plan named by
+   `plan_id`, which must belong to the job's trader (else `plan_not_found`, permanent).
+2. Runs `coach_engine.cycle.cycle_review_result`: `analyze()` over the whole history plus the
+   cycle's tracking (`track.*` fields) and the before-vs-after comparisons (`cycle.cmp.*`: the
+   cycle against the 100 decisions just before `adopted_at`, bootstrap CI with Task 9's alpha
+   rule split across the comparisons). The result's JSON has a `cycle` section.
+3. Calls the writer with `previous` = the plan's `source_report_id` report if ready (else the
+   trader's latest ready report). A cycle result is written as a cycle review: the reply schema
+   adds `cycle_review` (summary, one note per comparison, keep or drop per plan rule) and the
+   checker requires it; every number is a `{field.id}` ref resolved by the engine.
+4. Stores like `report`: `reports.engine_result_enc` and `report_enc` (a `ResolvedReport` with a
+   `cycle_review` key when ready; outcome codes only when held), `status` `ready` | `held`.
+   A final failure sets the report `failed`.
+
+The worker never calls the model in tests: they inject a fake or the stub
+(`worker/tests/stub_writer.py`); `worker/tests/run_jobs.py` drains the queue with the stub for
+the web e2e replay.
 
 ## Accounts: the needs_accounts flow
 

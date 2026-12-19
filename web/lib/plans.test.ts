@@ -4,6 +4,7 @@ import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
 import { LocalKeyWrapper, decryptJson, encryptJson } from "@/lib/crypto";
 import { activePlan, adoptPlan, adoptableRuleIds } from "@/lib/plans";
+import { PROGRESS_VIEW } from "@/test/fixtures/cycle-report";
 import { PLAN_ENGINE_RESULT, PLAN_REPORT } from "@/test/fixtures/plan-report";
 import { seedReport } from "@/test/seed";
 
@@ -135,5 +136,31 @@ describe("adoptPlan", () => {
     const [rowA] = await planRows(a.traderId);
     await db.update(s.plans).set({ planEnc: rowA.planEnc }).where(eq(s.plans.traderId, b.traderId));
     await expect(activePlan(db, wrapper, b.traderId)).rejects.toThrow();
+  });
+});
+
+describe("plan progress", () => {
+  it("activePlan opens the worker's progress view and links the cycle review", async () => {
+    const { traderId, report } = await seedPlanReport();
+    await adoptPlan(db, wrapper, traderId, { reportId: report.id, ruleIds: ["cap_per_day.2"] });
+    expect((await activePlan(db, wrapper, traderId))?.progress).toBeNull();
+    const [cycle] = await db.insert(s.reports).values({ traderId, kind: "cycle" }).returning();
+    await db
+      .update(s.plans)
+      .set({
+        progressEnc: await encryptJson(PROGRESS_VIEW, wrapper, { table: "plans", traderId }),
+        progressAt: new Date(),
+        cycleReportId: cycle.id,
+      })
+      .where(eq(s.plans.traderId, traderId));
+    const plan = await activePlan(db, wrapper, traderId);
+    expect(plan?.progress).toEqual(PROGRESS_VIEW);
+    expect(plan?.cycleReportId).toBe(cycle.id);
+    // A progress envelope sealed for the reports table does not open as a plan's.
+    await db
+      .update(s.plans)
+      .set({ progressEnc: await encryptJson(PROGRESS_VIEW, wrapper, { table: "reports", traderId }) })
+      .where(eq(s.plans.traderId, traderId));
+    await expect(activePlan(db, wrapper, traderId)).rejects.toThrow();
   });
 });
