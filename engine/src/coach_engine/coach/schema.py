@@ -21,7 +21,7 @@ What this schema enforces, and what it leaves to the checker:
 from __future__ import annotations
 
 import re
-from typing import Annotated, get_args
+from typing import Annotated, Literal, get_args
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
@@ -119,6 +119,38 @@ class DraftReport(_Draft):
     not_sure_yet: Annotated[list[DraftUnsure], Field(max_length=5)]
 
 
+# --- the cycle review (plan Task 26) -----------------------------------------
+# A cycle review is a full report (the next plan is its playbook and next_100) plus
+# cycle_review. Only a cycle result (coach_engine.cycle.CycleResult) is written with
+# CycleDraftReport; an initial report's schema is DraftReport, unchanged.
+
+ComparisonId = Annotated[str, StringConstraints(pattern=r"^cycle\.cmp\.[A-Za-z0-9_-]+$")]
+PlanRuleRef = Annotated[str, StringConstraints(pattern=r"^track\.rule\.[1-9][0-9]*$")]
+
+
+class DraftChange(_Draft):
+    """What changed on one engine comparison (cycle.cmp.<key>), and whether it is beyond noise."""
+    comparison_id: ComparisonId
+    note: RefText
+
+
+class DraftRuleVerdict(_Draft):
+    """Keep or drop one rule of the plan that ran this cycle (track.rule.<i>)."""
+    rule_ref: PlanRuleRef
+    decision: Literal["keep", "drop"]
+    why: RefText
+
+
+class DraftCycleReview(_Draft):
+    summary: Headline  # what improved and what didn't
+    changes: Annotated[list[DraftChange], Field(max_length=12)]
+    rules: Annotated[list[DraftRuleVerdict], Field(max_length=10)]
+
+
+class CycleDraftReport(DraftReport):
+    cycle_review: DraftCycleReview
+
+
 # What structured outputs (output_config.format) accepts: every object closed and
 # fully required, anyOf (not oneOf), string formats from a fixed list, minItems 0 or 1.
 # Other constraints (pattern, lengths, maxItems, exclusiveMinimum) are not enforced
@@ -170,12 +202,12 @@ def _structured(node: dict) -> dict:
     return out
 
 
-def draft_report_json_schema() -> dict:
-    """JSON Schema of DraftReport for structured outputs (output_config.format).
+def draft_report_json_schema(model: type[DraftReport] = DraftReport) -> dict:
+    """JSON Schema of DraftReport (or CycleDraftReport) for structured outputs (output_config.format).
 
     Derived from DraftReport.model_json_schema(): oneOf becomes anyOf, the
     discriminator and defaults go, every object gets additionalProperties false and
     every property required, and constraints the API doesn't enforce become
     description text. The writer still validates each reply with DraftReport.
     """
-    return _structured(DraftReport.model_json_schema())
+    return _structured(model.model_json_schema())

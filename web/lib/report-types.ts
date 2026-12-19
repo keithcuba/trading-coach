@@ -28,6 +28,34 @@ const rule = z
 
 export const CONFIDENCE_LABELS = ["strong", "worth_testing", "too_early", "none"] as const;
 
+// A cycle review's extra section (coach_engine.coach.resolve.ResolvedCycleReview):
+// the coach's notes plus the engine's verdicts and display strings.
+export const cycleReviewSchema = z.object({
+  cycle_no: stat,
+  summary: z.string(),
+  changes: z.array(
+    z.object({
+      comparison_id: z.string(),
+      note: z.string(),
+      verdict: z.enum(["beyond_noise", "suggestive", "within_noise", "too_early"]),
+      direction: z.enum(["better", "worse", "same"]),
+      before: stat.nullable(),
+      after: stat.nullable(),
+    }),
+  ),
+  rules: z.array(
+    z.object({
+      rule_ref: z.string(),
+      rule,
+      rule_text: z.string().nullish(),
+      decision: z.enum(["keep", "drop"]),
+      why: z.string(),
+      days_kept: stat,
+      days_total: stat,
+    }),
+  ),
+});
+
 export const resolvedReportSchema = z.object({
   headline: z.string(),
   where_you_stand: z.array(stat),
@@ -56,10 +84,12 @@ export const resolvedReportSchema = z.object({
   ),
   not_sure_yet: z.array(z.object({ segment_id: z.string(), note: z.string() })),
   footer: z.string(),
+  cycle_review: cycleReviewSchema.optional(),
 });
 
 export type ResolvedReport = z.infer<typeof resolvedReportSchema>;
 export type RuleSpec = ResolvedReport["playbook"][number]["rule"];
+export type CycleReview = z.infer<typeof cycleReviewSchema>;
 
 export type ConfidenceLabel = (typeof CONFIDENCE_LABELS)[number];
 

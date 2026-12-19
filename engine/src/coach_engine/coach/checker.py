@@ -83,6 +83,25 @@ Codes:
 - starter_target_missing: the engine has starter rules and next_100 does not start
   with target.starter_trades.
 
+Cycle review (plan Task 26): a cycle result (coach_engine.cycle.CycleResult, with a
+`cycle` section) needs a cycle_review, and any other result must not have one. Its
+summary, notes and whys are prose (every rule above applies), and:
+- cycle_review_missing / cycle_review_unexpected: as said.
+- comparison_not_in_engine: a change names no engine comparison (cycle.cmp.<key>).
+- comparison_missing: an engine comparison has no change (each is covered once;
+  a repeat is a duplicate_item).
+- rule_verdict_not_in_plan: a keep/drop names no rule of the plan (track.rule.<i>).
+- rule_verdict_missing: a plan rule is neither kept nor dropped.
+- noise_overclaim: the note on a comparison whose verdict is not "beyond_noise"
+  calls the change real ("real", "significant", "proven", "beyond noise", ...);
+  likewise a sentence of the summary that cites only such comparisons
+  (cycle.cmp.<key>.* refs). The trader also sees the engine's own verdict next to
+  each note.
+- direction_contradicts: a change's note calls it better ("improved", "better")
+  when the engine's direction is "worse", or worse ("worse", "worsened",
+  "deteriorated") when it is "better" (a word within three words after
+  "not"/"no"/"never"/"nor"/"n't" is left alone).
+
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
 starter rules (EngineResult.starter) and whose based_on cites its own starter ref
 (ids.starter_ref, "starter.cap_per_day.2") needs no sim: it is a fixed default,
@@ -114,7 +133,7 @@ from coach_engine.coach.resolve import (
     loss_like,
     require_prefix,
 )
-from coach_engine.coach.schema import REF_TOKEN, DraftReport
+from coach_engine.coach.schema import REF_TOKEN, DraftReport, extract_ref_tokens
 from coach_engine.coach.starter import STARTER_METRIC, hidden_labels, shown_labels
 from coach_engine.ids import sim_ref, starter_ref
 from coach_engine.result import EngineResult, Field
@@ -127,7 +146,32 @@ Code = Literal[
     "abs_not_allowed", "signed_loss", "verb_contradicts_sign", "abs_not_numeric",
     "too_few_findings",
     "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
+    "cycle_review_missing", "cycle_review_unexpected", "comparison_not_in_engine", "comparison_missing",
+    "rule_verdict_not_in_plan", "rule_verdict_missing", "noise_overclaim", "direction_contradicts",
 ]
+
+# words that call a change real; refused on a comparison the engine did not find beyond noise
+# ("clear"/"confirmed" are left out: "a clear rise", "confirmed by the sim" are ordinary prose)
+_OVERCLAIM = re.compile(r"(?<!\w)(?:real(?:ly)?|significant(?:ly)?|proven|proves?"
+                        r"|definite(?:ly)?|beyond\s+(?:the\s+)?noise|not\s+(?:just\s+)?noise|genuine(?:ly)?)(?!\w)",
+                        re.IGNORECASE)
+
+_SAYS_BETTER = re.compile(r"\b(?:better|improv(?:e|es|ed|ing|ement))\b", re.IGNORECASE)
+_SAYS_WORSE = re.compile(r"\b(?:worse|worsen(?:s|ed|ing)?|deteriorat(?:e|es|ed|ing|ion))\b", re.IGNORECASE)
+_NEGATION = re.compile(r"\b(?:not|no|never|nor)\b|n't\b", re.IGNORECASE)
+
+
+def _says(words: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """The first match of `words` in `text` not negated within the three words before it."""
+    for m in words.finditer(text):
+        before = " ".join(re.split(r"[\s,;:]+", text[:m.start()].strip())[-3:])
+        if not _NEGATION.search(before):
+            return m
+    return None
+
+
+_SENTENCE = re.compile(r"(?:\{[^{}]*\}|[^.!?{])+[.!?]*")  # a braced ref's dots don't end a sentence
+_CMP_REF = re.compile(r"^(cycle\.cmp\.[A-Za-z0-9_-]+)\.")
 
 STARTER_TARGET = f"target.{STARTER_METRIC}"
 NEW_MAX_FINDINGS = 3  # a new trader's report shows at most this many findings (plan Task 14, §9.6)
@@ -528,5 +572,61 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             add("finding_not_in_engine", f"{p}.segment_id",
                 f"{u.segment_id} is not one of the engine's not-sure-yet segments")
         prose(f"{p}.note", u.note)
+
+    cycle = getattr(result, "cycle", None)  # coach_engine.cycle.CycleResult
+    review = getattr(draft, "cycle_review", None)
+    if cycle is not None and review is None:
+        add("cycle_review_missing", "cycle_review", "this is a cycle review: the report needs its "
+                                                    "cycle_review section")
+    elif cycle is None and review is not None:
+        add("cycle_review_unexpected", "cycle_review", "this is not a cycle review: leave out cycle_review")
+    elif cycle is not None and review is not None:
+        prose("cycle_review.summary", review.summary)
+        comparisons = {c.ref: c for c in cycle.comparisons}
+        for sentence in _SENTENCE.findall(review.summary):
+            cited = {m.group(1) for r in extract_ref_tokens(sentence) if (m := _CMP_REF.match(r))}
+            weak = [comparisons[r] for r in cited if r in comparisons]
+            if weak and all(c.verdict != "beyond_noise" for c in weak):
+                for m in _OVERCLAIM.finditer(REF_TOKEN.sub(" ", sentence)):
+                    add("noise_overclaim", "cycle_review.summary", f"{m.group(0)!r}: the engine found none of "
+                        "the changes this sentence cites beyond noise, so don't call them real")
+        seen_cmp: set[str] = set()
+        for i, ch in enumerate(review.changes):
+            p = f"cycle_review.changes[{i}]"
+            if ch.comparison_id in seen_cmp:
+                add("duplicate_item", f"{p}.comparison_id", f"{ch.comparison_id} is listed more than once")
+            seen_cmp.add(ch.comparison_id)
+            c = comparisons.get(ch.comparison_id)
+            if c is None:
+                add("comparison_not_in_engine", f"{p}.comparison_id",
+                    f"{ch.comparison_id} is not one of the engine's cycle comparisons")
+            prose(f"{p}.note", ch.note)
+            if c is not None and c.verdict != "beyond_noise":
+                for m in _OVERCLAIM.finditer(REF_TOKEN.sub(" ", ch.note)):
+                    add("noise_overclaim", f"{p}.note", f"{m.group(0)!r}: the engine found this change "
+                        f"{c.verdict.replace('_', ' ')}, so don't call it real")
+            if c is not None:
+                plain = REF_TOKEN.sub(" ", ch.note)
+                said = (_says(_SAYS_BETTER, plain) if c.direction == "worse"
+                        else _says(_SAYS_WORSE, plain) if c.direction == "better" else None)
+                if said:
+                    add("direction_contradicts", f"{p}.note", f"{said.group(0)!r}: the engine says this "
+                        f"change went {c.direction}")
+        for ref in comparisons:
+            if ref not in seen_cmp:
+                add("comparison_missing", "cycle_review.changes", f"cover the engine comparison {ref}")
+        plan_rules = {r.ref for r in cycle.rules}
+        seen_rule: set[str] = set()
+        for i, rv in enumerate(review.rules):
+            p = f"cycle_review.rules[{i}]"
+            if rv.rule_ref in seen_rule:
+                add("duplicate_item", f"{p}.rule_ref", f"{rv.rule_ref} is listed more than once")
+            seen_rule.add(rv.rule_ref)
+            if rv.rule_ref not in plan_rules:
+                add("rule_verdict_not_in_plan", f"{p}.rule_ref", f"{rv.rule_ref} is not a rule of this cycle's plan")
+            prose(f"{p}.why", rv.why)
+        for ref in sorted(plan_rules):
+            if ref not in seen_rule:
+                add("rule_verdict_missing", "cycle_review.rules", f"keep or drop the plan rule {ref}")
 
     return out
