@@ -89,6 +89,17 @@ export function PreviewPanel(props: {
                 </div>
               ))}
         </dd>
+        {p.orders && (
+          <>
+            <dt>Orders export</dt>
+            <dd data-testid="orders">
+              <span data-testid="n-orders">{p.orders.n_orders}</span> orders, of which{" "}
+              <span data-testid="n-stop-orders">{p.orders.n_stop_orders}</span> stop orders
+              {p.orders.unreadable_rows.length > 0 &&
+                ` (${p.orders.unreadable_rows.length} unreadable ${p.orders.unreadable_rows.length === 1 ? "row" : "rows"})`}
+            </dd>
+          </>
+        )}
         <dt>Open positions</dt>
         <dd data-testid="open-positions">
           {p.open_positions.length === 0 ? (
@@ -108,11 +119,11 @@ export function PreviewPanel(props: {
         <p className="hint">Open positions are left out of the stats until an upload brings the closing fill.</p>
       )}
 
-      {p.warnings.length > 0 && (
+      {p.warnings.length + (p.orders?.warnings.length ?? 0) > 0 && (
         <>
           <h3>Notes</h3>
           <ul data-testid="warnings">
-            {p.warnings.map((w, i) => (
+            {[...p.warnings, ...(p.orders?.warnings ?? [])].map((w, i) => (
               <li key={i}>{w}</li>
             ))}
           </ul>

@@ -149,6 +149,19 @@ describe("analyzeFiles", () => {
     expect(body.getAll("files")).toHaveLength(1);
   });
 
+  it("sends the orders export as its own part, and reads n_orders", async () => {
+    const queued = {
+      status: "queued", upload_id: uploadId, report_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7", job_id: 3,
+      platform: "tradovate", files: [], n_fills: 9, n_orders: 12, warnings: [],
+    };
+    const f = fakeFetch(200, queued);
+    const orders = new File(["_timestamp\n"], "orders.csv", { type: "text/csv" });
+    expect(await analyzeFiles(uploadId, [file()], { orders }, cfg(f))).toEqual(queued);
+    const body = f.mock.calls[0][1]?.body as FormData;
+    expect(body.getAll("files")).toHaveLength(1);
+    expect((body.get("orders") as File).name).toBe("orders.csv");
+  });
+
   it("returns needs_accounts with the sorted names", async () => {
     const na = { status: "needs_accounts", upload_id: uploadId, accounts: ["A-1", "B-2"] };
     expect(await analyzeFiles(uploadId, [file()], {}, cfg(fakeFetch(200, na)))).toEqual(na);
@@ -169,6 +182,16 @@ describe("workerErrorMessage", () => {
     expect(msg(422, "no readable fills in the upload")).toMatch(/No readable fills/);
     expect(msg(422, "b.csv: larger than 20 MB")).toBe("File 2 is larger than 20 MB.");
     expect(msg(422, "unknown time zone 'X'")).toMatch(/time zone/);
+  });
+
+  it("names the orders export as such, never by its name", () => {
+    const err = (detail: string) => new WorkerError("bad_input", 422, detail);
+    const o = "APEX-123456 orders.csv";
+    expect(workerErrorMessage(err(`${o}: not a Tradovate orders export`), names, o)).toMatch(
+      /^The orders export isn't a Tradovate orders export/,
+    );
+    expect(workerErrorMessage(err(`${o}: no readable orders`), names, o)).toBe("No readable orders were found in the orders export.");
+    expect(workerErrorMessage(err(`${o}: not UTF-8 text`), names, o)).toBe("The orders export isn't UTF-8 text. Export it again as CSV.");
   });
 
   it("never echoes an unknown detail", () => {

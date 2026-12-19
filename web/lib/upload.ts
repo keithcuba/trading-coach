@@ -41,6 +41,22 @@ export function checkFiles(files: FileLike[]): string | null {
   return null;
 }
 
+/**
+ * Null when the optional orders export (one CSV, beside `nFills` fills files) can
+ * be sent, else a message. It counts toward MAX_FILES, so the request stays under
+ * the worker's body cap.
+ */
+export function checkOrdersFile(file: FileLike | null, nFills: number): string | null {
+  if (!file) return null;
+  if (!/\.csv$/i.test(file.name) || !CSV_TYPES.has(file.type.toLowerCase())) {
+    return "The orders export isn't a .csv file. Export your orders as CSV.";
+  }
+  if (file.size === 0) return "The orders export is empty.";
+  if (file.size > MAX_FILE_BYTES) return `The orders export is larger than ${MAX_FILE_MB} MB.`;
+  if (nFills + 1 > MAX_FILES) return `Upload at most ${MAX_FILES} files at a time, counting the orders export.`;
+  return null;
+}
+
 /** What the platform select on the upload page chose. */
 export type Selection = { kind: "auto" } | { kind: "parser"; name: WorkerParser } | { kind: "map"; id: string };
 

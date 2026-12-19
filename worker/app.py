@@ -7,28 +7,35 @@ any body is read. Unexpected errors answer a bare 500 and log the type only.
 
 POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser name,
                default 'auto'), source_tz (IANA, optional: defaults to the parser's
-               Parser.default_tz), column_map (ColumnMap JSON, optional; implies 'mapped').
+               Parser.default_tz), column_map (ColumnMap JSON, optional; implies 'mapped'),
+               orders (one Tradovate orders export CSV, optional; counts toward MAX_FILES).
     -> {"status": "ok", platform (a parser name, 'mapped', or 'auto' when the files
         differ: the value to store in uploads.platform), files [{file, platform}], default_tz, source_tz, n_fills, n_trades,
         date_range {from, to} (CME trading days of closed trades), first_fill_at,
         last_fill_at (ET), roots, accounts, unreadable_rows [{file, rows}],
         open_positions [...], tz_warning (the time-zone cluster warning or null),
-        warnings [...]}
+        warnings [...], orders (null without an orders file, else {file, n_orders,
+        n_stop_orders, accounts, unreadable_rows, warnings})}
+    An orders file that isn't a Tradovate orders export (`_timestamp`, Account,
+    Contract, B/S, Type, Stop Price) or holds no readable order -> 422.
     -> {"status": "needs_mapping", file, header, map_fields}: no parser recognises the
        file; show the column mapper, then preview again with column_map.
     Nothing is stored; no database needed.
 
 POST /analyze  multipart: upload_id (an uploads row made by the web app: its trader,
                platform and confirmed source_tz are used), files, column_map
-               (optional), report_kind ('initial' | 'cycle', default 'initial').
+               (optional), report_kind ('initial' | 'cycle', default 'initial'),
+               orders (optional orders export, as for /preview).
     Parses the files. Every account name must already exist for the trader
     (accounts are never guessed); otherwise nothing is stored and the answer is
     needs_accounts. Then stores each fill encrypted (envelope v1, one data key per
-    fill, context fills:<trader_id>) with its keyed fingerprint, marks the upload
+    fill, context fills:<trader_id>) with its keyed fingerprint, stores each order
+    on one of the trader's accounts encrypted (context orders:<trader_id>; orders on
+    other accounts are skipped with a warning), marks the upload
     'parsed' with its warnings, creates a 'pending' report and queues a 'report'
     job (see jobs.py), all in one transaction. docs/worker-contract.md is the spec.
     -> {"status": "queued", upload_id, report_id, job_id (int), platform, files, n_fills,
-        warnings} (platform and files as for /preview)
+        n_orders, warnings} (platform and files as for /preview)
     -> {"status": "needs_accounts", upload_id, accounts: [unknown names, sorted]}:
        nothing stored, the upload stays 'pending'; create the accounts and retry.
     -> needs_mapping as above (nothing stored); 404 unknown upload; 409 upload not
@@ -59,7 +66,7 @@ from coach_engine.parsers.base import ColumnMap
 from coach_engine.reconstruct import build_trades
 from crypto import default_envelope, fingerprint_key_from_env, keyed_fingerprint
 from db import connect
-from parsing import BadInput, NeedsMapping, Parsed, parse_uploads
+from parsing import BadInput, NeedsMapping, Parsed, ParsedOrders, parse_orders_upload, parse_uploads
 
 MAX_FILES = 20
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -183,21 +190,33 @@ def _column_map(raw: str | None) -> ColumnMap | None:
         raise BadInput(f"bad column_map: {where + ': ' if where else ''}{err['msg']}") from None
 
 
-async def _save(files: list[UploadFile], into: Path) -> list[tuple[str, Path]]:
-    if len(files) > MAX_FILES:
+async def _save(files: list[UploadFile], into: Path, orders: UploadFile | None = None,
+                ) -> tuple[list[tuple[str, Path]], tuple[str, Path] | None]:
+    """Write the fills files (and the orders file, if any) to `into`. The orders file
+    counts toward MAX_FILES, so the request still fits MAX_BODY_BYTES."""
+    if len(files) + (orders is not None) > MAX_FILES:
         raise BadInput(f"too many files (at most {MAX_FILES})")
     out = []
-    for i, f in enumerate(files):
+    for i, f in enumerate([*files, *([orders] if orders is not None else [])]):
         data = await f.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise BadInput(f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
         path = into / f"{i}.csv"  # never the client's name as a path
         path.write_bytes(data)
         out.append((Path(f.filename or f"file{i}.csv").name, path))
-    return out
+    if orders is not None:
+        return out[:-1], out[-1]
+    return out, None
 
 
-def _preview(parsed: Parsed) -> dict:
+def _orders_file(orders: UploadFile | None) -> UploadFile | None:
+    """The optional orders form field: absent or an empty part (no file chosen) -> None."""
+    if orders is None or not getattr(orders, "filename", None):
+        return None
+    return orders
+
+
+def _preview(parsed: Parsed, orders: ParsedOrders | None = None) -> dict:
     fills = parsed.fills
     if not fills:
         raise BadInput("no readable fills in the upload")
@@ -225,20 +244,29 @@ def _preview(parsed: Parsed) -> dict:
             for p in sorted(open_pos, key=lambda p: (p.since_ts, p.account, p.root, p.expiry))],
         "tz_warning": parsed.tz_warning,
         "warnings": [w["message"] for w in parsed.warnings],
+        "orders": orders.summary() if orders is not None else None,
     }
+
+
+def _parse_both(saved: list[tuple[str, Path]], orders: tuple[str, Path] | None, platform: str,
+                source_tz: str | None, cmap: ColumnMap | None) -> tuple[Parsed, ParsedOrders | None]:
+    parsed = parse_uploads(saved, platform, source_tz, cmap)
+    return parsed, (parse_orders_upload(*orders) if orders is not None else None)
 
 
 @api.post("/preview")
 async def preview(files: Annotated[list[UploadFile], File()],
                   platform: Annotated[str, Form()] = "auto",
                   source_tz: Annotated[str | None, Form()] = None,
-                  column_map: Annotated[str | None, Form()] = None) -> dict:
+                  column_map: Annotated[str | None, Form()] = None,
+                  orders: Annotated[UploadFile | None, File()] = None) -> dict:
     try:
         cmap = _column_map(column_map)
         with tempfile.TemporaryDirectory() as tmp:
-            saved = await _save(files, Path(tmp))
-            parsed = await run_in_threadpool(parse_uploads, saved, platform, source_tz or None, cmap)
-            return _preview(parsed)
+            saved, order_file = await _save(files, Path(tmp), _orders_file(orders))
+            parsed, parsed_orders = await run_in_threadpool(_parse_both, saved, order_file, platform,
+                                                            source_tz or None, cmap)
+            return _preview(parsed, parsed_orders)
     except NeedsMapping as m:
         return m.response()
     except BadInput as e:
@@ -246,7 +274,7 @@ async def preview(files: Annotated[list[UploadFile], File()],
 
 
 def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
-           cmap: ColumnMap | None) -> dict:
+           cmap: ColumnMap | None, order_file: tuple[str, Path] | None = None) -> dict:
     fp_key = fingerprint_key_from_env()
     env = default_envelope()
     with connect() as conn, conn.transaction():
@@ -257,7 +285,7 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
         trader_id, platform, source_tz, status = str(row[0]), row[1], row[2], row[3]
         if status != "pending":
             raise HTTPException(status_code=409, detail=f"upload is {status}, not pending")
-        parsed = parse_uploads(saved, platform, source_tz, cmap)
+        parsed, parsed_orders = _parse_both(saved, order_file, platform, source_tz, cmap)
         if not parsed.fills:
             raise BadInput("no readable fills in the upload")
 
@@ -279,6 +307,24 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
                   keyed_fingerprint(fill_fingerprint(f), fp_key), f.fill_id) for f in parsed.fills])
 
         warnings = list(parsed.warnings)
+        n_orders = 0
+        if parsed_orders is not None:
+            # orders on the trader's accounts only (never guessed); the rest are skipped
+            order_names = sorted({o.account for o in parsed_orders.orders})
+            known_any = dict(conn.execute("SELECT external_name, id FROM accounts"
+                                          " WHERE trader_id = %s AND external_name = ANY(%s)",
+                                          (trader_id, order_names)).fetchall())
+            keep = [o for o in parsed_orders.orders if o.account in known_any]
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO orders (trader_id, upload_id, account_id, payload_enc) VALUES (%s, %s, %s, %s)",
+                    [(trader_id, upload_id, known_any[o.account],
+                      env.seal(o.model_dump_json().encode(), "orders", trader_id)) for o in keep])
+            n_orders = len(keep)
+            warnings += parsed_orders.warnings
+            if len(keep) < len(parsed_orders.orders):
+                warnings.append({"message": f"{len(parsed_orders.orders) - len(keep)} order row(s) on accounts "
+                                            "you haven't added were skipped.", "file": parsed_orders.file})
         if parsed.tz_warning:
             warnings.append({"message": parsed.tz_warning, "file": None})
         conn.execute("UPDATE uploads SET status = 'parsed', warnings = %s WHERE id = %s",
@@ -289,14 +335,16 @@ def _store(upload_id: str, report_kind: str, saved: list[tuple[str, Path]],
                               {"upload_id": upload_id, "report_id": report_id, "report_kind": report_kind})
     return {"status": "queued", "upload_id": upload_id, "report_id": report_id, "job_id": job_id,
             "platform": parsed.platform, "files": parsed.files,
-            "n_fills": len(parsed.fills), "warnings": [w["message"] for w in warnings]}
+            "n_fills": len(parsed.fills), "n_orders": n_orders,
+            "warnings": [w["message"] for w in warnings]}
 
 
 @api.post("/analyze")
 async def analyze_upload(upload_id: Annotated[str, Form()],
                          files: Annotated[list[UploadFile], File()],
                          column_map: Annotated[str | None, Form()] = None,
-                         report_kind: Annotated[str, Form()] = "initial") -> dict:
+                         report_kind: Annotated[str, Form()] = "initial",
+                         orders: Annotated[UploadFile | None, File()] = None) -> dict:
     try:
         upload_id = str(uuid.UUID(upload_id))
     except ValueError:
@@ -306,8 +354,8 @@ async def analyze_upload(upload_id: Annotated[str, Form()],
     try:
         cmap = _column_map(column_map)
         with tempfile.TemporaryDirectory() as tmp:
-            saved = await _save(files, Path(tmp))
-            return await run_in_threadpool(_store, upload_id, report_kind, saved, cmap)
+            saved, order_file = await _save(files, Path(tmp), _orders_file(orders))
+            return await run_in_threadpool(_store, upload_id, report_kind, saved, cmap, order_file)
     except NeedsMapping as m:
         return m.response()
     except BadInput as e:

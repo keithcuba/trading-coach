@@ -187,6 +187,41 @@ export const fills = pgTable(
   ],
 );
 
+/**
+ * Rows of an uploaded order-history export (optional, beside the fills): the
+ * engine's Order JSON (coach_engine.models.Order), one envelope per row, context
+ * "orders:<trader_id>". They give true 1R (the trader's real stop) and stop /
+ * target / manual exit classification. Only orders on the trader's known
+ * accounts are stored. Deduped across uploads by the worker, like fills.
+ */
+export const orders = pgTable(
+  "orders",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    traderId: uuid("trader_id")
+      .notNull()
+      .references(() => traders.id, { onDelete: "cascade" }),
+    uploadId: uuid("upload_id").notNull(),
+    accountId: uuid("account_id").notNull(),
+    /** Envelope of the engine's Order JSON, context "orders:<trader_id>". */
+    payloadEnc: bytea("payload_enc").notNull(),
+  },
+  (t) => [
+    foreignKey({
+      name: "orders_upload_trader_fk",
+      columns: [t.uploadId, t.traderId],
+      foreignColumns: [uploads.id, uploads.traderId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "orders_account_trader_fk",
+      columns: [t.accountId, t.traderId],
+      foreignColumns: [accounts.id, accounts.traderId],
+    }).onDelete("cascade"),
+    index("orders_upload_idx").on(t.uploadId),
+    index("orders_trader_idx").on(t.traderId),
+  ],
+);
+
 export const reports = pgTable(
   "reports",
   {
@@ -326,6 +361,7 @@ export type Trader = typeof traders.$inferSelect;
 export type Account = typeof accounts.$inferSelect;
 export type NewAccount = typeof accounts.$inferInsert;
 export type Fill = typeof fills.$inferSelect;
+export type OrderRow = typeof orders.$inferSelect;
 export type Report = typeof reports.$inferSelect;
 export type Job = typeof jobs.$inferSelect;
 export type PlanRow = typeof plans.$inferSelect;

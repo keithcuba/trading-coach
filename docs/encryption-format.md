@@ -1,6 +1,6 @@
 # Encryption format (envelope v1)
 
-Fill payloads (`fills.payload_enc`) and engine results
+Fill and order payloads (`fills.payload_enc`, `orders.payload_enc`) and engine results
 (`reports.engine_result_enc`) are stored as **envelopes**. The web app
 (`web/lib/crypto.ts`) and the Python worker must read and write the same
 bytes. This document is the contract between them. Change it only by adding a
@@ -48,7 +48,7 @@ followed by the **context**: the name of the table that holds the envelope,
 a colon, and the owning trader's id.
 
 - `table` is the table name exactly as in the schema (`^[a-z][a-z0-9_]*$`):
-  `fills` for `fills.payload_enc`, `reports` for `reports.engine_result_enc`
+  `fills` for `fills.payload_enc`, `orders` for `orders.payload_enc`, `reports` for `reports.engine_result_enc`
   and `reports.report_enc`, `plans` for `plans.plan_enc` and `plans.progress_enc`.
 - `trader_id` is the trader's uuid in canonical form: lowercase hex with
   hyphens, 36 characters, exactly as Postgres prints a `uuid`
@@ -154,7 +154,7 @@ the budget is about 4.29 billion envelopes written under one KEK, counting
 re-encryptions. Data keys themselves encrypt exactly one payload, so the
 payload nonces never approach any limit.
 
-- Count: the number of envelopes ever written ≈ rows in `fills` plus two per
+- Count: the number of envelopes ever written ≈ rows in `fills` and `orders` plus two per
   `reports` row, plus everything deleted or re-encrypted since the key was
   introduced. Track it as a monotonic counter (or a conservative estimate from
   row counts and deletes).
@@ -170,7 +170,7 @@ record.
    the old one. Writers use only the new key. Readers unwrap with the new key
    and, if that fails authentication, with the previous key (GCM tells them
    apart; no format change is needed).
-2. A background job walks every encrypted column (`fills.payload_enc`,
+2. A background job walks every encrypted column (`fills.payload_enc`, `orders.payload_enc`,
    `reports.engine_result_enc`, `reports.report_enc`, `plans.plan_enc`, `plans.progress_enc`), decrypts each envelope
    with its context and writes a fresh envelope (new DEK, new nonces) under the
    new key, in batches, each row in its own short transaction.

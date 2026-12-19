@@ -77,6 +77,17 @@ const previewOk = z.object({
   ),
   tz_warning: z.string().nullable(),
   warnings: z.array(z.string()),
+  /** The optional orders export, as read (null without one; absent from older workers). */
+  orders: z
+    .object({
+      file: z.string(),
+      n_orders: z.number().int(),
+      n_stop_orders: z.number().int(),
+      accounts: z.array(z.string()),
+      unreadable_rows: z.array(z.number().int()),
+      warnings: z.array(z.string()),
+    })
+    .nullish(),
 });
 const needsMapping = z.object({
   status: z.literal("needs_mapping"),
@@ -92,6 +103,7 @@ const queued = z.object({
   platform: z.string(),
   files: z.array(z.object({ file: z.string(), platform: z.string() })),
   n_fills: z.number().int(),
+  n_orders: z.number().int().optional(),
   warnings: z.array(z.string()),
 });
 const needsAccounts = z.object({
@@ -148,19 +160,20 @@ async function post<T>(path: string, body: FormData, schema: z.ZodType<T>, cfg: 
   return parsed.data;
 }
 
-function filesForm(files: File[]): FormData {
+function filesForm(files: File[], orders?: File | null): FormData {
   const fd = new FormData();
   for (const f of files) fd.append("files", f, f.name);
+  if (orders) fd.append("orders", orders, orders.name);
   return fd;
 }
 
 /** POST /preview: nothing is stored. Leave sourceTz out to get the parser's default zone. */
 export async function previewFiles(
   files: File[],
-  opts: { platform: string; sourceTz?: string | null; columnMap?: ColumnMap | null },
+  opts: { platform: string; sourceTz?: string | null; columnMap?: ColumnMap | null; orders?: File | null },
   cfg: WorkerConfig = envConfig(),
 ): Promise<Preview | NeedsMapping> {
-  const fd = filesForm(files);
+  const fd = filesForm(files, opts.orders);
   fd.set("platform", opts.platform);
   if (opts.sourceTz) fd.set("source_tz", opts.sourceTz);
   if (opts.columnMap) fd.set("column_map", JSON.stringify(opts.columnMap));
@@ -171,10 +184,10 @@ export async function previewFiles(
 export async function analyzeFiles(
   uploadId: string,
   files: File[],
-  opts: { columnMap?: ColumnMap | null; reportKind?: "initial" | "cycle" },
+  opts: { columnMap?: ColumnMap | null; reportKind?: "initial" | "cycle"; orders?: File | null },
   cfg: WorkerConfig = envConfig(),
 ): Promise<Queued | NeedsAccounts | NeedsMapping> {
-  const fd = filesForm(files);
+  const fd = filesForm(files, opts.orders);
   fd.set("upload_id", uploadId);
   fd.set("report_kind", opts.reportKind ?? "initial");
   if (opts.columnMap) fd.set("column_map", JSON.stringify(opts.columnMap));
@@ -186,9 +199,10 @@ const UNAVAILABLE = "The analysis service isn't reachable right now. Please try 
 
 /**
  * A message for the trader that never repeats the worker's text: known details
- * become fixed sentences, and a file is named by its position in `fileNames`.
+ * become fixed sentences, and a file is named by its position in `fileNames`,
+ * or as "The orders export" when it is `ordersName`.
  */
-export function workerErrorMessage(err: unknown, fileNames: string[]): string {
+export function workerErrorMessage(err: unknown, fileNames: string[], ordersName?: string | null): string {
   if (!(err instanceof WorkerError)) return UNAVAILABLE;
   switch (err.code) {
     case "too_large":
@@ -206,7 +220,14 @@ export function workerErrorMessage(err: unknown, fileNames: string[]): string {
   if (idx >= 0) {
     which = `File ${idx + 1}`;
     detail = detail.slice(fileNames[idx].length + 2);
+  } else if (ordersName && detail.startsWith(`${ordersName}: `)) {
+    which = "The orders export";
+    detail = detail.slice(ordersName.length + 2);
   }
+  if (/^not a Tradovate orders export$/.test(detail)) {
+    return "The orders export isn't a Tradovate orders export. Export it from Tradovate's Orders tab as CSV, or leave it out.";
+  }
+  if (/^no readable orders$/.test(detail)) return "No readable orders were found in the orders export.";
   const subject = which || "A file";
   if (/^not UTF-8 text$/.test(detail)) return `${subject} isn't UTF-8 text. Export it again as CSV.`;
   if (/^not a readable CSV$/.test(detail)) return `${subject} isn't a readable CSV file.`;

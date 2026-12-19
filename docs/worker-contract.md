@@ -100,6 +100,34 @@ Python:
 hmac.new(fingerprint_key, fill_fingerprint(f).encode(), hashlib.sha256).hexdigest()
 ```
 
+### `orders` (W, R)
+
+The optional orders export (an order history) uploaded beside the fills. The web sends it as
+the multipart part `orders` (one file, counted toward the fills' file cap, same size cap) to
+`/preview` (answer key `orders`: `{file, n_orders, n_stop_orders, accounts, unreadable_rows,
+warnings}`, or null without one) and `/analyze` (answer key `n_orders`: rows stored). `/analyze` parses it
+(`worker/parsing.py` `parse_orders_upload`: a **Tradovate orders export** only, recognised by
+its header: `_timestamp`, `Account`, `Contract`, `B/S`, `Type`, `Stop Price`; `Status`,
+`Order ID`, `Fill Time`, `Cancelled Time` are used when present). Times are **UTC**: the engine
+(`coach_engine.parsers.orders`) reads each order's placed time from `_timestamp`, and the other
+time columns as UTC, whatever the upload's `source_tz`. A file that isn't such an export, or
+holds no readable order, is a 422 (`<file>: not a Tradovate orders export` / `<file>: no readable
+orders`) and nothing is stored. Rows are stored in the transaction that stores the fills (after
+the needs_accounts check), **only for accounts the trader already has**; the rest are skipped
+with an upload warning (no account names in it).
+
+| Column        | Value                                                                        |
+|---------------|------------------------------------------------------------------------------|
+| `trader_id`   | The upload's trader. Composite foreign keys `(upload_id, trader_id)` → `uploads` and `(account_id, trader_id)` → `accounts`, as for `fills` (deleting the upload or the account deletes its orders). |
+| `upload_id`, `account_id` | As above.                                                        |
+| `payload_enc` | Envelope of the engine `Order` JSON (`order.model_dump_json()`), context `orders:<trader_id>`. One fresh data key per order. |
+
+Report and cycle review jobs load every order the trader has uploaded, in upload order, and
+merge them upload by upload (`parsing.merge_orders`): a row equal to one an earlier upload holds
+is the same order exported again and is dropped; copies within one upload are kept (as
+`ingest.dedupe` treats fills). A trader who never uploaded orders gets `orders=None`, so the
+engine runs exactly as without an order history.
+
 ### `reports` (W)
 
 `/analyze` creates the upload's report (`kind` as the web asked, normally `initial`); a `report`
@@ -135,10 +163,13 @@ shows, formatted by the engine (never written by the model):
 engine offers it (EngineResult `process`, ref `process.exit_at_plan`, cited in the
 rule's `based_on`) only when an order history was analyzed and shows exits made by
 hand; it is measured by adherence (tracking: `decisions_kept` of `decisions_total`,
-per trading day), never simulated, and claims no money. The worker passes no order
-history today, so it never appears in worker-written reports, and a plan holding it
-tracks every decision as unmeasured (`days_unmeasured`) until orders reach
-`coach_engine.cycle.progress(..., orders=...)`. Its sentence comes from the engine's
+per trading day), never simulated, and claims no money. The worker passes the
+trader's uploaded orders (see `orders`) to `analyze`, `cycle.progress` and
+`cycle.cycle_review_result`, so it appears once the trader uploads an orders export
+with manual exits in it, and the EngineResult then carries `exits.*` and R source
+`order_stop` where at least 80% of a root's trades matched a protective stop. A
+decision whose exit links to no uploaded order (e.g. a trader who stopped uploading
+orders) is unmeasured (`days_unmeasured`). Its sentence comes from the engine's
 `rule_text`; the web's fallback sentence covers it too.
 
 `confidence`, `confidence_label`, `rule_text`, `baseline_display` and
@@ -192,7 +223,8 @@ is shown once and never stored.
 
 (spec §5 item 6, §9.5; plan Task 26.) A `cycle_review` job, queued by a `report` job as above:
 
-1. Loads every fill of the trader (decrypt, dedupe/merge as for `report`) and the plan named by
+1. Loads every fill of the trader (decrypt, dedupe/merge as for `report`), every order (see
+   `orders`), and the plan named by
    `plan_id`, which must belong to the job's trader (else `plan_not_found`, permanent).
 2. Runs `coach_engine.cycle.cycle_review_result`: `analyze()` over the whole history plus the
    cycle's tracking (`track.*` fields) and the before-vs-after comparisons (`cycle.cmp.*`: the
@@ -292,9 +324,10 @@ the trader who owns the upload and never logs it.
 | Column                      | Context                |
 |-----------------------------|------------------------|
 | `fills.payload_enc`         | `fills:<trader_id>`    |
+| `orders.payload_enc`        | `orders:<trader_id>`   |
 | `reports.engine_result_enc` | `reports:<trader_id>`  |
 | `reports.report_enc`        | `reports:<trader_id>`  |
 | `plans.plan_enc`            | `plans:<trader_id>`    |
 
 `<trader_id>` is `str(uuid)` of the row's own `trader_id`, read from the row
-(for `fills`, the `trader_id` column), not from the job payload.
+(for `fills` and `orders`, the `trader_id` column), not from the job payload.

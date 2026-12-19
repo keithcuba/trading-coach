@@ -180,6 +180,65 @@ describe("previewUpload", () => {
   });
 });
 
+describe("the orders export", () => {
+  const orders = (name = "orders.csv", body = "_timestamp,Account\n") => new File([body], name, { type: "text/csv" });
+  const withOrders = (fields: Record<string, string>, o: File) => {
+    const fd = form(fields);
+    fd.set("orders", o);
+    return fd;
+  };
+  const summary = { file: "orders.csv", n_orders: 12, n_stop_orders: 4, accounts: ["SYN-EVAL-2"], unreadable_rows: [], warnings: [] };
+
+  it("is sent to the worker's preview beside the fills and comes back summarised", async () => {
+    answers.push({ status: 200, body: { ...preview, orders: summary } });
+    const res = await previewUpload(withOrders({ platform: "auto" }, orders()));
+    expect(res).toMatchObject({ status: "ok", preview: { orders: summary } });
+    expect(calls[0].body.getAll("files")).toHaveLength(1);
+    expect((calls[0].body.get("orders") as File).name).toBe("orders.csv");
+  });
+
+  it("is left out when the input is empty", async () => {
+    answers.push({ status: 200, body: preview });
+    const fd = form({ platform: "auto" });
+    fd.set("orders", new File([], "", { type: "application/octet-stream" }));
+    expect((await previewUpload(fd)).status).toBe("ok");
+    expect(calls[0].body.get("orders")).toBeNull();
+  });
+
+  it("is checked before the worker is called", async () => {
+    expect(await previewUpload(withOrders({ platform: "auto" }, orders("orders.xlsx")))).toEqual({
+      status: "error",
+      message: "The orders export isn't a .csv file. Export your orders as CSV.",
+    });
+    expect(await previewUpload(withOrders({ platform: "auto" }, orders("orders.csv", "")))).toEqual({
+      status: "error",
+      message: "The orders export is empty.",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("a file that isn't an orders export: a fixed message that never names it", async () => {
+    answers.push({ status: 422, body: { detail: "APEX-9 orders.csv: not a Tradovate orders export" } });
+    const res = await previewUpload(withOrders({ platform: "auto" }, orders("APEX-9 orders.csv")));
+    expect(res).toMatchObject({ status: "error", message: expect.stringMatching(/^The orders export isn't a Tradovate orders export/) });
+    expect(JSON.stringify(res)).not.toContain("APEX");
+  });
+
+  it("is sent with the analyze call", async () => {
+    answers.push({
+      status: 200,
+      body: {
+        status: "queued", upload_id: "x", report_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7", job_id: 1,
+        platform: "tradovate", files: [], n_fills: 9, n_orders: 12, warnings: [],
+      },
+    });
+    const res = await analyzeUpload(withOrders({ platform: "tradovate", preview_platform: "tradovate", source_tz: "UTC" }, orders()));
+    expect(res).toEqual({ status: "queued", reportId: "7c9e6679-7425-40de-944b-e07fc1f90ae7" });
+    expect(calls[0].url).toBe("http://worker.test/analyze");
+    expect((calls[0].body.get("orders") as File).name).toBe("orders.csv");
+  });
+});
+
 describe("saveColumnMap", () => {
   it("stores the ColumnMap JSON for the trader and refuses a duplicate name", async () => {
     const res = await saveColumnMap(form(mapFields, []));

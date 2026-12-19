@@ -4,7 +4,8 @@ request's own llm_view. It writes field refs only, so every number in the report
 comes from the engine. No network, no API key; never used in production.
 
 The draft: the core picture, the worst finding that cost money (experienced), the
-starter rules and target (level new), and, when the view has a `cycle` section, a
+starter rules and target (level new), any process rule the engine offers
+(exit_at_plan), and, when the view has a `cycle` section, a
 cycle_review covering every comparison and keeping every plan rule.
 """
 
@@ -14,7 +15,7 @@ import json
 from copy import deepcopy
 from typing import Any
 
-from fakes import _Stream, reply
+from fakes import _Stream, process_rules, reply
 
 
 def draft_for(view: dict[str, Any]) -> dict[str, Any]:
@@ -34,6 +35,7 @@ def draft_for(view: dict[str, Any]) -> dict[str, Any]:
         draft["findings"] = [{"finding_id": r, "title": f"The {{{r}.label}} trades",
                               "evidence": f"They netted {{{r}.net}} over {{{r}.n}} trades.",
                               "cost": f"{r}.impact", "confidence_from": f"{r}.confidence"} for r in hurt]
+    draft["playbook"] += process_rules(view)
     cycle = view.get("cycle")
     if cycle:
         changes = []

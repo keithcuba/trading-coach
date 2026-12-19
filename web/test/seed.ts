@@ -46,6 +46,15 @@ export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUse
     payload: { symbol: "MESH6", side: "Buy", qty: 1, price: "5000.25" },
     fingerprint: createHash("sha256").update(randomUUID()).digest("hex"),
   });
+  await db.insert(s.orders).values({
+    traderId: trader.id,
+    uploadId: upload.id,
+    accountId: account.id,
+    payloadEnc: await encryptJson({ symbol: "MESH6", side: "S", type: "stop", stop_price: "4990.00" }, wrapper, {
+      table: "orders",
+      traderId: trader.id,
+    }),
+  });
   const ready = await seedReport(db, wrapper, trader.id, "ready");
   const held = await seedReport(db, wrapper, trader.id, "held");
   await db.insert(s.plans).values({

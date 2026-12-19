@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
-import { MAX_FILE_MB, PARSER_LABELS, WORKER_PARSERS, checkFiles } from "@/lib/upload";
+import { MAX_FILE_MB, PARSER_LABELS, WORKER_PARSERS, checkFiles, checkOrdersFile } from "@/lib/upload";
 import type { Preview } from "@/lib/worker";
 import { analyzeUpload, previewUpload, type AnalyzeState, type SavedMap } from "./actions";
 import { AccountsStep } from "./accounts-step";
@@ -11,7 +11,7 @@ import { ColumnMapper } from "./column-mapper";
 import { PreviewPanel } from "./preview-panel";
 
 /**
- * The upload flow: choose files -> preview (re-run on a time-zone change) or the
+ * The upload flow: choose files (fills, plus an optional orders export) -> preview (re-run on a time-zone change) or the
  * column mapper -> confirm -> new accounts if any -> the report page. The files
  * stay in the browser and are sent with each step; nothing is stored until
  * confirm, and the server never keeps the raw files.
@@ -25,6 +25,7 @@ type Step =
 export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap[]; timeZones: string[] }) {
   const router = useRouter();
   const [files, setFiles] = useState<File[]>([]);
+  const [ordersFile, setOrdersFile] = useState<File | null>(null);
   const [platform, setPlatform] = useState(props.defaultPlatform);
   const [savedMaps, setSavedMaps] = useState(props.savedMaps);
   // The zone of the preview on screen: set only from a preview that succeeded, so
@@ -44,6 +45,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
   const filesForm = (fields: Record<string, string>) => {
     const fd = new FormData();
     for (const f of files) fd.append("files", f, f.name);
+    if (ordersFile) fd.append("orders", ordersFile, ordersFile.name);
     for (const [k, v] of Object.entries(fields)) fd.set(k, v);
     return fd;
   };
@@ -123,7 +125,7 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          const problem = checkFiles(files);
+          const problem = checkFiles(files) ?? checkOrdersFile(ordersFile, files.length);
           if (problem) return setError(problem);
           setSourceTz(null);
           runPreview({ platform, tz: null });
@@ -169,7 +171,26 @@ export function UploadFlow(props: { defaultPlatform: string; savedMaps: SavedMap
                 const chosen = Array.from(e.target.files ?? []);
                 setFiles(chosen);
                 reset();
-                if (chosen.length) setError(checkFiles(chosen));
+                if (chosen.length) setError(checkFiles(chosen) ?? checkOrdersFile(ordersFile, chosen.length));
+              }}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="upload-orders">Orders export (CSV, optional)</label>
+            <span id="upload-orders-hint" className="hint">
+              Your Tradovate orders export gives your real stop for 1R and shows which exits were at your stop or
+              target.
+            </span>
+            <input
+              id="upload-orders"
+              type="file"
+              accept=".csv,text/csv"
+              aria-describedby="upload-orders-hint"
+              onChange={(e) => {
+                const chosen = e.target.files?.[0] ?? null;
+                setOrdersFile(chosen);
+                reset();
+                if (chosen) setError(checkOrdersFile(chosen, files.length));
               }}
             />
           </div>

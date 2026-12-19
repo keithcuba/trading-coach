@@ -15,21 +15,25 @@ Job kind 'report', payload {upload_id, report_id, report_kind} (ids only; the tr
 is the jobs.trader_id column):
     1. load every fill the trader has uploaded, decrypt, dedupe/merge upload by
        upload in upload order (coach_engine.ingest.dedupe, as the CLI does per file)
-    2. coach_engine.result.analyze, with the trader's accounts and settings
+    2. coach_engine.result.analyze, with the trader's accounts and settings and, if
+       they ever uploaded an orders export, every order they uploaded (decrypted,
+       merged upload by upload: parsing.merge_orders) for true 1R and exit
+       classification (exits.*, the exit_at_plan process rule)
     3. coach_engine.coach.writer.write_report (a cycle report gets the previous one)
     4. store: the report row gets the encrypted EngineResult (engine_result_enc) and
        the encrypted ResolvedReport (report_enc), or status 'held' with report_enc =
        outcome codes only (no numbers, no draft text)
 
     5. progress (plan Task 26): if the trader has adopted a plan, the current cycle's
-       tracking (coach_engine.cycle.progress) is stored as plans.progress_enc (the
+       tracking (coach_engine.cycle.progress, with the same orders) is stored as plans.progress_enc (the
        ProgressView: display strings only). When the cycle reaches 100 decisions and
        the plan has no cycle review yet, a 'cycle' report and a 'cycle_review' job are
        created and plans.cycle_report_id is set, all in the same transaction, so the
        review runs once per plan.
 
 Job kind 'cycle_review', payload {report_id, plan_id}:
-    1. load every fill, decrypt, dedupe/merge (as above) and the plan (plans.plan_enc)
+    1. load every fill, decrypt, dedupe/merge (as above), the orders (as above) and the
+       plan (plans.plan_enc)
     2. coach_engine.cycle.cycle_review_result: analyze() plus the cycle's tracking and
        before-vs-after comparisons
     3. write_report with `previous` = the report the plan was adopted from (else the
@@ -70,12 +74,13 @@ from coach_engine.coach.resolve import ResolvedReport, load_resolved
 from coach_engine.coach.writer import HeldReport, write_report
 from coach_engine.cycle import cycle_review_result, progress, progress_view
 from coach_engine.ingest import dedupe
-from coach_engine.models import AccountInfo, Fill
+from coach_engine.models import AccountInfo, Fill, Order
 from coach_engine.result import EngineResult, PrivacyError, WarningItem, analyze
 from coach_engine.tracking import CYCLE_LEN, Plan, Tracking
 
 from crypto import Envelope, EnvelopeError, default_envelope
 from db import connect, dsn
+from parsing import merge_orders
 
 log = logging.getLogger("worker.jobs")
 
@@ -301,6 +306,24 @@ def _load_fills(conn: psycopg.Connection, trader_id: str, upload_id: str,
     return fills, warnings
 
 
+def _load_orders(conn: psycopg.Connection, trader_id: str, env: Envelope) -> list[Order] | None:
+    """Every order the trader has uploaded (orders exports), decrypted and merged upload
+    by upload in upload order (parsing.merge_orders). None when they never uploaded
+    one: the engine then runs exactly as without an order history."""
+    rows = conn.execute(
+        """SELECT o.upload_id, o.payload_enc
+           FROM orders o JOIN uploads u ON u.id = o.upload_id AND u.trader_id = o.trader_id
+           WHERE o.trader_id = %s
+           ORDER BY u.created_at, u.id""", (trader_id,)).fetchall()
+    if not rows:
+        return None
+    by_upload: dict[Any, list[Order]] = {}
+    for uid, blob in rows:
+        by_upload.setdefault(uid, []).append(
+            Order.model_validate_json(env.open(bytes(blob), "orders", trader_id)))
+    return merge_orders(list(by_upload.values()))
+
+
 def _accounts(conn: psycopg.Connection, trader_id: str) -> dict[str, AccountInfo]:
     rows = conn.execute(
         """SELECT external_name, kind, commission_per_side, drawdown_limit, drawdown_type
@@ -368,11 +391,13 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
     fills, warnings = _load_fills(conn, trader_id, upload_id, env)
     if not fills:
         raise JobError("no fills for this trader", code="no_fills")
+    orders = _load_orders(conn, trader_id, env)
     accounts = _accounts(conn, trader_id)
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
-    result = analyze(fills, accounts, stated_stop_pts=stops, level_hint=level, input_warnings=warnings)
+    result = analyze(fills, accounts, stated_stop_pts=stops, level_hint=level, input_warnings=warnings,
+                     orders=orders)
     plan = _plan(conn, trader_id, env)  # the current plan, if any
-    tracked = progress(fills, accounts, plan[1], result) if plan else None
+    tracked = progress(fills, accounts, plan[1], result, orders=orders) if plan else None
     previous = _previous(conn, trader_id, report_id, env) if kind == "cycle" else None
     check()  # don't spend model calls on a job another worker owns
     report = write_report(result, None, previous, client=client)
@@ -520,7 +545,8 @@ def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
         raise JobError("no fills for this trader", code="no_fills")
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
     result = cycle_review_result(fills, _accounts(conn, trader_id), plan, plan_row.cycle_no,
-                                 stated_stop_pts=stops, level_hint=level)
+                                 stated_stop_pts=stops, level_hint=level,
+                                 orders=_load_orders(conn, trader_id, env))
     previous = _previous(conn, trader_id, report_id, env, prefer=plan_row.source_report_id)
     check()
     report = write_report(result, None, previous, client=client)

@@ -29,7 +29,10 @@ function Progress({ progress }: { progress: PlanProgress }) {
             {r.decisions_total} trades).{" "}
             {r.scope === "day" ? "Days you kept it" : "Trades that kept it"}: {r.net_kept};{" "}
             {r.scope === "day" ? "days you broke it" : "trades that broke it"}: {r.net_broken}.
-            {r.days_unmeasured !== "0" && ` ${r.days_unmeasured} days couldn't be measured (no 1R).`}
+            {r.days_unmeasured !== "0" &&
+              (r.rule.kind === "exit_at_plan"
+                ? ` ${r.days_unmeasured} days couldn't be measured (an exit not linked to an uploaded order: upload your orders export with your fills).`
+                : ` ${r.days_unmeasured} days couldn't be measured (no 1R).`)}
           </li>
         ))}
       </ul>
