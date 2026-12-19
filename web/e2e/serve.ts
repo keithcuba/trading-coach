@@ -3,7 +3,9 @@
  * worker (../worker, `uv run uvicorn`) on that database, then `next dev` with
  * the test auth provider on (E2E_AUTH=1). Dev mode, because the test provider
  * refuses to run under NODE_ENV=production. The worker's job poller is not
- * started: reports stay pending, which is all the upload tests need.
+ * started here: reports stay pending, which is all the upload tests need.
+ * upload-to-report.spec.ts starts its own poller with a stub writer
+ * (worker/tests/e2e_poller.py) for the timed upload-to-report test.
  * Set E2E_WORKER_URL to use a worker you started yourself.
  */
 import { spawn, type ChildProcess } from "node:child_process";

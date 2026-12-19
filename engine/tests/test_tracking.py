@@ -443,3 +443,23 @@ def test_tracking_models_round_trip():
                                              [PlanTarget(metric_id="win_rate", target=D("0.5"))]))
     assert Tracking.model_validate_json(t.model_dump_json()) == t
     assert isinstance(t.per_rule[0], RuleAdherence) and isinstance(t.per_target[0], TargetProgress)
+
+
+def test_plan_parses_the_web_plan_envelope_body():
+    """plans.plan_enc as web/lib/plans.ts writes it (RuleSpec dumps with their computed
+    ids, targets as decimal strings) plus the adopted_at column is a Plan."""
+    body = {
+        "rules": [{"kind": "cap_per_day", "n": 2, "id": "cap_per_day.2"},
+                  {"kind": "skip_window", "start": "09:30:00", "end": "09:40:00",
+                   "id": "skip_window.0930-0940"},
+                  {"kind": "daily_stop", "r_multiple": "2", "id": "daily_stop.2"}],
+        "targets": [{"metric_id": "win_rate", "target": "0.45"},
+                    {"metric_id": "starter_trades", "target": "50"}],
+    }
+    plan = Plan.model_validate({**body, "adopted_at": "2026-12-01T14:30:00+00:00"})
+    assert [r.id for r in plan.rules] == ["cap_per_day.2", "skip_window.0930-0940", "daily_stop.2"]
+    assert plan.targets[0].target == D("0.45")
+    # a rule id that doesn't match its spec is refused
+    bad = {**body, "rules": [{"kind": "cap_per_day", "n": 3, "id": "cap_per_day.2"}]}
+    with pytest.raises(ValidationError):
+        Plan.model_validate({**bad, "adopted_at": "2026-12-01T14:30:00+00:00"})

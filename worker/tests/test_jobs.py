@@ -19,7 +19,7 @@ from coach_engine.coach.resolve import ResolvedReport
 from coach_engine.result import EngineResult
 from conftest import E2E_MAP, TOKEN, add_accounts
 from crypto import Envelope, LocalKeyWrapper
-from fakes import CLEAN_DRAFT, DIGIT_DRAFT, FakeClient, clean_for, reply
+from fakes import CLEAN_DRAFT, DIGIT_DRAFT, FakeClient, StubWriterClient, clean_for, reply
 
 AUTH = {"X-Worker-Token": TOKEN}
 ACCOUNTS = ("APEX-50K-0001", "TOPSTEP-7731")
@@ -280,6 +280,30 @@ def test_trader_settings_reach_the_engine(dsn, conn, e2e_csv):
     assert _report(conn, out["report_id"])[0] == "ready"
     apex = next(a for a in result.accounts if a.account == "APEX-50K-0001")
     assert apex.drawdown_limit_usd == 2000 and apex.drawdown_type == "eod"
+
+
+def test_stored_report_carries_the_engine_display_fields(dsn, conn, e2e_csv):
+    # the web shows these strings as they are and never opens engine_result_enc
+    tid = _trader(conn, stated_stop_pts=4, level="new")
+    out = _upload(conn, tid, e2e_csv)
+    jobs.run_one(dsn, client=FakeClient([clean_for]))
+    status, body, _, _ = _report(conn, out["report_id"])
+    assert status == "ready"
+    assert [r["rule_text"] for r in body["playbook"]] == [
+        "Trade at most 1 contract", "At most 2 trades a day", "Stop for the day once you are down 2R"]
+    assert body["next_100"] == [{"target_id": "target.starter_trades", "why": "Build the record first.",
+                                 "baseline_display": None, "target_display": "50"}]
+
+
+def test_stub_writer_client_answers_every_call_without_running_out(dsn, conn, e2e_csv):
+    # the web e2e poller (tests/e2e_poller.py) runs many jobs on one stub client
+    stub = StubWriterClient()
+    for _ in range(2):
+        tid = _trader(conn, clerk_user_id=f"user_{_}", level="new")
+        out = _upload(conn, tid, e2e_csv)
+        jobs.run_one(dsn, client=stub)
+        assert _report(conn, out["report_id"])[0] == "ready"
+    assert len(stub.requests) == 2
 
 
 # --- concurrency: FOR UPDATE SKIP LOCKED ---------------------------------------

@@ -12,8 +12,22 @@
     {
       "idx": 1,
       "version": "7",
-      "when": 1797696947078,
-      "tag": "0001_billing",
+      "when": 1797650389013,
+      "tag": "0001_plan_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797651227237,
+      "tag": "0002_cycle_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797697237574,
+      "tag": "0003_billing",
       "breakpoints": true
     }
   ]

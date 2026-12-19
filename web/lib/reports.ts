@@ -6,16 +6,17 @@
  * - report_enc is opened with the row's own context "reports:<trader_id>";
  * - a held report is never decrypted: its body holds outcome codes only, and
  *   the page shows a fixed sentence, never a number;
+ * - engine_result_enc is never opened here: every string the page shows,
+ *   labels included, is in the ResolvedReport (docs/worker-contract.md);
  * - a failed report shows a generic message, never jobs.error.
  */
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@/db";
 import { reports, type Report } from "@/db/schema";
 import { decryptJson, type KeyWrapper } from "@/lib/crypto";
-import { resolvedReportSchema, type ConfidenceLabel, type ReportView } from "@/lib/report-types";
+import { resolvedReportSchema, type ReportView } from "@/lib/report-types";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const LABELS: readonly ConfidenceLabel[] = ["strong", "worth_testing", "too_early", "none"];
 
 export function isUuid(id: string): boolean {
   return UUID_RE.test(id);
@@ -29,15 +30,6 @@ export async function findOwnReport(db: Db, traderId: string, reportId: string):
     .from(reports)
     .where(and(eq(reports.id, reportId.toLowerCase()), eq(reports.traderId, traderId)));
   return row ?? null;
-}
-
-/** The fields of an EngineResult we read: the registry, for text-kind confidence labels. */
-type EngineRegistry = { registry?: { fields?: Record<string, { value?: unknown; kind?: string }> } };
-
-function confidenceLabel(engine: EngineRegistry | null, prefix: string): ConfidenceLabel | undefined {
-  const f = engine?.registry?.fields?.[`${prefix}.label`];
-  if (!f || f.kind !== "text" || typeof f.value !== "string") return undefined;
-  return (LABELS as readonly string[]).includes(f.value) ? (f.value as ConfidenceLabel) : undefined;
 }
 
 /** Turn a report row into what the page may show. Throws nothing for bad data: it becomes "failed". */
@@ -61,16 +53,7 @@ export async function reportView(row: Report, wrapper: KeyWrapper): Promise<Repo
       console.error(`report ${row.id}: report_enc is not a ResolvedReport`);
       return { status: "failed" };
     }
-    // Confidence labels are not in the ResolvedReport; each finding names its
-    // group (confidence_from) and the label is a text field of the EngineResult.
-    let engine: EngineRegistry | null = null;
-    if (row.engineResultEnc && parsed.data.findings.length > 0) {
-      engine = await decryptJson<EngineRegistry>(row.engineResultEnc, wrapper, context);
-    }
-    const confidence = Object.fromEntries(
-      parsed.data.findings.map((f) => [f.finding_id, confidenceLabel(engine, f.confidence_from)]),
-    );
-    return { status: "ready", report: parsed.data, confidence };
+    return { status: "ready", report: parsed.data };
   } catch {
     // Never echo the error: it could carry decrypted text.
     console.error(`report ${row.id}: could not open report_enc`);

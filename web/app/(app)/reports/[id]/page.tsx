@@ -1,11 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { AdoptProvider } from "@/components/report/adopt-context";
 import { ReportBody } from "@/components/report/report-body";
 import { getDb } from "@/db";
 import { requireTrader } from "@/lib/auth";
 import { keyWrapperFromEnv } from "@/lib/crypto";
+import { activePlan } from "@/lib/plans";
 import { findOwnReport, reportView } from "@/lib/reports";
 import { listShareLinks } from "@/lib/share";
+import { ADOPT_FORM_ID, AdoptPanel } from "./adopt-panel";
 import { AutoRefresh } from "./auto-refresh";
 import { SharePanel } from "./share-panel";
 
@@ -18,7 +21,12 @@ export default async function ReportPage({ params }: { params: Promise<{ id: str
   // Someone else's report, or no such report: the same 404.
   const row = await findOwnReport(db, trader.id, id);
   if (!row) notFound();
-  const view = await reportView(row, keyWrapperFromEnv());
+  const wrapper = keyWrapperFromEnv();
+  const view = await reportView(row, wrapper);
+  const canAdopt = view.status === "ready" && view.report.playbook.length > 0;
+  // The ticks start from the current plan when it was adopted from this report.
+  const plan = canAdopt ? await activePlan(db, wrapper, trader.id) : null;
+  const adopted = plan?.sourceReportId === row.id ? plan.rules.flatMap((r) => (r.id ? [r.id] : [])) : [];
   const links =
     view.status === "ready"
       ? (await listShareLinks(db, trader.id, row.id)).map((l) => ({
@@ -39,7 +47,10 @@ export default async function ReportPage({ params }: { params: Promise<{ id: str
         </p>
       )}
       {view.status === "ready" && <SharePanel reportId={row.id} links={links} />}
-      <ReportBody view={view} mode="owner" reportId={row.id} />
+      <AdoptProvider formId={ADOPT_FORM_ID} adopted={adopted}>
+        <ReportBody view={view} mode="owner" reportId={row.id} />
+      </AdoptProvider>
+      {canAdopt && <AdoptPanel reportId={row.id} />}
     </main>
   );
 }

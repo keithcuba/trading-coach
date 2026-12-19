@@ -69,3 +69,8 @@ built. `fills.fingerprint` is HMAC-SHA256 under `FINGERPRINT_KEY` of the engine'
 `uv run pytest -q` starts a throwaway Postgres 16 cluster under /tmp (initdb +
 pg_ctl; `PG_BIN` overrides the binaries path, `TEST_DATABASE_URL` uses an existing
 server) and builds the schema from `web/drizzle`. The Anthropic client is always a fake; no network.
+
+`tests/e2e_poller.py` is a test-only poller for the web e2e suite: the real
+`jobs.run_one` loop with `fakes.StubWriterClient` as the writer (a draft built from
+the request's `llm_view`, no network). It refuses to start without
+`E2E_STUB_WRITER=1` and is never deployed; production runs `jobs.py`.

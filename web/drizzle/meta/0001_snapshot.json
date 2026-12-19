@@ -1,5 +1,5 @@
 {
-  "id": "6fea01d5-1966-4108-bd43-cd7f9aa08f29",
+  "id": "f671301e-ac78-45b8-9f7f-74ca15108ea2",
   "prevId": "c8303e4e-0fd2-4733-8931-2ec642fe393f",
   "version": "7",
   "dialect": "postgresql",
@@ -504,23 +504,24 @@
           "primaryKey": false,
           "notNull": true
         },
-        "rules": {
-          "name": "rules",
-          "type": "jsonb",
+        "plan_enc": {
+          "name": "plan_enc",
+          "type": "bytea",
           "primaryKey": false,
           "notNull": true
         },
-        "targets": {
-          "name": "targets",
-          "type": "jsonb",
+        "source_report_id": {
+          "name": "source_report_id",
+          "type": "uuid",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "adopted_at": {
           "name": "adopted_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "now()"
         }
       },
       "indexes": {},
@@ -537,6 +538,19 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
+        },
+        "plans_source_report_id_reports_id_fk": {
+          "name": "plans_source_report_id_reports_id_fk",
+          "tableFrom": "plans",
+          "tableTo": "reports",
+          "columnsFrom": [
+            "source_report_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -551,7 +565,12 @@
         }
       },
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "plans_cycle_no_positive": {
+          "name": "plans_cycle_no_positive",
+          "value": "\"plans\".\"cycle_no\" >= 1"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.reports": {
@@ -732,38 +751,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.stripe_events": {
-      "name": "stripe_events",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "type": {
-          "name": "type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "processed_at": {
-          "name": "processed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.traders": {
       "name": "traders",
       "schema": "",
@@ -813,44 +800,6 @@
           "typeSchema": "public",
           "primaryKey": false,
           "notNull": false
-        },
-        "plan_status": {
-          "name": "plan_status",
-          "type": "plan_status",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'free'"
-        },
-        "stripe_customer_id": {
-          "name": "stripe_customer_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "stripe_subscription_id": {
-          "name": "stripe_subscription_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "plan_updated_at": {
-          "name": "plan_updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "plan_past_due_at": {
-          "name": "plan_past_due_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "stripe_checkout_session_id": {
-          "name": "stripe_checkout_session_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -862,13 +811,6 @@
           "nullsNotDistinct": false,
           "columns": [
             "clerk_user_id"
-          ]
-        },
-        "traders_stripe_customer_id_unique": {
-          "name": "traders_stripe_customer_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "stripe_customer_id"
           ]
         }
       },
@@ -1013,16 +955,6 @@
         "running",
         "done",
         "failed"
-      ]
-    },
-    "public.plan_status": {
-      "name": "plan_status",
-      "schema": "public",
-      "values": [
-        "free",
-        "active",
-        "past_due",
-        "canceled"
       ]
     },
     "public.platform": {
