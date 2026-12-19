@@ -21,7 +21,8 @@ describe("cycle review section", () => {
     expect(out.indexOf('data-section="headline"')).toBeLessThan(out.indexOf('data-section="cycle-review"'));
     expect(out.indexOf('data-section="cycle-review"')).toBeLessThan(out.indexOf('data-section="where-you-stand"'));
     expect(out).toContain("Cycle 1 review");
-    expect(out).toContain(CYCLE_REPORT.cycle_review.summary);
+    // Signed amounts sit in no-wrap spans (components/report/amounts.tsx); the text is unchanged.
+    expect(out.replace(/<[^>]+>/g, "")).toContain(CYCLE_REPORT.cycle_review.summary);
     expect(out).toContain("Expectancy per trade");
     // Rule names are the engine's rule_text, not formatted here.
     expect(out).toContain("Kept: Engine: no more than 2 trades a day");

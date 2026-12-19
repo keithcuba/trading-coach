@@ -5,13 +5,15 @@
  * Shared by the trader's report page (mode "owner": adopt checkboxes) and the
  * public share page (mode "shared": read-only). Every number, confidence
  * name and rule sentence shown is a display string the engine put in the
- * stored ResolvedReport; nothing is formatted here. A report stored before
+ * stored ResolvedReport; nothing is formatted here (signed amounts are only kept
+ * on one line, components/report/amounts.tsx). A report stored before
  * those display fields existed falls back: a "confidence not available" chip,
  * a rule sentence from the stored spec, no baseline/target columns.
  * A held, failed or pending report renders a fixed sentence and nothing else.
  */
 import type { ReactNode } from "react";
 import { AdoptCheckbox } from "./adopt-checkbox";
+import { Amounts } from "./amounts";
 import { CycleReviewSection } from "./cycle-review";
 import {
   FAILED_MESSAGE,
@@ -66,7 +68,9 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
   return (
     <article className="report" aria-label="Report">
       <Section id="headline" title="The headline">
-        <p className="headline">{report.headline}</p>
+        <p className="headline">
+          <Amounts text={report.headline} />
+        </p>
       </Section>
 
       {report.cycle_review && <CycleReviewSection review={report.cycle_review} />}
@@ -76,7 +80,9 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
           {report.where_you_stand.map((s) => (
             <div key={s.field_id}>
               <dt>{statLabel(s.field_id)}</dt>
-              <dd>{s.display}</dd>
+              <dd>
+                <Amounts text={s.display} />
+              </dd>
             </div>
           ))}
         </dl>
@@ -92,15 +98,21 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
               const name = f.confidence_label ?? NO_CONFIDENCE;
               return (
                 <li key={f.finding_id}>
-                  <h3>{f.title}</h3>
+                  <h3>
+                    <Amounts text={f.title} />
+                  </h3>
                   <p>
                     <span className={`chip chip-${code}`} aria-label={`Confidence: ${name}`}>
                       {name}
                     </span>
                   </p>
-                  <p>{f.evidence}</p>
                   <p>
-                    What it cost: <strong>{f.cost.display}</strong>
+                    <Amounts text={f.evidence} />
+                  </p>
+                  <p>
+                    What it cost: <strong>
+                      <Amounts text={f.cost.display} />
+                    </strong>
                   </p>
                 </li>
               );
@@ -122,9 +134,12 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
                   {mode === "owner" ? (
                     <AdoptCheckbox reportId={reportId} ruleId={key} label={text} />
                   ) : (
-                    <strong>{text}</strong>
+                    <strong>
+                      <Amounts text={text} />
+                    </strong>
                   )}
-                  <p className="why">Why, from your record: {r.why}</p>
+                  <p className="why">Why, from your record: <Amounts text={r.why} />
+                  </p>
                 </li>
               );
             })}
@@ -155,11 +170,17 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
                   <th scope="row">{targetLabel(t.target_id)}</th>
                   {hasTargetColumns && (
                     <>
-                      <td>{t.baseline_display ?? NO_BASELINE}</td>
-                      <td>{t.target_display ?? ""}</td>
+                      <td>
+                        <Amounts text={t.baseline_display ?? NO_BASELINE} />
+                      </td>
+                      <td>
+                        <Amounts text={t.target_display ?? ""} />
+                      </td>
                     </>
                   )}
-                  <td>{t.why}</td>
+                  <td>
+                    <Amounts text={t.why} />
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -173,7 +194,9 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
         ) : (
           <ul>
             {report.not_sure_yet.map((u) => (
-              <li key={u.segment_id}>{u.note}</li>
+              <li key={u.segment_id}>
+                <Amounts text={u.note} />
+              </li>
             ))}
           </ul>
         )}

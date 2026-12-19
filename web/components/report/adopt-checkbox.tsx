@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useAdopt } from "./adopt-context";
+import { Amounts } from "./amounts";
 
 /**
  * "Adopt" a playbook rule. Inside an AdoptProvider the checkbox belongs to the
@@ -28,7 +29,9 @@ export function AdoptCheckbox({ reportId, ruleId, label }: { reportId: string; r
         aria-label={`Adopt: ${label}`}
       />
       <label htmlFor={id}>
-        <strong>{label}</strong>
+        <strong>
+          <Amounts text={label} />
+        </strong>
       </label>
     </span>
   );

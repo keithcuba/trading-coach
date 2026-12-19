@@ -116,6 +116,33 @@ test("the PDF holds the headline and the footer", async ({ page }) => {
   expect(flat).not.toContain("Delete data");
 });
 
+test("Download PDF stays on the report page; a share link can be made right after", async ({ page }) => {
+  test.setTimeout(120_000);
+  const user = `e2e-pdf-share-${Date.now()}`;
+  const { ready } = await seedUser(user);
+  await signIn(page, user);
+  await page.goto(`/reports/${ready.id}`);
+  const reportUrl = page.url();
+  // A signed amount never wraps away from its sign ("netted −" / "$412").
+  const net = page.getByRole("region", { name: "Where you stand" }).locator(".amount", { hasText: "\u2212$412" });
+  await expect(net).toHaveCSS("white-space", "nowrap");
+
+  const downloading = page.waitForEvent("download", { timeout: 90_000 });
+  await page.getByRole("link", { name: "Download PDF" }).click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toMatch(/^trading-report-[0-9a-f]{8}\.pdf$/);
+  expect(await download.failure()).toBeNull();
+  // The address stays on the report, so the share form's action posts here, not to the PDF route.
+  expect(page.url()).toBe(reportUrl);
+
+  // No reload in between.
+  const share = page.getByRole("region", { name: "Share" });
+  await share.getByRole("button", { name: "Create share link" }).click();
+  await expect(share.getByLabel("New share link")).toHaveValue(/\/s\/[A-Za-z0-9_-]{43}$/, { timeout: 30_000 });
+  await expect(share.getByRole("alert")).toHaveCount(0);
+  expect(page.url()).toBe(reportUrl);
+});
+
 test("share link: created once, opens read-only for anyone, 404 once revoked", async ({ page, browser }) => {
   const user = `e2e-share-${Date.now()}`;
   const { ready } = await seedUser(user);

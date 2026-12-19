@@ -25,7 +25,11 @@ takes unsigned for any numeric kind; |abs on a date or text field is a ValueErro
 
 where_you_stand and each finding's cost are field ids whose numbers the trader sees:
 resolve() turns each into a ResolvedStat (id + display). A cost is shown as an
-unsigned dollar magnitude ("$1,849"), since its label already says cost.
+unsigned dollar magnitude ("$1,849"), since its label already says cost. A
+where_you_stand stat on a loss-like usd field (max drawdown, costs, an impact) holding
+zero or a loss is an unsigned magnitude too ("Max drawdown $1,862", never "+$1,862");
+see stat_display(). Signed P&L stats keep their sign: net, gross, average win and
+average loss ("−$32.83"), expectancy.
 
 Display fields, so the web shows strings only and never reads the EngineResult:
 - each next_100 target gets baseline_display and target_display, its
@@ -105,6 +109,20 @@ def loss_like(ref: str, field: Field) -> bool:
 def abs_allowed(ref: str, field: Field) -> bool:
     """True when `{ref|abs}` is allowed: a loss-like usd field holding a loss (> 0)."""
     return loss_like(ref, field) and _dec(field.value) > 0  # type: ignore[arg-type]
+
+
+def stat_display(ref: str, field: Field) -> str:
+    """The display string of a field shown as a stat (where_you_stand, a cycle stat).
+
+    A loss-like usd field (loss_like(): a drawdown, costs, an impact) holding zero or
+    a loss (>= 0) is an unsigned magnitude ("$1,862"), as a finding's cost is: its
+    label already says what it is, and "+$1,862" would read as a gain. A negative
+    loss-like value (costs below zero from rebates, an impact that helped) keeps its
+    sign so a gain never shows as a bare amount. Every other field is format_value().
+    """
+    if loss_like(ref, field) and _dec(field.value) >= 0:  # type: ignore[arg-type]
+        return _usd_mag(_dec(field.value))  # type: ignore[arg-type]
+    return format_value(field)
 
 
 def lookup(fields: Mapping[str, Field], ref: str) -> Field:
@@ -349,7 +367,7 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
     fields = result.registry.fields
 
     def stat(ref: str) -> ResolvedStat:
-        return ResolvedStat(field_id=ref, display=format_value(lookup(fields, ref)))
+        return ResolvedStat(field_id=ref, display=stat_display(ref, lookup(fields, ref)))
 
     def cost(ref: str) -> ResolvedStat:
         fld = lookup(fields, ref)

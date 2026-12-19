@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AdoptProvider } from "@/components/report/adopt-context";
 import { ReportBody } from "@/components/report/report-body";
@@ -41,9 +40,13 @@ export default async function ReportPage({ params }: { params: Promise<{ id: str
       {view.status === "pending" && <AutoRefresh />}
       {view.status === "ready" && (
         <p className="actions no-print">
-          <Link href={`/api/reports/${row.id}/pdf`} prefetch={false}>
+          {/* A plain download link, not next/link: the client router would treat the PDF
+              route as a page and move the address there, and the share form's server
+              action then posts to the PDF route (405). With `download` the browser
+              saves the file and the page, its address and its router stay put. */}
+          <a href={`/api/reports/${row.id}/pdf`} download>
             Download PDF
-          </Link>
+          </a>
         </p>
       )}
       {view.status === "ready" && <SharePanel reportId={row.id} links={links} />}
