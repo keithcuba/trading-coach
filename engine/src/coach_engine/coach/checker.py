@@ -118,6 +118,15 @@ summary, notes and whys are prose (every rule above applies), and:
   "deteriorated") when it is "better" (a word within three words after
   "not"/"no"/"never"/"nor"/"n't" is left alone).
 
+Process rules (EngineResult.process, "process.exit_at_plan"): a playbook rule whose
+spec is one of the engine's process rules and whose based_on cites its own process
+ref (ids.process_ref) needs no sim, like a starter rule: it is measured by adherence,
+not simulated. It is never evidence (edge_without_evidence ignores it), and:
+- process_rule_priced: its why prices it: cites a sim's delta, or says what it would
+  have saved, added or made ("would have saved you"). Nobody knows what a manual
+  exit would have made at the stop or the target.
+A process ref the engine does not list is an unknown_ref.
+
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
 starter rules (EngineResult.starter) and whose based_on cites its own starter ref
 (ids.starter_ref, "starter.cap_per_day.2") needs no sim: it is a fixed default,
@@ -151,7 +160,7 @@ from coach_engine.coach.resolve import (
 )
 from coach_engine.coach.schema import REF_TOKEN, DraftReport, extract_ref_tokens
 from coach_engine.coach.starter import STARTER_METRIC, hidden_labels, shown_labels
-from coach_engine.ids import sim_ref, starter_ref
+from coach_engine.ids import process_ref, sim_ref, starter_ref
 from coach_engine.result import EngineResult, Field
 
 Code = Literal[
@@ -165,6 +174,7 @@ Code = Literal[
     "cycle_review_missing", "cycle_review_unexpected", "comparison_not_in_engine", "comparison_missing",
     "rule_verdict_not_in_plan", "rule_verdict_missing", "noise_overclaim", "direction_contradicts",
     "edge_without_evidence", "starter_not_in_engine", "hold_time_rule", "hold_time_skip",
+    "process_rule_priced",
 ]
 
 # words that call a change real; refused on a comparison the engine did not find beyond noise
@@ -437,6 +447,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     shown = shown_labels(result.meta.level)
     strict = bool(hidden)  # level new: strong evidence only
     starters = {s.ref: s.rule for s in result.starter}
+    processes = {x.ref: x.rule for x in result.process}
     sims = {s.ref: s.confidence.label for s in result.sims}
     sim_rules = {s.ref: s.rule for s in result.sims}
     # the evidence each ref prefix belongs to: (kind, label)
@@ -447,8 +458,8 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     }
 
     # hold-time groups (cut "hold"): findings, not-sure-yet items and segments
-    hold_refs = {x.ref for x in (*result.findings, *result.not_sure_yet, *result.segments)
-                 if x.cut == "hold"}
+    hold_refs = {x.ref for x in [*result.findings, *result.not_sure_yet] if x.cut == "hold"}
+    hold_refs |= {x.ref for x in result.segments if x.cut == "hold"}
 
     def hold_owner(ref: str) -> bool:
         parts = ref.split(".")
@@ -552,16 +563,31 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         p = f"playbook[{i}]"
         own = sim_ref(r.rule)
         own_starter = starter_ref(r.rule)
+        own_process = process_ref(r.rule)
         if r.rule.id in seen_rules:
             add("duplicate_item", f"{p}.rule", f"the rule {r.rule.id} is listed more than once")
         seen_rules.add(r.rule.id)
         is_starter = own_starter in starters and own_starter in r.based_on
-        engine_rule = starters[own_starter] if is_starter else sim_rules.get(own)
+        is_process = own_process in processes and own_process in r.based_on
+        engine_rule = (starters[own_starter] if is_starter else processes[own_process] if is_process
+                       else sim_rules.get(own))
+        engine_ref = own_starter if is_starter else own_process if is_process else own
         if engine_rule is not None and r.rule.model_dump(mode="json") != engine_rule.model_dump(mode="json"):
             add("rule_spec_differs", f"{p}.rule", f"the rule's spec is not the engine's "
-                f"{own_starter if is_starter else own} spec; copy that rule exactly, every field as written")
+                f"{engine_ref} spec; copy that rule exactly, every field as written")
         if is_starter:
             pass  # a fixed starter default: no sim behind it, and none needed
+        elif is_process:
+            # measured by adherence, never simulated: its why must not price it
+            priced = [x for x in extract_ref_tokens(r.why) if x.startswith("sim.") and x.endswith(".delta")]
+            for x in priced:
+                add("process_rule_priced", f"{p}.why", f"{{{x}}}: {r.rule.id} is a process rule, measured "
+                    "by how often it is kept; it was never simulated, so don't price it with a sim")
+            gain = lang.skip_gain.search(REF_TOKEN.sub(" ", r.why))
+            if gain:
+                add("process_rule_priced", f"{p}.why", f"{gain.group(0)!r}: {r.rule.id} is a process rule; "
+                    "nobody knows what an exit made by hand would have made at the stop or the target, "
+                    "so say what it asks and how often you kept it, not what it would have made")
         elif own not in sims:
             add("rule_not_simulated", f"{p}.rule", f"the rule {r.rule.id} is not one the engine simulated "
                                                     f"(no {own}); use a simulated rule's exact spec")
@@ -578,6 +604,13 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         prose(f"{p}.why", r.why)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
+            if ref.startswith("process."):
+                if ref not in processes:
+                    add("unknown_ref", bp, f"{ref} is not one of the engine's process rules")
+                elif ref != own_process:
+                    add("rule_sim_mismatch", bp, f"{ref} is a different process rule; the rule "
+                                                 f"{r.rule.id} can only cite {own_process}")
+                continue
             if ref.startswith("starter."):
                 if ref not in starters:
                     add("unknown_ref", bp, f"{ref} is not one of the engine's starter rules")
@@ -608,7 +641,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             if ref.startswith("sim.") and ref != own:
                 add("rule_sim_mismatch", bp, f"{ref} is a different rule's sim; the rule {r.rule.id} "
                                              f"can only cite {own}")
-        if not is_starter and own in sims and own not in r.based_on:
+        if not is_starter and not is_process and own in sims and own not in r.based_on:
             add("rule_sim_not_cited", f"{p}.based_on", f"based_on must cite {own}, the sim of this exact rule")
 
     if starters:

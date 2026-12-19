@@ -89,6 +89,8 @@ export function legacyRuleText(rule: RuleSpec): string {
     case "max_size":
       if (rule.n !== undefined) return `Trade at most ${rule.n} ${plural(rule.n, "contract", "contracts")}`;
       break;
+    case "exit_at_plan":
+      return "Exit only at your stop or your target";
   }
   return humanize(rule.kind);
 }

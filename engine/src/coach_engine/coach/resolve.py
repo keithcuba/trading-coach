@@ -62,6 +62,7 @@ from coach_engine.simulate import (
     CapPerDay,
     Cooldown,
     DailyStop,
+    ExitAtPlan,
     MaxSize,
     NoSizeUpAfterLoss,
     Rule,
@@ -256,6 +257,8 @@ def rule_text(rule: Rule) -> str:
             return f"After a losing trade, wait {_plural(m, 'minute', 'minutes')} before the next entry"
         case MaxSize(n=n):
             return f"Trade at most {_plural(n, 'contract', 'contracts')}"
+        case ExitAtPlan():
+            return "Exit only at your stop or your target"
     raise ValueError(f"no sentence for rule kind {rule.kind!r}")
 
 

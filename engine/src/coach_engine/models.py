@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 Outcome = Literal["win", "loss", "scratch"]
+ExitKind = Literal["plan", "manual", "mixed"]
 Direction = Literal["long", "short"]
 
 
@@ -59,6 +60,13 @@ class Trade(BaseModel):
     stop_price: Decimal | None = None
     planned_risk_usd: Decimal | None = None
     r_true: Decimal | None = None
+    # Set by exits.classify_exits when an order history is given: how the position was
+    # closed. "plan": every exit contract was filled by a protective stop or a resting
+    # profit-side limit (a target); "manual": none was; "mixed": some of each. None: no
+    # order history, or an exit fill whose order isn't in it. exit_plan_share: the
+    # share of exit contracts filled at the stop or the target.
+    exit_kind: ExitKind | None = None
+    exit_plan_share: Decimal | None = None
 
 
 class Decision(BaseModel):
@@ -78,6 +86,8 @@ class Decision(BaseModel):
     outcome: Outcome | None = None
     n_in_day: int
     added_to_loser: bool = False
+    # From its trades' exit_kind (exits.decision_exit_kind): None unless every copy is classified.
+    exit_kind: ExitKind | None = None
 
 
 OrderType = Literal["market", "limit", "stop", "stop_limit", "trailing_stop", "other"]

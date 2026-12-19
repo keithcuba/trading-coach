@@ -16,6 +16,13 @@ walking the result's own sections, so it is complete by construction:
 - nested objects add their key ("sim.cap_per_day.2.rule.n");
 - None is never registered; decision ids, reasons and target inputs are not values.
 
+With an order history only (both left out of every dump otherwise, so output without
+one is unchanged): `exits` (exits.py; "exits.n_plan", "exits.plan_share",
+"exits.manual.net", "exits.short_hold.manual_share": counts, shares and observed
+nets of decisions closed at the stop or target vs by hand; never a counterfactual)
+and `process` (the exit_at_plan process rule, ref "process.exit_at_plan", offered
+when manual exits are present; "process.exit_at_plan.rule.kind").
+
 Accounts are aliased ACC1, ACC2, ... (sorted by name; accounts named only in
 warnings come after those in the fills, then any others in `accounts`) in the
 registry and in llm_view(), which is the only thing meant for the Anthropic API.
@@ -47,12 +54,13 @@ from coach_engine.coach.starter import (
 from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.decisions import group_decisions
 from coach_engine.drawdown import account_drawdown
-from coach_engine.ids import FIELD_ID, safe_token, sim_ref, starter_ref
+from coach_engine.exits import classify_exits, exit_stats
+from coach_engine.ids import FIELD_ID, process_ref, safe_token, sim_ref, starter_ref
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill, Order
 from coach_engine.reconstruct import build_trades
 from coach_engine.segments import OTHER, RBasis, Segment, build_segments, loss_followups
-from coach_engine.simulate import RuleSpec, SimResult, simulate_rules
+from coach_engine.simulate import ExitAtPlan, RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
 from coach_engine.targets import target_candidates
 from coach_engine.true_r import RootStops, has_usable_stop, match_stops, order_stop_r
@@ -118,7 +126,9 @@ _KINDS: dict[str, Kind] = {
         "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
         "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss", "n_matched",
+        "n_classified", "n_unclassified", "n_plan", "n_manual", "n_mixed",
     ), "count"),
+    **dict.fromkeys(("plan_share", "manual_share"), "pct"),
     "rr_achieved": "ratio",
     **dict.fromkeys(("profit_factor", "trades_per_day"), "num"),
     "r_multiple": "r",
@@ -292,6 +302,48 @@ class StarterRuleOut(BaseModel):
     rule: RuleSpec
 
 
+class ProcessRuleOut(BaseModel):
+    """A process rule (simulate.PROCESS_KINDS) the engine offers from the record's
+    behavior, not its money: measured by adherence (tracking), never simulated, and
+    never evidence of an edge. ref is ids.process_ref(rule) ("process.exit_at_plan").
+    exit_at_plan is offered when an order history shows manual exits."""
+    ref: str
+    rule: RuleSpec
+
+
+class ExitGroupOut(BaseModel):
+    n: int  # decisions
+    net: Decimal | None  # their observed net; None with no decision
+    win_rate: Decimal | None  # wins among non-scratch decisions
+
+
+class ShortHoldExitsOut(BaseModel):
+    n: int  # classified decisions held under a minute (the "<1m" hold segment)
+    n_manual: int  # of those, decisions with a manual exit (manual or mixed)
+    manual_share: Decimal | None
+
+
+class ExitsOut(BaseModel):
+    """How decisions were closed, from the order history (exits.py): only with one.
+    A decision's exit is "plan" when every exit contract of every copy was filled by
+    its stop or a resting profit-side limit (its target), "manual" when none was,
+    "mixed" otherwise; unclassified when any exit fill links to no order. plan /
+    manual hold the observed net and win rate of the plan decisions and of those with
+    any manual exit (manual + mixed); no counterfactual: without the price path the
+    engine can't say what a manual exit would have made at the stop or the target."""
+    ref: str = "exits"
+    n_classified: int
+    n_unclassified: int
+    n_plan: int
+    n_manual: int  # every exit manual
+    n_mixed: int
+    plan_share: Decimal | None  # n_plan / n_classified
+    manual_share: Decimal | None  # (n_manual + n_mixed) / n_classified
+    plan: ExitGroupOut
+    manual: ExitGroupOut  # manual and mixed
+    short_hold: ShortHoldExitsOut
+
+
 class AccountOut(BaseModel):
     ref: str
     alias: str
@@ -394,6 +446,10 @@ class EngineResult(BaseModel):
     warnings: list[WarningItem]
     registry: FieldRegistry
     starter: list[StarterRuleOut] = PydField(default_factory=list)  # level new only
+    # only with an order history; left out of every dump otherwise (output without one
+    # is byte-identical to before exit classification)
+    exits: ExitsOut | None = PydField(default=None, exclude_if=lambda v: v is None)
+    process: list[ProcessRuleOut] = PydField(default_factory=list, exclude_if=lambda v: not v)
     fill_ids: list[str] = PydField(default_factory=list)  # for the app and llm_view()'s check only
 
     def to_json(self) -> str:
@@ -423,6 +479,8 @@ class EngineResult(BaseModel):
             "sims": [s.model_dump(mode="json", exclude=conf_drop) for s in self.sims],
             "targets": [t.model_dump(mode="json") for t in self.targets],
             "starter": [s.model_dump(mode="json") for s in self.starter],
+            **({"exits": self.exits.model_dump(mode="json")} if self.exits is not None else {}),
+            **({"process": [p.model_dump(mode="json") for p in self.process]} if self.process else {}),
             "not_sure_yet": [u.model_dump(mode="json", exclude=conf_drop) for u in self.not_sure_yet],
             "accounts": [a.model_dump(mode="json", exclude={"account"}) for a in self.accounts],
             "open_positions": [p.model_dump(mode="json", exclude={"account"})
@@ -608,8 +666,11 @@ def _build_registry(r: EngineResult) -> FieldRegistry:
     reg = FieldRegistry()
     _register(reg, "meta", r.meta.model_dump())
     _register(reg, "core", r.core.model_dump())
-    for item in (*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.starter, *r.accounts,
-                 *r.open_positions):
+    if r.exits is not None:
+        _register(reg, r.exits.ref, r.exits.model_dump())
+    items: list[Any] = [*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.starter, *r.process,
+                        *r.accounts, *r.open_positions]
+    for item in items:
         _register(reg, item.ref, item.model_dump())
     for t in r.targets:
         kind = _TARGET_KINDS.get(t.metric_id)
@@ -655,7 +716,7 @@ def analyze(
 
     trades, open_pos = build_trades(fills, _per_side(fills, infos, commission_per_side))
     if orders is not None:
-        trades = match_stops(trades, orders)
+        trades = classify_exits(match_stops(trades, orders), fills, orders)
     ds = group_decisions(trades, infos)
     if not ds:
         raise ValueError("no closed trades to analyze (positions still open, or only sim accounts)")
@@ -708,6 +769,13 @@ def analyze(
                   target=t.target, arithmetic=t.arithmetic, inputs=t.inputs)
         for t in candidates
     ]
+    exit_counts = exit_stats(ds) if orders is not None else None
+    # no exit linked to any order: nothing to report but the warning below
+    exits = (ExitsOut(**exit_counts) if exit_counts is not None  # type: ignore[arg-type]
+             and exit_counts["n_classified"] else None)
+    # exit_at_plan: offered when the order history shows manual exits (a process rule)
+    process = ([ProcessRuleOut(ref=process_ref(ExitAtPlan()), rule=ExitAtPlan())]
+               if exits is not None and exits.n_manual + exits.n_mixed > 0 else [])
     pool = [s for s, ok in zip(all_segments, eligible, strict=True) if ok]
     findings = _ranked([s for s in pool if s.confidence.label in shown], "find", len(ds), core.net)
     unsure = _ranked([s for s in pool if s.confidence.label == "too_early"], "unsure", len(ds), core.net)
@@ -758,6 +826,14 @@ def analyze(
                 "source."))
             for root, x in r_info.items() if x.n_trades is not None and x.source != "order_stop"
         ]
+    if exit_counts is not None and exits is None:
+        warnings.append(WarningItem(message=(
+            "exit classification: no trade's exit fill could be linked to one of the uploaded "
+            "orders, so exits are not classified.")))
+    elif exits is not None and exits.n_unclassified:
+        warnings.append(WarningItem(message=(
+            f"exit classification: the exit of {exits.n_unclassified} of {len(ds)} trades could not "
+            "be linked to an order, so they are left out of the exit counts.")))
     if level == "new" and own_stop_pts is None:
         warnings.append(WarningItem(message=(
             f"no stated stop on {primary}, so the starter plan has no daily stop: it is set in R "
@@ -790,6 +866,7 @@ def analyze(
         meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,
         not_sure_yet=unsure, accounts=acct_out, open_positions=open_out, warnings=warnings,
         starter=[StarterRuleOut(ref=starter_ref(rule), rule=rule) for rule in starter],
+        exits=exits, process=process,
         registry=FieldRegistry(), fill_ids=sorted({f.fill_id for f in fills if f.fill_id}),
     )
     result.registry = _build_registry(result)

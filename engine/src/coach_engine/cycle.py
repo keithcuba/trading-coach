@@ -52,6 +52,7 @@ from pydantic import BaseModel
 
 from coach_engine.coach.resolve import format_value, rule_text
 from coach_engine.decisions import group_decisions
+from coach_engine.exits import classify_exits
 from coach_engine.models import AccountInfo, Decision, Fill, Order
 from coach_engine.reconstruct import build_trades
 from coach_engine.result import (
@@ -98,7 +99,7 @@ def decisions(fills: list[Fill], accounts: dict[str, AccountInfo],
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
     trades, _ = build_trades(fills, _per_side(fills, infos, commission_per_side))
     if orders is not None:
-        trades = match_stops(trades, orders)
+        trades = classify_exits(match_stops(trades, orders), fills, orders)
     return group_decisions(trades, infos)
 
 
@@ -288,10 +289,12 @@ def cycle_review_result(fills: list[Fill], accounts: dict[str, AccountInfo], pla
 
 
 def progress(fills: list[Fill], accounts: dict[str, AccountInfo], plan: Plan, result: EngineResult,
-             commission_per_side: dict[str, Decimal] | None = None) -> Tracking:
+             commission_per_side: dict[str, Decimal] | None = None,
+             orders: list[Order] | None = None) -> Tracking:
     """The plan's tracking over the current cycle, with 1R per root from `result` (the
-    analyze() result of the same fills)."""
-    return track(decisions(fills, accounts, commission_per_side), plan, _r_by_root(result))
+    analyze() result of the same fills, and the same orders). Without `orders`, an
+    exit_at_plan rule can't be judged: every decision is unmeasured for it."""
+    return track(decisions(fills, accounts, commission_per_side, orders), plan, _r_by_root(result))
 
 
 # --- the dashboard's view ------------------------------------------------------

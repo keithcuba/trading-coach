@@ -125,11 +125,21 @@ shows, formatted by the engine (never written by the model):
 | `where_you_stand[]`, `findings[].cost` | `{field_id, display}` |
 | `findings[].confidence` | label code: `strong` \| `worth_testing` \| `too_early` \| `none` (for styling) |
 | `findings[].confidence_label` | its name: `Strong`, `Worth testing`, `Too early to tell`, `Not clear` |
-| `playbook[].rule` | the RuleSpec (`kind`, its parameters, computed `id`) |
+| `playbook[].rule` | the RuleSpec (`kind`, its parameters, computed `id`). Kinds: `cap_per_day`, `daily_stop`, `skip_window`, `no_size_up_after_loss`, `cooldown`, `max_size`, and the process rule `exit_at_plan` (no parameters, `id` `exit_at_plan`; see below) |
 | `playbook[].rule_text` | the rule as a sentence, e.g. `At most 2 trades a day` |
 | `next_100[].baseline_display` | the target's baseline (field `<target_id>.baseline`, formatted by its kind); `null` when there is none (the new-trader starter goal) |
 | `next_100[].target_display` | the target for the next 100 decisions (field `<target_id>.target`) |
 | `footer` | fixed footer text |
+
+`exit_at_plan` ("Exit only at your stop or your target") is a process rule: the
+engine offers it (EngineResult `process`, ref `process.exit_at_plan`, cited in the
+rule's `based_on`) only when an order history was analyzed and shows exits made by
+hand; it is measured by adherence (tracking: `decisions_kept` of `decisions_total`,
+per trading day), never simulated, and claims no money. The worker passes no order
+history today, so it never appears in worker-written reports, and a plan holding it
+tracks every decision as unmeasured (`days_unmeasured`) until orders reach
+`coach_engine.cycle.progress(..., orders=...)`. Its sentence comes from the engine's
+`rule_text`; the web's fallback sentence covers it too.
 
 `confidence`, `confidence_label`, `rule_text`, `baseline_display` and
 `target_display` are absent from reports stored before they existed; the web falls

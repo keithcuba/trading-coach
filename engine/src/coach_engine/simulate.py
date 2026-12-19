@@ -142,10 +142,25 @@ class MaxSize(_Rule):
         return f"max_size.{self.n}"
 
 
-Rule = CapPerDay | DailyStop | SkipWindow | NoSizeUpAfterLoss | Cooldown | MaxSize
+class ExitAtPlan(_Rule):
+    """Exit only at your stop or your target (exits.py). A process rule: it is
+    measured by adherence (tracking.py), never simulated here, because without the
+    price path nobody knows what a manual exit would have made at the stop or the
+    target. analyze() offers it (EngineResult.process) when an order history shows
+    manual exits; it is not evidence of an edge and claims no money."""
+    kind: Literal["exit_at_plan"] = "exit_at_plan"
+
+    @computed_field
+    @property
+    def id(self) -> str:
+        return "exit_at_plan"
+
+
+Rule = CapPerDay | DailyStop | SkipWindow | NoSizeUpAfterLoss | Cooldown | MaxSize | ExitAtPlan
 RuleSpec = Annotated[Rule, Field(discriminator="kind")]
 
 SCALING_KINDS = frozenset({"no_size_up_after_loss", "max_size"})
+PROCESS_KINDS = frozenset({"exit_at_plan"})  # measured by adherence, never simulated
 
 
 class OOSResult(BaseModel):
@@ -282,6 +297,8 @@ def _day_fn(rule: Rule, r_by_root: RByRoot) -> DayFn:
             return _cooldown(m)
         case MaxSize(n=n):
             return _max_size(n)
+        case ExitAtPlan():
+            raise ValueError("exit_at_plan is a process rule: it is tracked by adherence, never simulated")
     raise TypeError(f"unknown rule {rule!r}")
 
 

@@ -41,6 +41,12 @@ def sim_ref(rule: Rule) -> str:
     return f"sim.{kind}.{safe_token(rid[len(kind) + 1:])}"
 
 
+def process_ref(rule: Rule) -> str:
+    """A process rule's id prefix (EngineResult.process): sim_ref() with "process"
+    for "sim" ("process.exit_at_plan")."""
+    return "process." + sim_ref(rule).removeprefix("sim.")
+
+
 def starter_ref(rule: Rule) -> str:
     """A starter rule's id prefix: sim_ref() with "starter" for "sim"
     ("starter.max_size.1", "starter.daily_stop.2")."""
