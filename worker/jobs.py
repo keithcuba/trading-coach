@@ -435,11 +435,24 @@ def _store_progress(conn: psycopg.Connection, trader_id: str, plan_id: str, trac
         _retry_cycle_review(conn, trader_id, plan_id, str(cycle_report_id))
 
 
+CYCLE_REVIEW_MAX_JOBS = 3
+_TRANSIENT_CODES = frozenset({"model_unavailable", "db_unavailable", "network", "lease_expired"})
+
+
 def _retry_cycle_review(conn: psycopg.Connection, trader_id: str, plan_id: str, report_id: str) -> None:
     """A cycle review that failed (its job out of attempts) is queued again by the next
-    upload: the report goes back to pending under a guarded UPDATE, so of two report
-    jobs racing here only the one that flips it queues a job (READ COMMITTED re-checks
-    status = 'failed' after the first commits)."""
+    upload, while the report has had fewer than CYCLE_REVIEW_MAX_JOBS jobs and its last
+    job failed on a transient error (a deterministic failure can't succeed without a
+    code change, and would re-spend a writer run on every upload). The report goes back
+    to pending under a guarded UPDATE, so of two report jobs racing here only the one
+    that flips it queues a job (READ COMMITTED re-checks status = 'failed' after the
+    first commits)."""
+    n_jobs, last_error = conn.execute(
+        """SELECT count(*), (array_agg(error ORDER BY id DESC))[1] FROM jobs
+           WHERE trader_id = %s AND kind = 'cycle_review' AND payload->>'report_id' = %s""",
+        (trader_id, report_id)).fetchone()
+    if n_jobs >= CYCLE_REVIEW_MAX_JOBS or (last_error or "").split(":")[0] not in _TRANSIENT_CODES:
+        return
     reset = conn.execute(
         """UPDATE reports SET status = 'pending', report_enc = NULL, engine_result_enc = NULL
            WHERE id = %s AND trader_id = %s AND kind = 'cycle' AND status = 'failed'

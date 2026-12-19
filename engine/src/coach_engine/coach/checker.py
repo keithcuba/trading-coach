@@ -100,7 +100,7 @@ summary, notes and whys are prose (every rule above applies), and:
 - direction_contradicts: a change's note calls it better ("improved", "better")
   when the engine's direction is "worse", or worse ("worse", "worsened",
   "deteriorated") when it is "better" (a word within three words after
-  "not"/"no"/"never"/"n't" is left alone).
+  "not"/"no"/"never"/"nor"/"n't" is left alone).
 
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
 starter rules (EngineResult.starter) and whose based_on cites its own starter ref
@@ -168,6 +168,8 @@ def _says(words: re.Pattern[str], text: str) -> re.Match[str] | None:
         if not _NEGATION.search(before):
             return m
     return None
+
+
 _SENTENCE = re.compile(r"(?:\{[^{}]*\}|[^.!?{])+[.!?]*")  # a braced ref's dots don't end a sentence
 _CMP_REF = re.compile(r"^(cycle\.cmp\.[A-Za-z0-9_-]+)\.")
 

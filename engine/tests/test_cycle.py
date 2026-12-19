@@ -213,7 +213,7 @@ def test_adherence_resamples_whole_days_so_clustered_flags_are_not_beyond_noise(
     calls the change beyond noise; resampling days does not."""
     one = lambda kept: [D(int(kept))] * 4
     before = [one(k < 15) for k in range(30)]  # kept on 15 of 30 days: 50%
-    after = [one(k < 23) for k in range(30)]  # 23 of 30: 76.7%
+    after = [one(k < 21) for k in range(30)]  # 21 of 30: 70%
     n = 5
     flat = lambda days: [x * 100 for g in days for x in g]
     i_lo, _ = bootstrap_diff_ci(flat(after), flat(before), FAMILY_ALPHA / n)

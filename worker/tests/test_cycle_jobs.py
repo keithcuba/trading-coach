@@ -212,15 +212,21 @@ def test_progress_is_encrypted(dsn, conn, first_upload):
         _env().open(progress_enc, "reports", tid)  # bound to plans:<trader_id>
 
 
-
 class _Down:
-    """A model client that always fails (deterministic: the job fails at once)."""
+    """A model client that always fails with `exc`: RuntimeError is deterministic (the
+    job fails at once); ConnectionError is transient (retried until MAX_ATTEMPTS)."""
 
-    def __init__(self):
+    def __init__(self, exc=RuntimeError("model down")):
         self.messages = self
+        self.exc = exc
 
     def stream(self, **kwargs):
-        raise RuntimeError("model down")
+        raise self.exc
+
+
+def _fail_review_for_good(dsn, exc):
+    for _ in range(jobs.MAX_ATTEMPTS):
+        jobs.run_one(dsn, client=_Down(exc))
 
 
 def test_a_failed_cycle_review_is_requeued_by_the_next_upload_exactly_once(dsn, conn, first_upload):
@@ -228,7 +234,7 @@ def test_a_failed_cycle_review_is_requeued_by_the_next_upload_exactly_once(dsn, 
     _, b = cycle_uploads()
     _upload(conn, tid, b, "cycle-2.csv")
     jobs.run_one(dsn, client=StubWriter())  # the report job; it queues the review
-    jobs.run_one(dsn, client=_Down())  # the review fails for good
+    _fail_review_for_good(dsn, ConnectionError("down"))  # a transient error, out of attempts
     (cid, status), = _cycle_reports(conn, tid)
     assert status == "failed"
     assert conn.execute("SELECT status FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == "failed"
@@ -250,6 +256,40 @@ def test_a_failed_cycle_review_is_requeued_by_the_next_upload_exactly_once(dsn, 
     ran = _drain(dsn, StubWriter())
     assert [k for (k,) in conn.execute("SELECT kind FROM jobs WHERE id = ANY(%s)", (ran,))] == ["report"]
     assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 2
+
+
+def _failed_review(dsn, conn, tid, exc):
+    _, b = cycle_uploads()
+    _upload(conn, tid, b, "cycle-2.csv")
+    jobs.run_one(dsn, client=StubWriter())  # the report job; it queues the review
+    _fail_review_for_good(dsn, exc)
+    (cid, status), = _cycle_reports(conn, tid)
+    assert status == "failed"
+    return cid, b
+
+
+def test_a_deterministic_review_failure_is_not_requeued(dsn, conn, first_upload):
+    tid, _, _ = first_upload
+    cid, b = _failed_review(dsn, conn, tid, RuntimeError("bug"))
+    _upload(conn, tid, b, "cycle-2-again.csv")
+    _drain(dsn, StubWriter())
+    assert _cycle_reports(conn, tid) == [(cid, "failed")]
+    assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 1
+
+
+def test_a_transient_review_failure_is_requeued_at_most_three_jobs(dsn, conn, first_upload):
+    tid, _, _ = first_upload
+    cid, b = _failed_review(dsn, conn, tid, ConnectionError("down"))
+    for k in (2, 3):  # jobs 2 and 3 are allowed
+        _upload(conn, tid, b, f"cycle-2-again-{k}.csv")
+        jobs.run_one(dsn, client=StubWriter())  # the report job re-queues the review
+        assert _cycle_reports(conn, tid) == [(cid, "pending")]
+        _fail_review_for_good(dsn, ConnectionError("down"))
+        assert _cycle_reports(conn, tid) == [(cid, "failed")]
+    _upload(conn, tid, b, "cycle-2-again-4.csv")
+    _drain(dsn, StubWriter())
+    assert _cycle_reports(conn, tid) == [(cid, "failed")]  # capped: left for an operator
+    assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 3
 
 
 class _Tracked:
@@ -304,7 +344,8 @@ def test_two_concurrent_report_jobs_requeue_a_failed_review_once(dsn, conn, firs
     _race(dsn, tid, pid, fake_progress)
     (cid, _), = _cycle_reports(conn, tid)
     conn.execute("UPDATE reports SET status = 'failed' WHERE id = %s", (cid,))
-    conn.execute("UPDATE jobs SET status = 'failed' WHERE kind = 'cycle_review'")
+    conn.execute("UPDATE jobs SET status = 'failed', error = 'model_unavailable:APITimeoutError'"
+                 " WHERE kind = 'cycle_review'")
     _race(dsn, tid, pid, fake_progress)
     assert _cycle_reports(conn, tid) == [(cid, "pending")]
     assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review' AND status = 'queued'"
