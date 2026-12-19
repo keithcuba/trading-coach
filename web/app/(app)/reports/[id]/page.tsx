@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AdoptProvider } from "@/components/report/adopt-context";
 import { ReportBody } from "@/components/report/report-body";
@@ -41,9 +40,14 @@ export default async function ReportPage({ params }: { params: Promise<{ id: str
       {view.status === "pending" && <AutoRefresh />}
       {view.status === "ready" && (
         <p className="actions no-print">
-          <Link href={`/api/reports/${row.id}/pdf`} prefetch={false}>
+          {/* A plain download link, not next/link: the client router would treat the PDF
+              route as a page and move the address there, and the share form's server
+              action then posts to the PDF route (405). No `download` attribute: the route
+              sends Content-Disposition: attachment, so a PDF saves without leaving the
+              page, while an error (401/404/503) still shows its message as a page. */}
+          <a href={`/api/reports/${row.id}/pdf`}>
             Download PDF
-          </Link>
+          </a>
         </p>
       )}
       {view.status === "ready" && <SharePanel reportId={row.id} links={links} />}

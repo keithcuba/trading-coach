@@ -273,6 +273,27 @@ def test_where_you_stand_resolves_each_stat():
     ]
 
 
+@pytest.mark.parametrize(("ref", "value", "expected"), [
+    # drawdowns, costs and impacts are loss-like: a magnitude, never "+$1,862"
+    ("core.max_drawdown", Decimal("1862.20"), "$1,862"),
+    ("acct.a.max_dd_eod", Decimal("450"), "$450"),
+    ("acct.a.max_dd_realized", Decimal("45.204"), "$45.20"),
+    ("acct.a.est_intraday_trailing", Decimal("0"), "$0"),
+    ("core.costs", Decimal("12.5"), "$12.50"),
+    ("find.1.impact", Decimal("1849"), "$1,849"),
+    # a negative loss-like value is a gain: it keeps its sign
+    ("core.costs", Decimal("-3.10"), f"{M}$3.10"),
+    # signed P&L stats keep their sign
+    ("core.avg_loss", Decimal("-32.83"), f"{M}$32.83"),
+    ("core.avg_win", Decimal("41"), "+$41.00"),
+    ("core.net", Decimal("-2009"), f"{M}$2,009"),
+])
+def test_where_you_stand_loss_like_is_unsigned_magnitude(ref, value, expected):
+    fields = {**_BASE, ref: f(value, "usd")}
+    out = resolve(_draft(stand=(ref,)), _result(fields))
+    assert out.where_you_stand == [ResolvedStat(field_id=ref, display=expected)]
+
+
 def test_unknown_where_you_stand_raises():
     with pytest.raises(UnknownRefError) as exc:
         resolve(_draft(stand=("core.net", "core.nett")), _result(_BASE))

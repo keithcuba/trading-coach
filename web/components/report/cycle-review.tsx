@@ -6,12 +6,15 @@
  */
 import { VERDICT_TEXT, comparisonLabel, legacyRuleText } from "@/lib/report-labels";
 import type { CycleReview } from "@/lib/report-types";
+import { Amounts } from "./amounts";
 
 export function CycleReviewSection({ review }: { review: CycleReview }) {
   return (
     <section aria-labelledby="cycle-review" data-section="cycle-review">
       <h2 id="cycle-review">Cycle {review.cycle_no.display} review</h2>
-      <p className="headline">{review.summary}</p>
+      <p className="headline">
+        <Amounts text={review.summary} />
+      </p>
       <table className="changes" aria-label="What changed">
         <thead>
           <tr>
@@ -26,12 +29,18 @@ export function CycleReviewSection({ review }: { review: CycleReview }) {
           {review.changes.map((c) => (
             <tr key={c.comparison_id}>
               <th scope="row">{comparisonLabel(c.comparison_id, review.rules)}</th>
-              <td>{c.before?.display ?? "n/a"}</td>
-              <td>{c.after?.display ?? "n/a"}</td>
+              <td>
+                <Amounts text={c.before?.display ?? "n/a"} />
+              </td>
+              <td>
+                <Amounts text={c.after?.display ?? "n/a"} />
+              </td>
               <td>
                 <span className={`chip chip-${c.verdict}`}>{VERDICT_TEXT[c.verdict]}</span>
               </td>
-              <td>{c.note}</td>
+              <td>
+                <Amounts text={c.note} />
+              </td>
             </tr>
           ))}
         </tbody>
@@ -43,7 +52,9 @@ export function CycleReviewSection({ review }: { review: CycleReview }) {
               {r.decision === "keep" ? "Keep" : "Drop"}: {r.rule_text ?? legacyRuleText(r.rule)}
             </strong>{" "}
             (kept on {r.days_kept.display} of {r.days_total.display} days)
-            <p className="why">{r.why}</p>
+            <p className="why">
+              <Amounts text={r.why} />
+            </p>
           </li>
         ))}
       </ul>
