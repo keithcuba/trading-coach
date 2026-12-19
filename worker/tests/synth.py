@@ -3,7 +3,7 @@ one MES account, one contract per trade, two to three round trips a day with the
 founder-like pattern (early trades of the day win more, later ones lose). Never real
 trader data.
 
-    uv run python tests/synth.py   # rewrites web/e2e/fixtures/cycle-{1,2}.csv
+    uv run python tests/synth.py   # rewrites web/e2e/fixtures/cycle-{1,2}.csv and exits-{1,2}-*.csv
 
 upload 1: the first 20 decisions (September 2026, before the plan is adopted);
 upload 2: the next 100 (from 2026-09-21, after ADOPTED_AT).
@@ -81,7 +81,83 @@ def cycle_uploads() -> tuple[str, str]:
     return first, second
 
 
+# --- fills with an orders export (exit discipline) -------------------------------
+#
+# Every trade enters with a market buy and rests a protective stop (STOP_PTS below)
+# and a target limit (TARGET_PTS above) at entry. It exits at the target, at the
+# stop, or by hand (a market sell; both resting orders cancelled). The fills carry
+# the orders' Order IDs, so the engine links each exit to its order. Made up.
+
+EXIT_ACCOUNT = "SYN-EXIT-EVAL-9"
+STOP_PTS, TARGET_PTS = 4.0, 6.0
+ORDERS_HEADER = ["_timestamp", "Order ID", "Account", "Contract", "B/S", "Type", "Stop Price", "Limit Price",
+                 "Quantity", "Status", "Fill Time", "Cancelled Time"]
+
+
+def _exit_kind(n: int, manual_every: int) -> str:
+    """The n-th trade's (0-based) exit."""
+    if n % manual_every == manual_every - 1:
+        return "manual"
+    return "target" if n % 2 == 0 else "stop"
+
+
+def exits_csvs(start: date, per_day: list[int], first_id: int, manual_every: int) -> tuple[str, str]:
+    """(fills CSV, orders CSV) for per_day trades a day from `start`."""
+    fbuf, obuf = io.StringIO(), io.StringIO()
+    fw, ow = csv.writer(fbuf, lineterminator="\n"), csv.writer(obuf, lineterminator="\n")
+    fw.writerow(HEADER)
+    ow.writerow(ORDERS_HEADER)
+    fid, oid = first_id, 50000 + first_id * 4
+    utc = "%Y-%m-%d %H:%M:%S.000Z"
+    plain = "%Y-%m-%d %H:%M:%S.000"
+    for i, (day, n) in enumerate(zip(_weekdays(start, len(per_day)), per_day, strict=True)):
+        for k in range(n):
+            entry = datetime(day.year, day.month, day.day, 13, 35, tzinfo=UTC) + timedelta(minutes=30 * k)
+            out_ts = entry + timedelta(minutes=4)
+            price = 5000 + (fid % 40) * 0.25
+            stop, target = price - STOP_PTS, price + TARGET_PTS
+            kind = _exit_kind((fid - first_id) // 2, manual_every)
+            e_id, s_id, t_id, m_id = oid, oid + 1, oid + 2, oid + 3
+            oid += 4
+            exit_price = {"target": target, "stop": stop, "manual": price + (1.0 if k % 2 else -1.5)}[kind]
+            exit_id = {"target": t_id, "stop": s_id, "manual": m_id}[kind]
+
+            def order(ts, o, side, typ, stop_px, limit_px, status, filled, cancelled):
+                ow.writerow([ts.strftime(utc), o, EXIT_ACCOUNT, "MESZ6", side, typ,
+                             f"{stop_px:.2f}" if stop_px is not None else "",
+                             f"{limit_px:.2f}" if limit_px is not None else "", 1, status,
+                             filled.strftime(plain) if filled else "", cancelled.strftime(plain) if cancelled else ""])
+
+            order(entry, e_id, "Buy", "Market", None, None, "Filled", entry, None)
+            order(entry, s_id, "Sell", "Stop", stop, None, "Filled" if kind == "stop" else "Canceled",
+                  out_ts if kind == "stop" else None, None if kind == "stop" else out_ts + timedelta(milliseconds=50))
+            order(entry, t_id, "Sell", "Limit", None, target, "Filled" if kind == "target" else "Canceled",
+                  out_ts if kind == "target" else None,
+                  None if kind == "target" else out_ts + timedelta(milliseconds=50))
+            if kind == "manual":
+                order(out_ts, m_id, "Sell", "Market", None, None, "Filled", out_ts, None)
+            for action, side, px, ts, o in ((0, "Buy", price, entry, e_id), (1, "Sell", exit_price, out_ts, exit_id)):
+                fw.writerow([fid, o, 1, ts.strftime(utc), day.isoformat(), action, 1, f"{px:.2f}", "true", 1,
+                             10000 + fid, o, "", "", EXIT_ACCOUNT, f" {side}", 1, f"{px:.2f}", -2, 0, 0.25,
+                             "MESZ6", "MES", "Synthetic", 0.62])
+                fid += 1
+    return fbuf.getvalue(), obuf.getvalue()
+
+
+def exits_uploads() -> tuple[tuple[str, str], tuple[str, str]]:
+    """((fills, orders) of upload 1: 20 decisions before ADOPTED_AT, every third exit
+    by hand), ((fills, orders) of upload 2: 30 decisions after it, every fifth by hand)."""
+    first = exits_csvs(date(2026, 9, 1), decisions_per_day(20, 2), first_id=1, manual_every=3)
+    second = exits_csvs(date(2026, 9, 21), decisions_per_day(30, 2), first_id=1000, manual_every=5)
+    return first, second
+
+
 if __name__ == "__main__":
     a, b = cycle_uploads()
     (FIXTURES / "cycle-1.csv").write_text(a)
     (FIXTURES / "cycle-2.csv").write_text(b)
+    (f1, o1), (f2, o2) = exits_uploads()
+    (FIXTURES / "exits-1-fills.csv").write_text(f1)
+    (FIXTURES / "exits-1-orders.csv").write_text(o1)
+    (FIXTURES / "exits-2-fills.csv").write_text(f2)
+    (FIXTURES / "exits-2-orders.csv").write_text(o2)

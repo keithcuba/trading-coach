@@ -22,15 +22,23 @@ DIGIT_DRAFT = {**CLEAN_DRAFT, "headline": "You lost 412 dollars on trade 3; net 
 
 def clean_for(request: dict) -> dict:
     """CLEAN_DRAFT plus what level new requires: every starter rule, citing its own
-    ref, and the starter target first in next_100 (read from the request's llm_view)."""
+    ref, and the starter target first in next_100 (read from the request's llm_view);
+    and any process rule the engine offers (exit_at_plan), citing its own ref."""
     view = json.loads(request["messages"][0]["content"][0]["text"])
     draft = json.loads(json.dumps(CLEAN_DRAFT))
     draft["playbook"] = [{"rule": s["rule"], "why": "A fixed starting rule while your record grows.",
                           "based_on": [s["ref"]]} for s in view["starter"]]
+    draft["playbook"] += process_rules(view)
     if view["starter"]:
         draft["next_100"] = [{"target_id": t["ref"], "why": "Build the record first."}
                              for t in view["targets"]]
     return draft
+
+
+def process_rules(view: dict) -> list[dict]:
+    """A playbook entry for each process rule in the view (adherence, never priced)."""
+    return [{"rule": p["rule"], "why": "Let your stop or your target close each trade, as you planned it.",
+             "based_on": [p["ref"]]} for p in view.get("process", [])]
 
 
 def reply(draft: dict | None, stop_reason: str = "end_turn"):

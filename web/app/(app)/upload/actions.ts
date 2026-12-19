@@ -9,6 +9,7 @@ import { canAnalyze } from "@/lib/billing/config";
 import { isTimeZone } from "@/lib/profile";
 import {
   checkFiles,
+  checkOrdersFile,
   columnMapFits,
   parseColumnMapForm,
   parseSelection,
@@ -55,9 +56,19 @@ const ALREADY_PROCESSED = "This upload was already processed. Start a new upload
 /** A pending upload this old with no fills was abandoned (at needs_mapping or needs_accounts). */
 const STALE_PENDING_UPLOAD = "1 day";
 
+const isFile = (f: FormDataEntryValue | null): f is File => typeof f === "object" && f !== null && "arrayBuffer" in f;
+
 function filesFrom(fd: FormData): File[] | string {
-  const files = fd.getAll("files").filter((f): f is File => typeof f === "object" && f !== null && "arrayBuffer" in f);
+  const files = fd.getAll("files").filter(isFile);
   return checkFiles(files) ?? files;
+}
+
+/** The optional orders export: null when none was sent (an empty file input sends a nameless, empty part). */
+function ordersFrom(fd: FormData, nFills: number): File | null | { error: string } {
+  const f = fd.get("orders");
+  if (!isFile(f) || (f.size === 0 && !f.name)) return null;
+  const problem = checkOrdersFile(f, nFills);
+  return problem ? { error: problem } : f;
 }
 
 /** The trader's column map for a "map:<id>" selection; null for other selections, "missing" if it isn't theirs. */
@@ -73,11 +84,11 @@ function workerPlatform(sel: Selection): string {
   return sel.kind === "map" ? "mapped" : sel.kind === "parser" ? sel.name : "auto";
 }
 
-function failure(e: unknown, files: File[]): { status: "error"; message: string } {
+function failure(e: unknown, files: File[], orders: File | null): { status: "error"; message: string } {
   if (!(e instanceof WorkerError)) throw e;
   // The code and status only: details can quote the trader's files.
   console.warn(`upload: ${e.message}`);
-  return { status: "error", message: workerErrorMessage(e, files.map((f) => f.name)) };
+  return { status: "error", message: workerErrorMessage(e, files.map((f) => f.name), orders?.name) };
 }
 
 /**
@@ -88,6 +99,8 @@ export async function previewUpload(fd: FormData): Promise<PreviewState> {
   const trader = await requireTrader();
   const files = filesFrom(fd);
   if (typeof files === "string") return { status: "error", message: files };
+  const orders = ordersFrom(fd, files.length);
+  if (orders && "error" in orders) return { status: "error", message: orders.error };
   const sel = parseSelection(String(fd.get("platform") ?? ""));
   if (!sel) return { status: "error", message: "Choose a platform from the list." };
   const tz = String(fd.get("source_tz") ?? "").trim() || null;
@@ -97,9 +110,9 @@ export async function previewUpload(fd: FormData): Promise<PreviewState> {
 
   let res;
   try {
-    res = await previewFiles(files, { platform: workerPlatform(sel), sourceTz: tz, columnMap: map });
+    res = await previewFiles(files, { platform: workerPlatform(sel), sourceTz: tz, columnMap: map, orders });
   } catch (e) {
-    return failure(e, files);
+    return failure(e, files, orders);
   }
   if (res.status === "needs_mapping") {
     const rows = await getDb()
@@ -180,6 +193,8 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
   const db = getDb();
   const files = filesFrom(fd);
   if (typeof files === "string") return { status: "error", message: files };
+  const orders = ordersFrom(fd, files.length);
+  if (orders && "error" in orders) return { status: "error", message: orders.error };
   const sel = parseSelection(String(fd.get("platform") ?? ""));
   if (!sel) return { status: "error", message: BAD_FORM };
   const map = await mapFor(trader.id, sel);
@@ -226,7 +241,7 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
 
   let res;
   try {
-    res = await analyzeFiles(uploadId, files, { columnMap: map });
+    res = await analyzeFiles(uploadId, files, { columnMap: map, orders });
   } catch (e) {
     if (e instanceof WorkerError && e.code === "bad_input") {
       // The worker refused the files: the upload can't succeed (contract: the web sets failed).
@@ -234,14 +249,14 @@ export async function analyzeUpload(fd: FormData): Promise<AnalyzeState> {
         .update(uploads)
         .set({ status: "failed" })
         .where(and(eq(uploads.id, uploadId), eq(uploads.traderId, trader.id), eq(uploads.status, "pending")));
-      return failure(e, files);
+      return failure(e, files, orders);
     }
     if (e instanceof WorkerError && (e.code === "conflict" || e.code === "not_found")) {
       // 409: no longer pending; 404: gone. A retry would fail the same way, so offer none.
       console.warn(`upload: ${e.message}`);
       return { status: "error", message: ALREADY_PROCESSED };
     }
-    return { ...failure(e, files), uploadId };
+    return { ...failure(e, files, orders), uploadId };
   }
   if (res.status === "queued") return { status: "queued", reportId: res.report_id };
   if (res.status === "needs_accounts") {

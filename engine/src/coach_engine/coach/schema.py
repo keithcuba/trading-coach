@@ -16,6 +16,12 @@ What this schema enforces, and what it leaves to the checker:
   (at least 1 finding for an experienced trader when the engine has one that cost
   money, at most 3 at level new, no duplicates, the starter plan at level new),
   plus the content rules of §9.4.
+- The schema is static: the RuleSpec union offers every rule kind, the process rule
+  `exit_at_plan` included, to every report, orders or not, so the model-facing JSON
+  schema is one fixed (cacheable) document. Whether a kind may appear is the
+  checker's call: exit_at_plan without the engine offering it (EngineResult.process)
+  and citing `process.exit_at_plan` is an unknown_ref / rule_not_simulated. The
+  EngineResult itself is byte-identical without orders.
 """
 
 from __future__ import annotations
@@ -49,6 +55,9 @@ _RULE_TAIL = (rf"(?:(?:{'|'.join(_PARAM_KINDS)})\.[A-Za-z0-9_-]+"
 _SIM_ID = rf"sim\.{_RULE_TAIL}"
 # A new trader's fixed starter rule, as ids.starter_ref() builds it ("starter.max_size.1").
 _STARTER_ID = rf"starter\.{_RULE_TAIL}"
+# A process rule the engine offers (EngineResult.process), as ids.process_ref() builds it
+# ("process.exit_at_plan").
+_PROCESS_ID = rf"process\.{_RULE_TAIL}"
 
 
 def extract_refs(text: str) -> list[str]:
@@ -77,9 +86,10 @@ Headline = Annotated[str, StringConstraints(min_length=1, max_length=MAX_REF_TEX
 FindingId = Annotated[str, StringConstraints(pattern=f"^{_FIND_ID}$")]
 UnsureId = Annotated[str, StringConstraints(pattern=r"^unsure\.[1-9][0-9]*$")]
 TargetId = Annotated[str, StringConstraints(pattern=r"^target\.[A-Za-z0-9_-]+$")]
-# a finding ("find.2"), a sim ("sim.cap_per_day.2") or a starter rule
-# ("starter.cap_per_day.2"), never one of their fields
-BasedOnRef = Annotated[str, StringConstraints(pattern=rf"^(?:{_FIND_ID}|{_SIM_ID}|{_STARTER_ID})$")]
+# a finding ("find.2"), a sim ("sim.cap_per_day.2"), a starter rule
+# ("starter.cap_per_day.2") or a process rule ("process.exit_at_plan"), never one of their fields
+BasedOnRef = Annotated[str, StringConstraints(
+    pattern=rf"^(?:{_FIND_ID}|{_SIM_ID}|{_STARTER_ID}|{_PROCESS_ID})$")]
 
 
 class _Draft(BaseModel):

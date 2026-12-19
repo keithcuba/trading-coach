@@ -1,0 +1,11 @@
+{
+  "account": "Account", "symbol": "Contract", "side": "B/S", "type": "Type",
+  "stop_price": "Stop Price", "placed": "Timestamp", "status": "Status",
+  "cancelled": "Cancelled Time", "filled": "Fill Time", "order_id": "Order ID",
+  "timestamp_format": "%Y-%m-%d %H:%M:%S.%f",
+  "side_values": {"Buy": "B", "Sell": "S"},
+  "type_values": {"Market": "market", "Limit": "limit", "Stop": "stop", "StopLimit": "stop_limit",
+                  "TrailingStop": "trailing_stop"},
+  "status_values": {"Filled": "filled", "Canceled": "cancelled", "Working": "working",
+                    "Rejected": "rejected"}
+}

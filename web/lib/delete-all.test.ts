@@ -47,6 +47,7 @@ describe("delete all data", () => {
     // The seed really put a row in every table, so a 0 afterwards means something.
     for (const [table, n] of Object.entries(before)) expect(n, table).toBeGreaterThan(0);
     expect(Object.keys(before)).toContain("column_maps");
+    expect(Object.keys(before)).toContain("orders");
     const bystanderBefore = await countTraderRows(db, bystander.trader.id, bystanderReports);
 
     const users = new TestUserDirectory();

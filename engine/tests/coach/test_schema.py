@@ -273,7 +273,7 @@ def test_json_schema_is_structured_outputs_compatible():
         assert "kind" in target["required"]
         kinds.add(target["properties"]["kind"]["const"])
     assert kinds == {"cap_per_day", "daily_stop", "skip_window", "no_size_up_after_loss",
-                     "cooldown", "max_size"}
+                     "cooldown", "max_size", "exit_at_plan"}
 
 
 def test_json_schema_keeps_dropped_constraints_as_description():

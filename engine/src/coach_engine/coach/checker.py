@@ -37,6 +37,15 @@ Codes:
   rule keeps its own code. analyze() already drops all of these at level new; this
   catches a result that holds them anyway.
 - banned_rule_kind: prose naming a stop-size, target or setup rule (§4).
+- hold_time_rule: prose that proposes or implies a rule on time held ("don't take
+  trades under a minute", "hold for at least", "skip short trades"; hold_time_rule
+  in the YAML). Founder ruling: time held follows the stop loss and the profit
+  target, never a clock. Describing hold times passes ("your short hold times").
+- hold_time_skip: a sentence that prices skipping trades by how long they lasted
+  ("skipping them would have saved you ...", hold_time_skip in the YAML) while it,
+  or the sentence before it when it cites nothing itself, cites a hold-time finding
+  or segment (cut "hold": find.N / unsure.N / seg.hold.*). A short hold is a symptom
+  of exits that didn't follow the stop or target: cite its cost, point to the exit plan.
 - market_language: prose that reads as a market call or trade signal.
 - finding_not_in_engine: a finding, based_on finding or not_sure_yet item whose
   id is not one of the engine's findings / not-sure-yet segments.
@@ -109,6 +118,24 @@ summary, notes and whys are prose (every rule above applies), and:
   "deteriorated") when it is "better" (a word within three words after
   "not"/"no"/"never"/"nor"/"n't" is left alone).
 
+Process rules (EngineResult.process, "process.exit_at_plan"): a playbook rule whose
+spec is one of the engine's process rules and whose based_on cites its own process
+ref (ids.process_ref) needs no sim, like a starter rule: it is measured by adherence,
+not simulated. It is never evidence (edge_without_evidence ignores it), and:
+- process_rule_priced: a sentence about exits at the plan prices them: it cites a
+  sim's delta, or says what exiting at the stop or the target would have saved, added
+  or made ("would have saved you", "would add", "cost you {exits.manual.net}";
+  hold_time_skip.gain and process_rule.priced in the YAML). Nobody knows what a
+  manual exit would have made at the stop or the target. Checked in every prose
+  field (headline, findings, playbook whys, targets, not-sure-yet notes, the cycle
+  review): a sentence is about exits when it cites an `exits.` or `process.` ref,
+  or takes them from the sentence before (when it cites nothing itself), or names
+  the rule (process_rule.names: "stop or target", "exit ... plan"); every sentence
+  of the process rule's own why counts. Observed nets ("hand exits netted
+  {exits.manual.net}") pass. A sentence naming the stop or target next to a sim's
+  delta for another rule flags too: keep those apart.
+A process ref the engine does not list is an unknown_ref.
+
 Starter rules (level new, §9.6): a playbook rule whose spec is one of the engine's
 starter rules (EngineResult.starter) and whose based_on cites its own starter ref
 (ids.starter_ref, "starter.cap_per_day.2") needs no sim: it is a fixed default,
@@ -142,7 +169,7 @@ from coach_engine.coach.resolve import (
 )
 from coach_engine.coach.schema import REF_TOKEN, DraftReport, extract_ref_tokens
 from coach_engine.coach.starter import STARTER_METRIC, hidden_labels, shown_labels
-from coach_engine.ids import sim_ref, starter_ref
+from coach_engine.ids import process_ref, sim_ref, starter_ref
 from coach_engine.result import EngineResult, Field
 
 Code = Literal[
@@ -155,7 +182,8 @@ Code = Literal[
     "too_many_findings", "duplicate_item", "starter_rule_missing", "starter_target_missing",
     "cycle_review_missing", "cycle_review_unexpected", "comparison_not_in_engine", "comparison_missing",
     "rule_verdict_not_in_plan", "rule_verdict_missing", "noise_overclaim", "direction_contradicts",
-    "edge_without_evidence", "starter_not_in_engine",
+    "edge_without_evidence", "starter_not_in_engine", "hold_time_rule", "hold_time_skip",
+    "process_rule_priced",
 ]
 
 # words that call a change real; refused on a comparison the engine did not find beyond noise
@@ -207,6 +235,11 @@ class _Language:
     counterfactual: re.Pattern[str]  # "would have" at the end of the text before a direction word
     edge: re.Pattern[str]  # edge or leak talk, allowed only when the record backs it
     starter: re.Pattern[str]  # "starter rules", allowed only when the engine lists some
+    hold_time: re.Pattern[str]  # a rule on time held (founder ruling: never)
+    skip: re.Pattern[str]  # skipping trades ("skipping them", "without those")
+    skip_gain: re.Pattern[str]  # ... priced as a gain ("would have saved you")
+    process_names: re.Pattern[str]  # names exits at the plan / the exit_at_plan rule
+    process_priced: re.Pattern[str]  # money words on exits beyond skip_gain ("cost you {X}")
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -246,6 +279,12 @@ def _language() -> _Language:
         counterfactual=re.compile(rf"(?<!\w)(?:{'|'.join(raw['counterfactual'])})\s+$", re.IGNORECASE),
         edge=_bounded(raw["edge_language"]),
         starter=_bounded(raw["starter_language"]),
+        hold_time=_bounded(raw["hold_time_rule"]),
+        skip=_bounded(raw["hold_time_skip"]["skip"]),
+        skip_gain=_bounded(raw["hold_time_skip"]["gain"]),
+        process_names=_bounded(raw["process_rule"]["names"]),
+        process_priced=re.compile("|".join(f"(?:{x})" for x in raw["process_rule"]["priced"]),
+                                  re.IGNORECASE),
     )
 
 
@@ -335,7 +374,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             return False
         return True
 
-    def prose(path: str, text: str) -> None:
+    def prose(path: str, text: str, process: bool = False) -> None:
         for m in REF_TOKEN.finditer(text):
             ref, unsigned = m.group(1), m.group(2) is not None
             if not known(ref):
@@ -373,6 +412,12 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         for m in lang.banned_rules.finditer(plain):
             add("banned_rule_kind", path, f"{m.group(0)!r} names a stop-size, target or setup rule, "
                                           "which the coach never gives")
+        for m in lang.hold_time.finditer(plain):
+            add("hold_time_rule", path, f"{m.group(0)!r} reads as a rule on time held; how long a trade "
+                "lasts follows its stop and its target, never a clock: describe the hold times and "
+                "point to exits at the stop or the target instead")
+        hold_skip(path, text)
+        process_priced(path, text, process)
         if not evidence:
             for m in lang.edge.finditer(plain):
                 add("edge_without_evidence", path, f"{m.group(0)!r}: no finding cost money and no finding "
@@ -382,6 +427,53 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             for m in lang.starter.finditer(plain):
                 add("starter_not_in_engine", path, f"{m.group(0)!r}: this report has no starter rules; "
                     "tell the trader to trade their usual plan the same way each session instead")
+
+    def hold_skip(path: str, text: str) -> None:
+        """hold_time_skip: a sentence pricing the skip of a hold-time finding or segment.
+        A sentence that cites nothing takes the refs of the sentence before it."""
+        prev: list[str] = []
+        for sentence in _SENTENCE.findall(text):
+            refs = extract_ref_tokens(sentence) or prev
+            prev = refs
+            plain = REF_TOKEN.sub(" ", sentence)
+            hold = next((r for r in refs if hold_owner(r)), None)
+            if hold is None or not lang.skip.search(plain) or not lang.skip_gain.search(plain):
+                continue
+            add("hold_time_skip", path, f"{{{hold}}} is a hold-time group: skipping trades by how long "
+                "they lasted is a time rule in disguise; cite its cost, then point to exits at the "
+                "stop or the target")
+
+    def process_priced(path: str, text: str, whole: bool) -> None:
+        """process_rule_priced: a sentence about exits at the plan (it cites an `exits.` or
+        `process.` ref, names the rule, or is in the process rule's own why: `whole`)
+        that prices them: a sim's delta, or money words. A sentence that cites nothing
+        takes the refs of the sentence before it, as hold_skip does."""
+        prev: list[str] = []
+        for sentence in _SENTENCE.findall(text):
+            refs = extract_ref_tokens(sentence) or prev
+            prev = refs
+            plain = REF_TOKEN.sub(" ", sentence)
+            about = (whole or lang.process_names.search(plain) is not None
+                     or any(r.startswith(("exits.", "process.")) for r in refs))
+            if not about:
+                continue
+            for x in extract_ref_tokens(sentence):
+                if x.startswith("sim.") and x.endswith(".delta"):
+                    add("process_rule_priced", path, f"{{{x}}}: exits at the stop or the target are a "
+                        "process rule, measured by how often it is kept; it was never simulated, so "
+                        "don't price it with a sim")
+            gain = (lang.skip_gain.search(plain)
+                    or lang.process_priced.search(REF_TOKEN.sub(_exit_blank, sentence)))
+            if gain:
+                add("process_rule_priced", path, f"{gain.group(0)!r}: nobody knows what an exit made "
+                    "by hand would have made at the stop or the target, so say what the exit plan "
+                    "asks and how often it was kept, with observed nets only, not what it would "
+                    "have saved, added or made")
+
+    def _exit_blank(m: re.Match[str]) -> str:
+        """An `exits.`/`process.` ref becomes `{X}`, the token the ref-anchored money
+        patterns ("cost you {X}") key on; any other ref (a finding's own impact) `{}`."""
+        return "{X}" if m.group(1).startswith(("exits.", "process.")) else "{}"
 
     def money_words(path: str, before: str, after: str, ref: str, shown: str, fld: Field) -> None:
         """A usd ref and the direction its words give it, before and after: every one
@@ -402,6 +494,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
     shown = shown_labels(result.meta.level)
     strict = bool(hidden)  # level new: strong evidence only
     starters = {s.ref: s.rule for s in result.starter}
+    processes = {x.ref: x.rule for x in result.process}
     sims = {s.ref: s.confidence.label for s in result.sims}
     sim_rules = {s.ref: s.rule for s in result.sims}
     # the evidence each ref prefix belongs to: (kind, label)
@@ -410,6 +503,14 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         **{r: ("sim", lab) for r, lab in sims.items()},
         **{r: ("find", lab) for r, lab in findings.items()},
     }
+
+    # hold-time groups (cut "hold"): findings, not-sure-yet items and segments
+    hold_refs = {x.ref for x in [*result.findings, *result.not_sure_yet] if x.cut == "hold"}
+    hold_refs |= {x.ref for x in result.segments if x.cut == "hold"}
+
+    def hold_owner(ref: str) -> bool:
+        parts = ref.split(".")
+        return any(".".join(parts[:k]) in hold_refs for k in range(len(parts), 1, -1))
 
     def owner(ref: str) -> tuple[str, str, str] | None:
         """The finding, sim or segment ref belongs to (longest matching prefix)."""
@@ -509,16 +610,22 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
         p = f"playbook[{i}]"
         own = sim_ref(r.rule)
         own_starter = starter_ref(r.rule)
+        own_process = process_ref(r.rule)
         if r.rule.id in seen_rules:
             add("duplicate_item", f"{p}.rule", f"the rule {r.rule.id} is listed more than once")
         seen_rules.add(r.rule.id)
         is_starter = own_starter in starters and own_starter in r.based_on
-        engine_rule = starters[own_starter] if is_starter else sim_rules.get(own)
+        is_process = own_process in processes and own_process in r.based_on
+        engine_rule = (starters[own_starter] if is_starter else processes[own_process] if is_process
+                       else sim_rules.get(own))
+        engine_ref = own_starter if is_starter else own_process if is_process else own
         if engine_rule is not None and r.rule.model_dump(mode="json") != engine_rule.model_dump(mode="json"):
             add("rule_spec_differs", f"{p}.rule", f"the rule's spec is not the engine's "
-                f"{own_starter if is_starter else own} spec; copy that rule exactly, every field as written")
+                f"{engine_ref} spec; copy that rule exactly, every field as written")
         if is_starter:
             pass  # a fixed starter default: no sim behind it, and none needed
+        elif is_process:
+            pass  # measured by adherence, never simulated; its why is priced-checked in full below
         elif own not in sims:
             add("rule_not_simulated", f"{p}.rule", f"the rule {r.rule.id} is not one the engine simulated "
                                                     f"(no {own}); use a simulated rule's exact spec")
@@ -532,9 +639,16 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             elif strict and sims[own] not in shown:
                 add("evidence_not_strong", f"{p}.rule", f"{own}, the rule's own sim, is not strong; a "
                                                          "new trader's playbook uses strong sims only")
-        prose(f"{p}.why", r.why)
+        prose(f"{p}.why", r.why, process=is_process or own_process in processes)
         for j, ref in enumerate(r.based_on):
             bp = f"{p}.based_on[{j}]"
+            if ref.startswith("process."):
+                if ref not in processes:
+                    add("unknown_ref", bp, f"{ref} is not one of the engine's process rules")
+                elif ref != own_process:
+                    add("rule_sim_mismatch", bp, f"{ref} is a different process rule; the rule "
+                                                 f"{r.rule.id} can only cite {own_process}")
+                continue
             if ref.startswith("starter."):
                 if ref not in starters:
                     add("unknown_ref", bp, f"{ref} is not one of the engine's starter rules")
@@ -565,7 +679,7 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
             if ref.startswith("sim.") and ref != own:
                 add("rule_sim_mismatch", bp, f"{ref} is a different rule's sim; the rule {r.rule.id} "
                                              f"can only cite {own}")
-        if not is_starter and own in sims and own not in r.based_on:
+        if not is_starter and not is_process and own in sims and own not in r.based_on:
             add("rule_sim_not_cited", f"{p}.based_on", f"based_on must cite {own}, the sim of this exact rule")
 
     if starters:

@@ -8,11 +8,15 @@ only when the record backs it: the leak line needs evidence (a finding with a
 positive impact, or a finding or sim labelled "strong" or "worth_testing"); the
 "paid it cleanly" line needs a median loss within 1R and `meta.r_source` other
 than "median_loss"; the final lines are for a record with no evidence, each
-for its own case.
+for its own case. The hold-time line is for a finding whose `cut` is "hold".
 
 An execution leak, not a lack of skill (headline or finding evidence):
 
 > {find.1.label} won {find.1.win_rate} across {find.1.n} trades, against {core.win_rate} overall, and came to {find.1.net}. Skipping them would have saved you {find.1.impact|abs}. That is an execution leak, not a lack of skill: nothing here asks you to read the market better, only to stop paying for the same habit.
+
+A hold-time finding, read as an exit problem:
+
+> {find.2.label} came to {find.2.net} over {find.2.n} trades and cost you {find.2.impact|abs}. Trades that short usually mean an exit made by hand before your stop or your target, or a stop or target that ordinary noise reaches. Let your stop or your target end each trade; the hold time follows.
 
 A loss inside the plan against an execution error:
 

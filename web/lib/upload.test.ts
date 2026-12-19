@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   checkFiles,
+  checkOrdersFile,
   columnMapFits,
   parseColumnMapForm,
   parseSelection,
@@ -45,6 +46,24 @@ describe("checkFiles", () => {
   it("never puts a file name in the message (names can hold account numbers)", () => {
     const msg = checkFiles([csv("APEX-123456-07 fills.pdf")]);
     expect(msg).not.toContain("APEX");
+  });
+});
+
+describe("checkOrdersFile", () => {
+  it("accepts no orders export, or one CSV within the fills' caps", () => {
+    expect(checkOrdersFile(null, 1)).toBeNull();
+    expect(checkOrdersFile(csv("Orders.CSV", MAX_FILE_BYTES, ""), MAX_FILES - 1)).toBeNull();
+  });
+
+  it("refuses a non-CSV, empty or oversize file, and one past the file cap", () => {
+    expect(checkOrdersFile(csv("orders.xlsx"), 1)).toMatch(/isn't a \.csv file/);
+    expect(checkOrdersFile(csv("orders.csv", 0), 1)).toBe("The orders export is empty.");
+    expect(checkOrdersFile(csv("orders.csv", MAX_FILE_BYTES + 1), 1)).toBe("The orders export is larger than 20 MB.");
+    expect(checkOrdersFile(csv(), MAX_FILES)).toMatch(/at most 20 files at a time, counting the orders export/);
+  });
+
+  it("never puts the file name in the message", () => {
+    expect(checkOrdersFile(csv("APEX-123456 orders.pdf"), 1)).not.toContain("APEX");
   });
 });
 

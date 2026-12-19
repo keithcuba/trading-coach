@@ -6,11 +6,20 @@ from collections import defaultdict
 from decimal import Decimal
 
 from .classify import outcome
-from .models import AccountInfo, Decision, Trade
+from .models import AccountInfo, Decision, ExitKind, Trade
 
 
 def _avg(values: list[Decimal]) -> Decimal:
     return sum(values, Decimal(0)) / len(values)
+
+
+def decision_exit_kind(trades: list[Trade]) -> ExitKind | None:
+    """A decision's exit kind from its copies: None if any copy is unclassified, the
+    shared kind if they agree, else "mixed"."""
+    kinds = {t.exit_kind for t in trades}
+    if None in kinds or not kinds:
+        return None
+    return kinds.pop() if len(kinds) == 1 else "mixed"  # type: ignore[return-value]
 
 
 def group_decisions(
@@ -62,6 +71,7 @@ def group_decisions(
                 outcome=outcome(gross, costs, net),
                 n_in_day=0,
                 added_to_loser=any(t.added_to_loser for t in g),
+                exit_kind=decision_exit_kind(g),
             )
         )
 

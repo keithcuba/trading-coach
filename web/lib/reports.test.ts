@@ -216,5 +216,6 @@ describe("labels", () => {
     expect(legacyRuleText({ kind: "cooldown", minutes: 10 })).toContain("10 minutes");
     expect(legacyRuleText({ kind: "max_size", n: 2 })).toBe("Trade at most 2 contracts");
     expect(legacyRuleText({ kind: "no_size_up_after_loss" })).toBe("Don't size up after a loss");
+    expect(legacyRuleText({ kind: "exit_at_plan" })).toBe("Exit only at your stop or your target");
   });
 });

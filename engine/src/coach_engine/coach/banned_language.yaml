@@ -291,3 +291,71 @@ edge_language:
 starter_language:
   - "starter rules?"
   - "starter plan"
+
+# Hold-time rules (hold_time_rule). Founder ruling: how long a trade is held is
+# decided by following the stop loss and the profit target, never by a clock. So
+# the coach never proposes, implies or simulates a rule on time held ("don't take
+# trades under a minute", "hold for at least", "skip short trades"). Describing
+# hold times passes: "your short hold times", "trades under a minute netted ...",
+# "you held winners for less time than losers". A short-hold finding is a symptom
+# of exits that didn't follow the stop or the target: describe it, cite its cost,
+# and point to the exit plan. `{ref}`s are blanked before matching, so a pattern
+# may end where a number would stand ("hold for at least {x}").
+hold_time_rule:
+  # "hold for at least", "hold your trades for a minimum of", "keep them for longer than"
+  - '(?:hold|holds|holding|keep|keeps|keeping)\s+(?:(?:your|the|each|every|a|an|them|it|on|trades?|positions?|winners?|losers?)\s+){0,3}for\s+(?:at\s+least|a\s+minimum\s+of|no\s+less\s+than|longer\s+than|longer|more\s+than)'
+  # "hold at least a minute", "hold trades a minimum of {x} minutes"
+  - '(?:hold|holds|holding|keep|keeps|keeping)\s+(?:(?:your|the|each|every|a|an|them|it|on|trades?|positions?|winners?|losers?)\s+){0,3}(?:at\s+least|a\s+minimum\s+of|no\s+less\s+than|longer\s+than)\s*(?:(?:a|an|the|a\s+few|several)\s+)?(?:minutes?|mins?|seconds?|secs?|hours?)'
+  # "hold them longer", "hold your winners longer" (not "you held winners longer": past tense describes)
+  # (not "Holding losers longer than winners cost you": a gerund subject followed by a result verb describes)
+  - '(?:hold|holds|holding|keep|keeps|keeping)\s+(?:(?:your|the|each|every|them|it|trades?|positions?|winners?|losers?)\s+){1,3}longer(?!\s+than\s+(?:\w+\s+){0,3}(?:cost|costs|netted|made|lost|hurt|hurts|won|was|were|is|are|has|had)(?!\w))'
+  # "stay in each trade for at least", "let trades run for at least a minute"
+  - '(?:stay|stays|staying|remain|remains|remaining)\s+in\s+(?:(?:your|the|each|every|a|an|them|it|trades?|positions?)\s+){0,3}for\s+(?:at\s+least|a\s+minimum\s+of|no\s+less\s+than|longer\s+than|longer|more\s+than)'
+  - '(?:let|lets|letting)\s+(?:(?:your|the|each|every|them|it|trades?|positions?|winners?|losers?)\s+){1,3}(?:run|ride|breathe|play\s+out|work)\s+for\s+(?:at\s+least|a\s+minimum\s+of|no\s+less\s+than|longer\s+than|longer|more\s+than)'
+  # "minimum hold time", "a hold-time rule", "minimum holding period"
+  - 'minimum\s+(?:hold|holding)(?:[- ]?(?:times?|periods?|durations?))?'
+  - '(?:hold|holding)[- ]?(?:time|period|duration)\s+(?:rules?|minimums?|floors?|limits?|requirements?|thresholds?)'
+  - 'time[- ]based\s+(?:exits?|rules?|stops?)'
+  - 'time[- ]stops?'
+  # "avoid trades under a minute", "don't take trades shorter than", "no positions held under"
+  - '(?:avoid|avoiding|skip|skipping|stop\s+taking|don''t\s+take|do\s+not\s+take|never\s+take|cut\s+out|cutting\s+out|no|no\s+more|fewer)\s+(?:(?:any|more|your|the|these|those)\s+)?(?:trades?|positions?|scalps?|entries)\s+(?:(?:held|lasting|that\s+last|that\s+lasted|that\s+close|closed)\s+)?(?:shorter\s+than|(?:under|below|less\s+than|in\s+under|of\s+less\s+than|inside|within)(?=\s*(?:(?:a|an|the|a\s+few|several)\s+)?(?:minutes?|mins?|seconds?|secs?|hours?)(?!\w)|\s*(?:[.,;:!?)]|$)))'
+  # "skip short trades", "avoid quick holds", "stop taking fast scalps"
+  - '(?:avoid|avoiding|skip|skipping|stop\s+taking|don''t\s+take|do\s+not\s+take|never\s+take|cut\s+out|cutting\s+out|eliminate|eliminating|drop|dropping|no\s+more|fewer)\s+(?:(?:your|the|these|those|any)\s+)?(?:short|quick|fast|brief|sub[- ]?minute)(?:[- ]|\s+)(?:holds?|hold\s+times?|trades?|scalps?|positions?|ones)'
+  # "don't exit before a minute", "never close a trade in under {x} seconds"
+  - '(?:don''t|do\s+not|never|avoid)\s+(?:exit(?:ing)?|clos(?:e|ing)|get(?:ting)?\s+out|cut(?:ting)?)(?:\s+(?:a|the|your|any)?\s*(?:trades?|positions?))?\s+(?:before|until|inside|within|in\s+under|under|sooner\s+than)\s*(?:(?:a|an|the|a\s+few|several)\s+)?(?:minutes?|mins?|seconds?|secs?|hours?)'
+  # "wait at least a minute before exiting", "give each trade at least {x} minutes"
+  - 'wait(?:s|ing)?\s+(?:at\s+least\s+|a\s+minimum\s+of\s+)?(?:(?:a|an|the|a\s+few|several)\s+)?(?:minutes?|mins?|seconds?|secs?)\s+before\s+(?:you\s+)?(?:exit|exiting|close|closing|get\s+out|getting\s+out|cut|cutting)'
+  - 'give\s+(?:(?:it|them|each|every|your|the|a)\s+){0,2}(?:trades?|positions?|it|them)?\s*(?:at\s+least|a\s+minimum\s+of)'
+
+# Sentences that price skipping a hold-time segment (hold_time_skip): "skipping
+# them would have saved you ...", tied to a hold-time finding or segment. Skipping
+# trades by how long they lasted is a time rule in disguise (the trader cannot know
+# a trade will be short before it is): cite the cost, then point to the exit plan.
+hold_time_skip:
+  skip: ['skip(?:s|ped|ping)?', 'avoid(?:s|ed|ing)?', 'cut(?:ting)?\s+(?:them|these|those|it)(?:\s+out)?',
+         'cut(?:ting)?\s+out', 'sit(?:ting)?\s+(?:them|these|those)?\s*out', 'pass(?:ing)?\s+on',
+         'without\s+(?:them|these|those|these\s+trades|those\s+trades)', 'remov(?:e|ed|ing)',
+         'drop(?:ped|ping)?', 'leav(?:e|ing)\s+(?:them|these|those)\s+out', 'not\s+taking']
+  gain: ['(?:would|could|might|you''d)(?:\s+\w+){0,2}\s+(?:have\s+|''ve\s+)?(?:saved?|added?|kept|made|been|gained|spared)',
+         '(?:would|could|might|you''d)(?:\s+\w+){0,1}\s+(?:keep|save|add|gain|make)',
+         'saves?\s+you', 'adds?\s+back']
+
+# The exit_at_plan process rule and exits.* fields (process_rule_priced). Nobody knows
+# what an exit made by hand would have made at the stop or the target (the engine
+# has no price path), so no sentence that cites an `exits.` or `process.` ref, or
+# names the rule, may say what exiting at the plan would have saved, added or made.
+# names: phrases that name the rule or exits at the plan without a ref.
+# priced: money words beyond hold_time_skip.gain ("would have saved you", "you'd keep")
+# that price exits in such a sentence. Before matching, an `exits.`/`process.` ref is
+# blanked to "{X}" and any other ref to "{}", so "cost you {X}" is a cost pinned on an
+# exits amount, while "cost you {find.1.impact|abs}" (a finding's own cost, which the
+# hold-time paragraph is told to cite) is not.
+process_rule:
+  names: ['exit_at_plan',
+          'stop\s+or\s+(?:your\s+|the\s+)?(?:profit\s+)?target',
+          'exit(?:s|ed|ing)?\s+(?:\w+\s+){0,3}(?:plan|bracket)',
+          '(?:plan|bracket)\s+exits?']
+  priced: ['(?<!\w)(?:would|could|might|you''d)(?:\s+\w+){0,2}?\s+(?:have\s+)?(?:sav|add|keep|kept|mak|made|gain|earn|net|spar)\w*',
+           'cost(?:s|ing)?\s+you\s+\{X\}', 'lost\s+you\s+\{X\}',
+           'saves?\s+you', 'adds?\s+(?:back|to\s+your)', 'pays?\s+(?:you|off)',
+           '(?:more|less)\s+money', 'worth\s+\{X\}', 'left\s+(?:\w+\s+){0,3}on\s+the\s+table']

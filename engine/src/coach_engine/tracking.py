@@ -21,6 +21,11 @@ entry it drops never blocks a later one; here every real loss does).
   (segments._previous) was a loss and this one is bigger.
 - cooldown(m): it was entered 0..m minutes (inclusive) after a same-day losing exit.
 - max_size(n): its size is above n.
+- exit_at_plan: not every exit of the decision was at its stop or its target
+  (exits.py: its exit_kind is "manual" or "mixed"). A decision whose exits are
+  unclassified (no order history, or an exit fill linked to no order) is
+  "unmeasured", neither kept nor broken. A process rule: adherence is the whole
+  measure, nothing is simulated.
 
 Day rules (cap, stop, window) are judged per trading day and decision rules
 (size, cooldown) per decision:
@@ -32,8 +37,8 @@ Day rules (cap, stop, window) are judged per trading day and decision rules
 - net_kept / net_broken: for a day rule, the net of every decision on kept days /
   on broken days (a day that breaks the cap is judged as a whole); for a decision
   rule, the net of the kept / broken decisions themselves.
-- days_unmeasured / decisions_unmeasured / net_unmeasured: only a daily stop has
-  them. A day with an unmeasured decision is unmeasured unless a decision that day
+- days_unmeasured / decisions_unmeasured / net_unmeasured: only a daily stop and
+  exit_at_plan have them. A day with an unmeasured decision is unmeasured unless a decision that day
   broke the stop; it is never counted as kept, and its net goes to net_unmeasured.
 
 Target status: "too_early" under MIN_DECISIONS cycle decisions. From then on
@@ -66,6 +71,7 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 
 from coach_engine.coach.starter import STARTER_TRADES
+from coach_engine.exits import kept_at_plan
 from coach_engine.ids import safe_token
 from coach_engine.metrics import core_metrics
 from coach_engine.models import Decision
@@ -75,6 +81,7 @@ from coach_engine.simulate import (
     CapPerDay,
     Cooldown,
     DailyStop,
+    ExitAtPlan,
     MaxSize,
     NoSizeUpAfterLoss,
     Rule,
@@ -134,7 +141,7 @@ class RuleAdherence(BaseModel):
     decisions_total: int
     net_kept: Decimal
     net_broken: Decimal
-    days_unmeasured: int = 0  # daily stop only: see the module docstring
+    days_unmeasured: int = 0  # daily stop and exit_at_plan only: see the module docstring
     decisions_unmeasured: int = 0
     net_unmeasured: Decimal = ZERO
 
@@ -179,6 +186,9 @@ def _flags(rule: Rule, day: list[Decision], r_by_root: RByRoot | None) -> list[F
     if isinstance(rule, DailyStop):
         assert r_by_root is not None
         return [_stopped(d, day, -Fraction(rule.r_multiple), r_by_root) for d in day]
+    if isinstance(rule, ExitAtPlan):
+        return [("unmeasured" if (k := kept_at_plan(d)) is None else "kept" if k else "broken")
+                for d in day]
     return ["broken" if b else "kept" for b in _broken(rule, day)]
 
 
