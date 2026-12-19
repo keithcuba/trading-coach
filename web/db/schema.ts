@@ -82,6 +82,12 @@ export const traders = pgTable(
     stripeSubscriptionId: text("stripe_subscription_id"),
     /** `created` of the Stripe event that last set the plan; older events are ignored (Stripe doesn't order deliveries). */
     planUpdatedAt: timestamp("plan_updated_at", { withTimezone: true }),
+    /**
+     * The trader's latest Checkout session: reused while it is open (no second
+     * subscription from a second tab), and closed by delete-all so it can't be
+     * completed after the account is gone.
+     */
+    stripeCheckoutSessionId: text("stripe_checkout_session_id"),
   },
   (t) => [
     check(

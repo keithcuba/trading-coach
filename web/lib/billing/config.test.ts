@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { billingEnforced, canAnalyze, missingStripeVars, planFromSubscription, stripeConfig } from "./config";
+import {
+  PAST_DUE_GRACE_MS,
+  billingEnforced,
+  canAnalyze,
+  missingStripeVars,
+  planFromSubscription,
+  stripeConfig,
+  stripeWebhookConfig,
+} from "./config";
 
 const full = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_x", STRIPE_PRICE_ID: "price_x" };
 
@@ -27,6 +35,17 @@ describe("stripe config", () => {
     }
     expect(canAnalyze({ planStatus: "active" }, full)).toBe(true);
     expect(canAnalyze({ planStatus: "active" }, { NODE_ENV: "production" })).toBe(true);
+  });
+
+  it("blocks past_due at once: the grace period is a named constant, 0 for now", () => {
+    expect(PAST_DUE_GRACE_MS).toBe(0);
+    const justNow = new Date();
+    expect(canAnalyze({ planStatus: "past_due", planUpdatedAt: justNow }, full, justNow)).toBe(false);
+  });
+
+  it("the webhook needs only the API key and signing secret", () => {
+    expect(stripeWebhookConfig({ ...full, STRIPE_PRICE_ID: "" })).toEqual({ secretKey: "sk_test_x", webhookSecret: "whsec_x" });
+    expect(stripeWebhookConfig({ STRIPE_SECRET_KEY: "sk_test_x" })).toBeNull();
   });
 
   it("maps Stripe subscription statuses to plan statuses", () => {

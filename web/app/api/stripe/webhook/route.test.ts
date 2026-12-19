@@ -1,10 +1,24 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
 import { TEST_STRIPE_ENV, signed, stripeEvent } from "@/test/stripe-fixtures";
 
 const current: { db: Db | null } = { db: null };
 vi.mock("@/db", async (orig) => ({ ...(await orig<typeof import("@/db")>()), getDb: () => current.db }));
+
+// The real client (constructEvent stays real); only the API calls an orphan makes are mocked.
+const api = {
+  subscriptions: { retrieve: vi.fn(), cancel: vi.fn() },
+  customers: { del: vi.fn() },
+};
+vi.mock("@/lib/billing/stripe", async (orig) => {
+  const real = await orig<typeof import("@/lib/billing/stripe")>();
+  return {
+    getStripe: (cfg: Parameters<typeof real.getStripe>[0]) =>
+      Object.assign(Object.create(real.getStripe(cfg)), { subscriptions: api.subscriptions, customers: api.customers }),
+  };
+});
 
 const { POST } = await import("./route");
 
@@ -20,6 +34,9 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   for (const [k, v] of Object.entries(TEST_STRIPE_ENV)) vi.stubEnv(k, v);
+  api.subscriptions.retrieve.mockReset().mockResolvedValue({ status: "active" });
+  api.subscriptions.cancel.mockReset().mockResolvedValue({ status: "canceled" });
+  api.customers.del.mockReset().mockResolvedValue({ deleted: true });
   [trader] = await current.db!.insert(s.traders).values({ clerkUserId: `user_wh_${crypto.randomUUID()}` }).returning();
 });
 afterEach(() => {
@@ -84,5 +101,36 @@ describe("POST /api/stripe/webhook", () => {
     const a = signed(event("checkout.session.completed", `cus_${uid()}`, `sub_${uid()}`));
     expect((await post(a.body, a.signature)).status).toBe(503);
     expect(await planOf()).toBe("free");
+  });
+
+  it("cancels in Stripe a checkout completed by a trader who has since deleted their account, and answers handled", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const [cus, sub] = [`cus_${uid()}`, `sub_${uid()}`];
+    await current.db!.delete(s.traders).where(eq(s.traders.id, trader.id));
+    const e = event("checkout.session.completed", cus, sub);
+    (e.data.object as { metadata: Record<string, string> }).metadata.new_customer = "true";
+    const a = signed(e);
+    const res = await post(a.body, a.signature);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "orphan_canceled" });
+    expect(api.subscriptions.cancel).toHaveBeenCalledWith(sub);
+    expect(api.customers.del).toHaveBeenCalledWith(cus);
+  });
+
+  it("answers 500 (so Stripe retries) when canceling an orphan fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await current.db!.delete(s.traders).where(eq(s.traders.id, trader.id));
+    api.subscriptions.cancel.mockRejectedValueOnce(new Error("stripe down"));
+    const a = signed(event("checkout.session.completed", `cus_${uid()}`, `sub_${uid()}`));
+    expect((await post(a.body, a.signature)).status).toBe(500);
+    expect((await post(a.body, a.signature)).status).toBe(200);
+  });
+
+  it("needs only the API key and signing secret, not the price", async () => {
+    vi.stubEnv("STRIPE_PRICE_ID", "");
+    const a = signed(event("checkout.session.completed", `cus_${uid()}`, `sub_${uid()}`));
+    expect((await post(a.body, a.signature)).status).toBe(200);
+    expect(await planOf()).toBe("active");
   });
 });

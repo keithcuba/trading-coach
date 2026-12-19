@@ -7,7 +7,9 @@ export const metadata = { title: "Billing · Trading Coach" };
 const STATUS_TEXT = {
   free: "You're on the free preview. You can preview any upload; getting your report needs a subscription.",
   active: "Your subscription is active.",
-  past_due: "Your last payment didn't go through. Update your payment details to keep getting reports.",
+  // Also Stripe's "paused" (lib/billing/config.ts): word it for both.
+  past_due:
+    "Your subscription isn't being paid right now (a payment didn't go through, or it's paused). Fix it in the billing portal to keep getting reports.",
   canceled: "Your subscription has ended. Subscribe again to get new reports.",
 } as const;
 
@@ -40,7 +42,7 @@ export default async function BillingPage(props: { searchParams: Promise<{ check
       {checkout === "canceled" && status !== "active" && <p role="status">Checkout was canceled. Nothing was charged.</p>}
       <p data-testid="plan-status">{STATUS_TEXT[status]}</p>
       {status === "active" || status === "past_due" ? (
-        <BillingButton kind="portal" label={status === "active" ? "Manage subscription" : "Update payment details"} />
+        <BillingButton kind="portal" label={status === "active" ? "Manage subscription" : "Fix your subscription"} />
       ) : (
         <BillingButton kind="checkout" label="Subscribe" />
       )}

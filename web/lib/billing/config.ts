@@ -18,6 +18,15 @@ export function missingStripeVars(env: Env = process.env): string[] {
   return STRIPE_VARS.filter((k) => !env[k]);
 }
 
+/**
+ * What the webhook endpoint needs: the API key and the signing secret. Not the
+ * price, so a deployment missing only STRIPE_PRICE_ID still applies events.
+ */
+export function stripeWebhookConfig(env: Env = process.env): { secretKey: string; webhookSecret: string } | null {
+  if (!env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET) return null;
+  return { secretKey: env.STRIPE_SECRET_KEY, webhookSecret: env.STRIPE_WEBHOOK_SECRET };
+}
+
 /** The Stripe settings, or null unless all of them are set. */
 export function stripeConfig(env: Env = process.env): StripeConfig | null {
   if (missingStripeVars(env).length) return null;
@@ -34,9 +43,26 @@ export function billingEnforced(env: Env = process.env): boolean {
   return stripeConfig(env) !== null || env.NODE_ENV === "production" || env.VERCEL_ENV === "production";
 }
 
+/**
+ * How long a past_due trader keeps getting reports while Stripe retries the
+ * card, counted from the event that made them past_due. 0 = blocked at once.
+ * TODO(founder): pick a grace period (Stripe's retry schedule spans weeks).
+ */
+export const PAST_DUE_GRACE_MS = 0;
+
 /** May this trader analyze an upload (store it and get a report)? Previewing is always free. */
-export function canAnalyze(trader: { planStatus: PlanStatus }, env: Env = process.env): boolean {
-  return !billingEnforced(env) || trader.planStatus === "active";
+export function canAnalyze(
+  trader: { planStatus: PlanStatus; planUpdatedAt?: Date | null },
+  env: Env = process.env,
+  now: Date = new Date(),
+): boolean {
+  if (!billingEnforced(env) || trader.planStatus === "active") return true;
+  return (
+    trader.planStatus === "past_due" &&
+    PAST_DUE_GRACE_MS > 0 &&
+    !!trader.planUpdatedAt &&
+    now.getTime() - trader.planUpdatedAt.getTime() < PAST_DUE_GRACE_MS
+  );
 }
 
 /** A Stripe subscription status as a plan status; null = no change (first payment still in progress). */
@@ -47,7 +73,7 @@ export function planFromSubscription(status: string): PlanStatus | null {
       return "active";
     case "past_due":
     case "unpaid":
-    case "paused":
+    case "paused": // not paying, not canceled; the billing page words past_due to cover both
       return "past_due";
     case "canceled":
     case "incomplete_expired":

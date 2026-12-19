@@ -1,9 +1,10 @@
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
 import { stripeEvent } from "@/test/stripe-fixtures";
-import { handleStripeEvent } from "./webhook";
+import type { BillingCustomers } from "./customers";
+import { handleStripeEvent as handle } from "./webhook";
 
 let db: Db;
 let close: () => Promise<void>;
@@ -19,7 +20,15 @@ afterAll(async () => {
 const uid = () => crypto.randomUUID().replaceAll("-", "");
 // Fresh Stripe ids per test: customer ids are unique across traders.
 let ids: { cus: string; sub: string };
+// Stripe mocked: only orphans (deleted traders) call it.
+let billing: { [K in keyof BillingCustomers]: ReturnType<typeof vi.fn> };
+const handleStripeEvent = (d: Db, e: Parameters<typeof handle>[1]) => handle(d, e, billing as unknown as BillingCustomers);
 beforeEach(async () => {
+  billing = {
+    deleteCustomer: vi.fn().mockResolvedValue(undefined),
+    cancelSubscription: vi.fn().mockResolvedValue(undefined),
+    closeCheckoutSession: vi.fn().mockResolvedValue(undefined),
+  };
   [trader] = await db.insert(s.traders).values({ clerkUserId: `user_billing_${uid()}` }).returning();
   ids = { cus: `cus_${uid()}`, sub: `sub_${uid()}` };
 });
@@ -92,7 +101,8 @@ describe("stripe webhook events", () => {
     expect((await reload()).planStatus).toBe("active");
   });
 
-  it("ignores checkout sessions that aren't a paid subscription, unknown traders and other event types", async () => {
+  it("ignores checkout sessions that aren't a paid subscription, bad trader ids and other event types", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await handleStripeEvent(db, ev("checkout.session.completed", { object: { mode: "payment" } }))).toBe("ignored");
     expect(await handleStripeEvent(db, ev("checkout.session.completed", { object: { payment_status: "unpaid" } }))).toBe("ignored");
     expect(
@@ -100,7 +110,7 @@ describe("stripe webhook events", () => {
         db,
         ev("checkout.session.completed", { object: { client_reference_id: crypto.randomUUID(), metadata: {} } }),
       ),
-    ).toBe("ignored");
+    ).toBe("orphan_canceled"); // an id of ours with no row: see the orphan tests
     expect(
       await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: "not-a-uuid", metadata: {} } })),
     ).toBe("ignored");
@@ -109,8 +119,95 @@ describe("stripe webhook events", () => {
     expect((await reload()).planStatus).toBe("free");
   });
 
-  it("a deleted trader's events are recorded and ignored", async () => {
+  it("a deleted trader's subscription ending is recorded and ignored", async () => {
     await db.delete(s.traders).where(eq(s.traders.id, trader.id));
     expect(await handleStripeEvent(db, ev("customer.subscription.deleted"))).toBe("ignored");
+    expect(billing.cancelSubscription).not.toHaveBeenCalled();
+  });
+
+  it("customer.subscription.created follows the subscription's status too", async () => {
+    const created = { ...ev("customer.subscription.updated", { object: { status: "active" } }), type: "customer.subscription.created" };
+    expect(await handleStripeEvent(db, created as Parameters<typeof handle>[1])).toBe("processed");
+    expect((await reload()).planStatus).toBe("active");
+  });
+
+  it("at the same created second, a cancellation of the current subscription isn't undone", async () => {
+    await handleStripeEvent(db, ev("checkout.session.completed", { created: 1797900000 }));
+    await handleStripeEvent(db, ev("customer.subscription.deleted", { created: 1797950000 }));
+    expect(
+      await handleStripeEvent(db, ev("customer.subscription.updated", { created: 1797950000, object: { status: "active" } })),
+    ).toBe("ignored");
+    expect((await reload()).planStatus).toBe("canceled");
+  });
+
+  it("answers conflict (handled, no retry loop) when the customer is already stored on another trader", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    await db.insert(s.traders).values({ clerkUserId: `user_other_${uid()}`, stripeCustomerId: ids.cus });
+    expect(await handleStripeEvent(db, ev("checkout.session.completed", { object: { customer: ids.cus } }))).toBe("conflict");
+    expect((await reload()).planStatus).toBe("free");
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+  });
+});
+
+describe("stripe webhook events for a trader who deleted their account (orphans)", () => {
+  const goneTrader = async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await db.delete(s.traders).where(eq(s.traders.id, trader.id));
+  };
+  const recorded = async (id: string) =>
+    (await db.$client.query("SELECT count(*)::int AS n FROM stripe_events WHERE id = $1", [id])).rows[0].n;
+
+  it("checkout completed after the trader was deleted: cancels the subscription and deletes the customer Checkout made", async () => {
+    await goneTrader();
+    const e = ev("checkout.session.completed", { object: { metadata: { trader_id: trader.id, new_customer: "true" } } });
+    expect(await handleStripeEvent(db, e)).toBe("orphan_canceled");
+    expect(billing.cancelSubscription).toHaveBeenCalledWith(ids.sub);
+    expect(billing.deleteCustomer).toHaveBeenCalledWith(ids.cus);
+    expect(await recorded(e.id)).toBe(1);
+    // Redelivery: already handled.
+    expect(await handleStripeEvent(db, e)).toBe("duplicate");
+    expect(billing.cancelSubscription).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a customer Checkout didn't make, but still cancels the subscription", async () => {
+    await goneTrader();
+    expect(await handleStripeEvent(db, ev("checkout.session.completed"))).toBe("orphan_canceled");
+    expect(billing.cancelSubscription).toHaveBeenCalledWith(ids.sub);
+    expect(billing.deleteCustomer).not.toHaveBeenCalled();
+  });
+
+  it("an active subscription event for a deleted trader cancels it (created and updated)", async () => {
+    await goneTrader();
+    const created = {
+      ...ev("customer.subscription.updated", { object: { status: "active", metadata: { trader_id: trader.id, new_customer: "true" } } }),
+      type: "customer.subscription.created",
+    } as Parameters<typeof handle>[1];
+    expect(await handleStripeEvent(db, created)).toBe("orphan_canceled");
+    expect(billing.cancelSubscription).toHaveBeenCalledWith(ids.sub);
+    expect(billing.deleteCustomer).toHaveBeenCalledWith(ids.cus);
+    expect(await handleStripeEvent(db, ev("customer.subscription.updated", { object: { status: "active" } }))).toBe(
+      "orphan_canceled",
+    );
+  });
+
+  it("if Stripe fails, nothing is recorded, so Stripe's retry cancels it", async () => {
+    await goneTrader();
+    billing.cancelSubscription.mockRejectedValueOnce(new Error("stripe down"));
+    const e = ev("checkout.session.completed");
+    await expect(handleStripeEvent(db, e)).rejects.toThrow("stripe down");
+    expect(await recorded(e.id)).toBe(0);
+    expect(await handleStripeEvent(db, e)).toBe("orphan_canceled");
+  });
+
+  it("events naming no trader id of ours stay ignored, with no Stripe calls", async () => {
+    await goneTrader();
+    expect(
+      await handleStripeEvent(db, ev("checkout.session.completed", { object: { client_reference_id: null, metadata: {} } })),
+    ).toBe("ignored");
+    expect(
+      await handleStripeEvent(db, ev("customer.subscription.updated", { object: { status: "active", metadata: {} } })),
+    ).toBe("ignored");
+    expect(billing.cancelSubscription).not.toHaveBeenCalled();
   });
 });

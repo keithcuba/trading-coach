@@ -12,7 +12,15 @@
  * Ordering: Stripe doesn't deliver in order, so an event created before the
  * one that last set the plan (traders.plan_updated_at) is ignored, and an
  * event about a subscription other than the trader's current one can only
- * replace it by activating.
+ * replace it by activating. At the same `created` second (Stripe often stamps
+ * related events alike), a cancellation of the current subscription wins.
+ *
+ * Orphans: an activating event naming one of our trader ids (server-set
+ * metadata) for which no trader row exists means the trader deleted their
+ * account before the webhook arrived (or completed an open Checkout after).
+ * The subscription is canceled in Stripe at once, and the customer deleted if
+ * Checkout made it for that session, inside the transaction: if Stripe fails,
+ * nothing is recorded and Stripe's retry tries again.
  */
 import { eq } from "drizzle-orm";
 import type Stripe from "stripe";
@@ -21,8 +29,10 @@ import type { Db } from "@/db";
 import type { PlanStatus } from "@/db/enums";
 import { stripeEvents, traders, type Trader } from "@/db/schema";
 import { planFromSubscription } from "./config";
+import { NEW_CUSTOMER_KEY, type BillingCustomers } from "./customers";
 
-export type WebhookOutcome = "processed" | "duplicate" | "ignored";
+/** orphan_canceled: billing ended for a deleted trader. conflict: customer already on another trader (logged). */
+export type WebhookOutcome = "processed" | "duplicate" | "ignored" | "orphan_canceled" | "conflict";
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 const idOf = (v: string | { id: string } | null | undefined): string | null =>
@@ -30,7 +40,7 @@ const idOf = (v: string | { id: string } | null | undefined): string | null =>
 const traderIdFrom = (...vals: (string | null | undefined)[]): string | null =>
   vals.find((v) => v && z.uuid().safeParse(v).success) ?? null;
 
-export async function handleStripeEvent(db: Db, event: Stripe.Event): Promise<WebhookOutcome> {
+export async function handleStripeEvent(db: Db, event: Stripe.Event, billing: BillingCustomers): Promise<WebhookOutcome> {
   return db.transaction(async (tx) => {
     const [fresh] = await tx
       .insert(stripeEvents)
@@ -41,12 +51,12 @@ export async function handleStripeEvent(db: Db, event: Stripe.Event): Promise<We
     const at = new Date(event.created * 1000);
     switch (event.type) {
       case "checkout.session.completed":
-        return applyCheckout(tx, event.data.object, at);
+        return applyCheckout(tx, billing, event.data.object, at);
       case "customer.subscription.created":
       case "customer.subscription.updated":
-        return applySubscription(tx, event.data.object, at, false);
+        return applySubscription(tx, billing, event.data.object, at, false);
       case "customer.subscription.deleted":
-        return applySubscription(tx, event.data.object, at, true);
+        return applySubscription(tx, billing, event.data.object, at, true);
       default:
         return "ignored";
     }
@@ -66,44 +76,104 @@ async function traderByCustomer(tx: Tx, customerId: string | null): Promise<Trad
   return t;
 }
 
+const isUniqueViolation = (e: unknown): boolean => {
+  const err = e as { code?: string; cause?: { code?: string } };
+  return err?.code === "23505" || err?.cause?.code === "23505";
+};
+
 async function setPlan(
   tx: Tx,
   trader: Trader,
   at: Date,
   plan: { status: PlanStatus; customerId: string; subscriptionId: string },
 ): Promise<WebhookOutcome> {
-  if (trader.planUpdatedAt && at < trader.planUpdatedAt) return "ignored";
-  if (trader.stripeSubscriptionId && trader.stripeSubscriptionId !== plan.subscriptionId && plan.status !== "active") {
+  const last = trader.planUpdatedAt;
+  if (last && at < last) return "ignored";
+  const sameSubscription = trader.stripeSubscriptionId === plan.subscriptionId;
+  if (trader.stripeSubscriptionId && !sameSubscription && plan.status !== "active") return "ignored";
+  // Same second as the last applied event: an end of the current subscription stands.
+  if (last && at.getTime() === last.getTime() && sameSubscription && trader.planStatus === "canceled" && plan.status !== "canceled") {
     return "ignored";
   }
-  await tx
-    .update(traders)
-    .set({
-      planStatus: plan.status,
-      stripeCustomerId: plan.customerId,
-      stripeSubscriptionId: plan.subscriptionId,
-      planUpdatedAt: at,
-    })
-    .where(eq(traders.id, trader.id));
+  try {
+    // A savepoint, so a unique conflict doesn't abort the event's transaction.
+    await tx.transaction((sp) =>
+      sp
+        .update(traders)
+        .set({
+          planStatus: plan.status,
+          stripeCustomerId: plan.customerId,
+          stripeSubscriptionId: plan.subscriptionId,
+          planUpdatedAt: at,
+        })
+        .where(eq(traders.id, trader.id)),
+    );
+  } catch (e) {
+    if (!isUniqueViolation(e)) throw e;
+    // The customer is stored on another trader. Can't happen with ids we set;
+    // retrying won't change it, so answer handled and leave it to an operator.
+    console.error(`stripe webhook: customer ${plan.customerId} already belongs to another trader; not applied to ${trader.id}`);
+    return "conflict";
+  }
   return "processed";
 }
 
-async function applyCheckout(tx: Tx, session: Stripe.Checkout.Session, at: Date): Promise<WebhookOutcome> {
+/** End billing for a trader id that no longer has a row (see the header). */
+async function endOrphan(
+  billing: BillingCustomers,
+  traderId: string,
+  ids: { customerId: string; subscriptionId: string; newCustomer: boolean },
+): Promise<WebhookOutcome> {
+  console.warn(`stripe webhook: trader ${traderId} no longer exists; canceling subscription ${ids.subscriptionId}`);
+  await billing.cancelSubscription(ids.subscriptionId);
+  if (ids.newCustomer) await billing.deleteCustomer(ids.customerId);
+  return "orphan_canceled";
+}
+
+async function applyCheckout(
+  tx: Tx,
+  billing: BillingCustomers,
+  session: Stripe.Checkout.Session,
+  at: Date,
+): Promise<WebhookOutcome> {
   if (session.mode !== "subscription" || session.status !== "complete") return "ignored";
   if (session.payment_status !== "paid" && session.payment_status !== "no_payment_required") return "ignored";
   const customerId = idOf(session.customer);
   const subscriptionId = idOf(session.subscription);
   if (!customerId || !subscriptionId) return "ignored";
-  const trader = await traderById(tx, traderIdFrom(session.client_reference_id, session.metadata?.trader_id));
-  if (!trader) return "ignored";
+  const traderId = traderIdFrom(session.client_reference_id, session.metadata?.trader_id);
+  const trader = await traderById(tx, traderId);
+  if (!trader) {
+    if (!traderId) return "ignored";
+    return endOrphan(billing, traderId, {
+      customerId,
+      subscriptionId,
+      newCustomer: session.metadata?.[NEW_CUSTOMER_KEY] === "true",
+    });
+  }
   return setPlan(tx, trader, at, { status: "active", customerId, subscriptionId });
 }
 
-async function applySubscription(tx: Tx, sub: Stripe.Subscription, at: Date, deleted: boolean): Promise<WebhookOutcome> {
+async function applySubscription(
+  tx: Tx,
+  billing: BillingCustomers,
+  sub: Stripe.Subscription,
+  at: Date,
+  deleted: boolean,
+): Promise<WebhookOutcome> {
   const status = deleted ? "canceled" : planFromSubscription(sub.status);
   const customerId = idOf(sub.customer);
   if (!status || !customerId) return "ignored";
-  const trader = (await traderByCustomer(tx, customerId)) ?? (await traderById(tx, traderIdFrom(sub.metadata?.trader_id)));
-  if (!trader) return "ignored";
+  const traderId = traderIdFrom(sub.metadata?.trader_id);
+  const trader = (await traderByCustomer(tx, customerId)) ?? (await traderById(tx, traderId));
+  if (!trader) {
+    // Still billing (active, or past_due and being retried) with no trader to bill.
+    if (!traderId || status === "canceled") return "ignored";
+    return endOrphan(billing, traderId, {
+      customerId,
+      subscriptionId: sub.id,
+      newCustomer: sub.metadata?.[NEW_CUSTOMER_KEY] === "true",
+    });
+  }
   return setPlan(tx, trader, at, { status, customerId, subscriptionId: sub.id });
 }

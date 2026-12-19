@@ -33,7 +33,10 @@ DATABASE_URL=... pnpm db:migrate
   processed event ids are kept in `stripe_events`, so redeliveries are no-ops, and events older than the
   last one applied are ignored. Previewing an upload is free; `analyzeUpload` needs `plan_status = active`
   whenever Stripe is configured, and always in production. Without the Stripe env vars the billing page
-  shows a "not configured" state. Delete-all deletes the trader's Stripe customer first (which cancels the
-  subscription). Tests sign the Stripe CLI-shaped events in `test/fixtures/stripe` with a test secret.
+  shows a "not configured" state. Delete-all ends billing first: it closes the trader's last Checkout
+  session (expired if open) and deletes their Stripe customer (which cancels the subscription); it refuses
+  if the trader has Stripe state but Stripe isn't configured. A Checkout that completes for a deleted
+  trader anyway is canceled by the webhook. past_due blocks reports at once (`PAST_DUE_GRACE_MS` = 0,
+  founder decision pending). Tests sign the Stripe CLI-shaped events in `test/fixtures/stripe` with a test secret.
 - **e2e**: `e2e/serve.ts` starts the real Python worker (`uv run uvicorn` in `../worker`, no job poller) on
   the throwaway database before `next dev`. Set `E2E_WORKER_URL` to use one you started yourself.

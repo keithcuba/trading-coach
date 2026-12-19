@@ -144,6 +144,7 @@ describe("schema", () => {
       "plan_status",
       "stripe_customer_id",
       "stripe_subscription_id",
+      "stripe_checkout_session_id",
       "plan_updated_at",
     ],
     accounts: ["id", "trader_id", "external_name", "kind", "commission_per_side", "drawdown_limit", "drawdown_type"],
