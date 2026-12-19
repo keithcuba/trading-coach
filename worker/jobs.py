@@ -72,7 +72,7 @@ from coach_engine.cycle import cycle_review_result, progress, progress_view
 from coach_engine.ingest import dedupe
 from coach_engine.models import AccountInfo, Fill
 from coach_engine.result import EngineResult, PrivacyError, WarningItem, analyze
-from coach_engine.tracking import CYCLE_LEN, Plan
+from coach_engine.tracking import CYCLE_LEN, Plan, Tracking
 
 from crypto import Envelope, EnvelopeError, default_envelope
 from db import connect, dsn
@@ -361,6 +361,10 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
     stop_pts, level = trader  # level NULL -> None: the engine decides from the record size
     env = envelope or default_envelope()
 
+    # The moment the fills are read: progress computed from this snapshot never
+    # overwrites progress from a later one (two report jobs for one trader may finish
+    # out of order).
+    as_of = conn.execute("SELECT clock_timestamp()").fetchone()[0]
     fills, warnings = _load_fills(conn, trader_id, upload_id, env)
     if not fills:
         raise JobError("no fills for this trader", code="no_fills")
@@ -379,12 +383,7 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
         _finish(conn, job)  # lease-guarded: LeaseLost rolls the report write back too
         _store(conn, report_id, trader_id, sealed)
         if plan is not None and tracked is not None:
-            plan_row, _ = plan
-            conn.execute("UPDATE plans SET progress_enc = %s, progress_at = now() WHERE id = %s AND trader_id = %s",
-                         (env.seal(progress_view(tracked).model_dump_json().encode(), "plans", trader_id),
-                          plan_row.id, trader_id))
-            if tracked.n_so_far >= CYCLE_LEN and plan_row.cycle_report_id is None:
-                _start_cycle_review(conn, trader_id, plan_row.id)
+            _store_progress(conn, trader_id, plan[0].id, tracked, as_of, env)
     log.info("job %s: report %s", job.id, sealed[0])
 
 
@@ -410,6 +409,44 @@ def _plan(conn: psycopg.Connection, trader_id: str, env: Envelope,
     body.pop("rule_texts", None)  # the web's display sentences; not part of the engine's Plan
     plan = Plan.model_validate({**body, "adopted_at": adopted_at})
     return PlanRow(str(pid), cycle_no, source and str(source), cycle_report and str(cycle_report)), plan
+
+
+def _store_progress(conn: psycopg.Connection, trader_id: str, plan_id: str, tracked: Tracking,
+                    as_of: Any, env: Envelope) -> None:
+    """Inside the report job's finishing transaction: store the cycle's progress and, at
+    100 decisions, make sure the cycle review is queued. The plan row is locked and
+    re-read, so a plan replaced (confirmed re-adopt) while the model was writing gets
+    nothing: its progress and review would belong to a cycle the trader left."""
+    current = conn.execute("SELECT id, cycle_report_id FROM plans WHERE trader_id = %s"
+                           " ORDER BY cycle_no DESC LIMIT 1 FOR UPDATE", (trader_id,)).fetchone()
+    if current is None or str(current[0]) != plan_id:
+        log.info("plan %s is no longer current: progress not stored", plan_id)
+        return
+    conn.execute("UPDATE plans SET progress_enc = %s, progress_at = %s WHERE id = %s AND trader_id = %s"
+                 " AND (progress_at IS NULL OR progress_at < %s)",
+                 (env.seal(progress_view(tracked).model_dump_json().encode(), "plans", trader_id),
+                  as_of, plan_id, trader_id, as_of))
+    if tracked.n_so_far < CYCLE_LEN:
+        return
+    cycle_report_id = current[1]
+    if cycle_report_id is None:
+        _start_cycle_review(conn, trader_id, plan_id)
+    else:
+        _retry_cycle_review(conn, trader_id, plan_id, str(cycle_report_id))
+
+
+def _retry_cycle_review(conn: psycopg.Connection, trader_id: str, plan_id: str, report_id: str) -> None:
+    """A cycle review that failed (its job out of attempts) is queued again by the next
+    upload: the report goes back to pending under a guarded UPDATE, so of two report
+    jobs racing here only the one that flips it queues a job (READ COMMITTED re-checks
+    status = 'failed' after the first commits)."""
+    reset = conn.execute(
+        """UPDATE reports SET status = 'pending', report_enc = NULL, engine_result_enc = NULL
+           WHERE id = %s AND trader_id = %s AND kind = 'cycle' AND status = 'failed'
+             AND id = (SELECT cycle_report_id FROM plans WHERE id = %s AND trader_id = %s)
+           RETURNING id""", (report_id, trader_id, plan_id, trader_id)).fetchone()
+    if reset is not None:
+        enqueue(conn, trader_id, "cycle_review", {"report_id": report_id, "plan_id": plan_id})
 
 
 def _start_cycle_review(conn: psycopg.Connection, trader_id: str, plan_id: str) -> None:

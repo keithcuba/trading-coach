@@ -10,7 +10,9 @@ from test_result import ACCT, infos, make_fills
 from test_tracking import days_of
 
 from coach_engine.cycle import (
+    MIN_DAYS,
     CycleResult,
+    _compare_one,
     compare,
     cycle_review_result,
     decisions,
@@ -20,7 +22,12 @@ from coach_engine.cycle import (
 from coach_engine.ids import FIELD_ID
 from coach_engine.result import analyze
 from coach_engine.simulate import CapPerDay, MaxSize
-from coach_engine.stats import FAMILY_ALPHA, WORTH_ALPHA, bootstrap_diff_ci
+from coach_engine.stats import (
+    FAMILY_ALPHA,
+    WORTH_ALPHA,
+    block_bootstrap_diff_ci,
+    bootstrap_diff_ci,
+)
 from coach_engine.timeutil import ET
 from coach_engine.tracking import Plan, PlanTarget, track
 
@@ -82,9 +89,17 @@ def test_alpha_rule_is_task_9s_split_across_comparisons():
     assert n == 4  # expectancy, win rate, trades per day, the cap's adherence
     e = next(c for c in out if c.key == "expectancy")
     assert e.n_tested == n
-    lo, hi = bootstrap_diff_ci([d.net_usd for d in cycle], [d.net_usd for d in before], FAMILY_ALPHA / n)
+
+    def by_day(ds):  # the trading days' nets, in order: the bootstrap's blocks
+        days: dict = {}
+        for d in sorted(ds, key=lambda d: (d.entry_ts, d.id)):
+            days.setdefault(d.trading_day, []).append(d.net_usd)
+        return list(days.values())
+
+    assert (e.days_before, e.days_after) == (len(by_day(before)), len(by_day(cycle)))
+    lo, hi = block_bootstrap_diff_ci(by_day(cycle), by_day(before), FAMILY_ALPHA / n)
     assert (e.ci_low, e.ci_high) == (lo, hi)
-    w_lo, w_hi = bootstrap_diff_ci([d.net_usd for d in cycle], [d.net_usd for d in before], WORTH_ALPHA / n)
+    w_lo, w_hi = block_bootstrap_diff_ci(by_day(cycle), by_day(before), WORTH_ALPHA / n)
     excl = lambda a, b: a > 0 or b < 0
     expected = ("beyond_noise" if excl(lo, hi) else "suggestive" if excl(w_lo, w_hi) else "within_noise")
     assert e.verdict == expected
@@ -141,8 +156,11 @@ def test_cycle_review_result_registers_tracking_and_comparisons():
     assert fields["track.rule.1.days_kept"].value == 50
     assert fields["cycle.cmp.expectancy.verdict"].kind == "text"
     assert fields["cycle.cmp.rule_1.after"].kind == "pct"
-    # the 100 decisions before adoption span 34 days (the first one partly)
-    assert fields["cycle.cmp.trades_per_day.before"].value == D(100) / D(34)
+    # the 100 decisions before adoption span 34 days, the first one partly: that edge
+    # day (1 of its 3 trades in the window) is left out of trades per day
+    assert fields["cycle.cmp.trades_per_day.before"].value == D(3)
+    assert fields["cycle.cmp.trades_per_day.n_before"].value == 33
+    assert fields["cycle.cmp.expectancy.days_before"].value == 34
     assert fields["cycle.cmp.trades_per_day.after"].value == D(2)
     assert fields["cycle.no"].value == 1
     new = set(fields) - set(base.registry.fields)
@@ -187,3 +205,44 @@ def test_progress_view_is_display_strings_from_tracking():
     assert view.cycle_complete is False
     full = progress_view(track(days_of([[50, -20]] * 50), plan))
     assert full.cycle_complete is True and full.n_so_far == "100"
+
+
+def test_adherence_resamples_whole_days_so_clustered_flags_are_not_beyond_noise():
+    """A rule is kept or broken for a whole day at once (here 4 decisions a day share
+    one flag). Resampling decisions as if independent counts each day 4 times and
+    calls the change beyond noise; resampling days does not."""
+    one = lambda kept: [D(int(kept))] * 4
+    before = [one(k < 15) for k in range(30)]  # kept on 15 of 30 days: 50%
+    after = [one(k < 23) for k in range(30)]  # 23 of 30: 76.7%
+    n = 5
+    flat = lambda days: [x * 100 for g in days for x in g]
+    i_lo, _ = bootstrap_diff_ci(flat(after), flat(before), FAMILY_ALPHA / n)
+    assert i_lo > 0  # the old, decision-level bootstrap: "beyond_noise"
+    c = _compare_one("rule_1", "rule_kept", before, after, n)
+    assert (c.n_before, c.n_after, c.days_before, c.days_after) == (120, 120, 30, 30)
+    assert c.direction == "better"
+    assert c.ci_low <= 0 < c.ci_high
+    assert c.verdict != "beyond_noise"
+
+
+def test_too_few_days_is_too_early_whatever_the_decision_count():
+    days = lambda k, v: [[D(v)] * 10 for _ in range(k)]
+    c = _compare_one("expectancy", "expectancy", days(MIN_DAYS - 1, -5), days(30, 5), 3)
+    assert c.n_before == 10 * (MIN_DAYS - 1) and c.verdict == "too_early"
+
+
+def test_trades_per_day_leaves_out_partial_edge_days_given_the_whole_record():
+    # 4 a day before and after; adoption falls mid-day, so the last before day and the
+    # first cycle day each hold part of a day
+    ds = days_of([[10, -5, 10, -5]] * 30, start=date(2025, 9, 1))
+    mid = ds[-2].entry_ts  # the last day's 3rd decision
+    plan = Plan(rules=[], targets=[], adopted_at=mid)
+    tail = [d.model_copy(update={"id": f"A{k}"}) for k, d in
+            enumerate(days_of([[10, -5, 10, -5]] * 30, start=date(2025, 11, 3)))]
+    full = ds + tail
+    before, cycle = split_at_adoption(full, plan)
+    plain = {c.key: c for c in compare(before, cycle, plan)}["trades_per_day"]
+    assert plain.before < 4 and plain.after < 4  # edges pull it down
+    edged = {c.key: c for c in compare(before, cycle, plan, full=full)}["trades_per_day"]
+    assert (edged.before, edged.after) == (D(4), D(4))
+    assert edged.verdict == "within_noise"

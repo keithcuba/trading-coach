@@ -155,7 +155,9 @@ the stale-lease sweep.
 
 ### `plans` (R, W progress and cycle review)
 
-The web writes plans when the trader adopts rules on a report (`web/lib/plans.ts`). One row per
+The web writes plans when the trader adopts rules on a report (`web/lib/plans.ts`). Migration
+`0001_plan_storage` adds `plan_enc NOT NULL` without a default and drops the old `rules`/`targets`
+columns without moving them: it assumes no environment holds `plans` rows yet (true pre-launch). One row per
 cycle; the current plan is the trader's highest `cycle_no`. Re-adopting inserts the next cycle,
 and only after the trader confirms. The worker reads the current plan in every `report` job and
 writes the three columns at the end of the table below.
@@ -166,9 +168,9 @@ writes the three columns at the end of the table below.
 | `plan_enc`         | Envelope of `{"rules": [RuleSpec…], "targets": [{"metric_id", "target"}…], "rule_texts": [string\|null…]}`, context `plans:<trader_id>`. `rule_texts` (optional) is the engine's sentence for each rule (the report's playbook `rule_text`), same order, for the dashboard only; the worker drops it before validating. Rules are engine RuleSpec JSON exactly as the report's playbook wrote them (computed `id` included); `target` is a decimal string copied from the report's EngineResult (`target.<metric_id>.target`). Together with `adopted_at` this is `coach_engine.tracking.Plan`. |
 | `source_report_id` | The report the rules were adopted from; NULL once it is deleted.            |
 | `adopted_at`       | The cycle starts at the first decision entered at or after it.              |
-| `progress_enc`     | W. Envelope of the current cycle's progress, `coach_engine.cycle.ProgressView` JSON (display strings only: the web formats nothing), context `plans:<trader_id>`. Rewritten by every `report` job of a trader with a plan, in the job's finishing transaction. NULL until then. |
-| `progress_at`      | W. When `progress_enc` was written.                                         |
-| `cycle_report_id`  | W. The plan's cycle review report (unique). Set once, by the `report` job that finds the cycle at 100 decisions, in the same transaction that creates the `cycle` report (status `pending`) and queues its `cycle_review` job: the guarded `UPDATE … WHERE cycle_report_id IS NULL` makes the review run once per plan. |
+| `progress_enc`     | W. Envelope of the current cycle's progress, `coach_engine.cycle.ProgressView` JSON (display strings only: the web formats nothing), context `plans:<trader_id>`. Rewritten by every `report` job of a trader with a plan, in the job's finishing transaction, which locks the trader's current plan row (`FOR UPDATE`) and re-reads it: a plan replaced by a confirmed re-adopt while the job ran gets nothing. NULL until then. |
+| `progress_at`      | W. When the fills behind `progress_enc` were read (not when it was written). A job only overwrites progress read earlier than its own snapshot, so two report jobs finishing out of order keep the newer one. |
+| `cycle_report_id`  | W. The plan's cycle review report (unique). Set once, by the `report` job that finds the cycle at 100 decisions, in the same transaction that creates the `cycle` report (status `pending`) and queues its `cycle_review` job: the guarded `UPDATE … WHERE cycle_report_id IS NULL` makes the review run once per plan. If that report is `failed` (its job out of attempts), the next `report` job that finds the cycle complete sets it back to `pending` (clearing `report_enc`, `engine_result_enc`) and queues a new `cycle_review` job for the same report, under a guarded `UPDATE … WHERE status = 'failed'`: one retry per failure, and the dashboard link stays the same. |
 
 ### `share_links`, `column_maps` (—)
 
@@ -184,8 +186,8 @@ is shown once and never stored.
    `plan_id`, which must belong to the job's trader (else `plan_not_found`, permanent).
 2. Runs `coach_engine.cycle.cycle_review_result`: `analyze()` over the whole history plus the
    cycle's tracking (`track.*` fields) and the before-vs-after comparisons (`cycle.cmp.*`: the
-   cycle against the 100 decisions just before `adopted_at`, bootstrap CI with Task 9's alpha
-   rule split across the comparisons). The result's JSON has a `cycle` section.
+   cycle against the 100 decisions just before `adopted_at`, a bootstrap CI that resamples whole
+   trading days, with Task 9's alpha rule split across the comparisons). The result's JSON has a `cycle` section.
 3. Calls the writer with `previous` = the plan's `source_report_id` report if ready (else the
    trader's latest ready report). A cycle result is written as a cycle review: the reply schema
    adds `cycle_review` (summary, one note per comparison, keep or drop per plan rule) and the

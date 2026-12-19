@@ -2,7 +2,7 @@ import Link from "next/link";
 import { getDb } from "@/db";
 import { requireTrader } from "@/lib/auth";
 import { keyWrapperFromEnv } from "@/lib/crypto";
-import { activePlan, type PlanProgress } from "@/lib/plans";
+import { activePlan, pastCycleReviews, type PlanProgress } from "@/lib/plans";
 import { STATUS_TEXT, legacyRuleText, targetLabel } from "@/lib/report-labels";
 
 export const metadata = { title: "Dashboard · Trading Coach" };
@@ -68,7 +68,9 @@ function Progress({ progress }: { progress: PlanProgress }) {
 
 export default async function DashboardPage() {
   const trader = await requireTrader();
-  const plan = await activePlan(getDb(), keyWrapperFromEnv(), trader.id);
+  const db = getDb();
+  const plan = await activePlan(db, keyWrapperFromEnv(), trader.id);
+  const past = plan ? await pastCycleReviews(db, trader.id, plan.cycleNo) : [];
 
   return (
     <main>
@@ -114,6 +116,18 @@ export default async function DashboardPage() {
             <p>
               <Link href={`/reports/${plan.cycleReportId}`}>Read your cycle {plan.cycleNo} review</Link>
             </p>
+          )}
+          {past.length > 0 && (
+            <>
+              <h2>Earlier cycles</h2>
+              <ul aria-label="Earlier cycle reviews">
+                {past.map((p) => (
+                  <li key={p.reportId}>
+                    <Link href={`/reports/${p.reportId}`}>Cycle {p.cycleNo} review</Link>
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </section>
       )}

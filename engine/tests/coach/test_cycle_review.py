@@ -195,3 +195,37 @@ def test_a_held_cycle_review_when_the_model_writes_digits(cyc):
     client = FakeClient([_reply(json.dumps(bad))] * 3)
     rep = write_report(cyc, client=client)
     assert type(rep).__name__ == "HeldReport"
+
+
+def test_the_summary_cannot_call_a_change_within_noise_real(cyc):
+    weak = next(c for c in cyc.cycle.comparisons if c.verdict != "beyond_noise")
+    strong = next(c for c in cyc.cycle.comparisons if c.verdict == "beyond_noise")
+    bad = f"Your {weak.key} moved to {{{weak.ref}.after}}, a significant change."
+    vs = codes(check(cycle_draft(cyc, summary=bad), cyc))
+    assert ("noise_overclaim", "cycle_review.summary") in vs
+    # a sentence about a change that is beyond noise may say so; an uncited sentence is left alone
+    ok = f"Your {strong.key} moved to {{{strong.ref}.after}}, a real change. Keep going, really."
+    assert ("noise_overclaim", "cycle_review.summary") not in codes(check(cycle_draft(cyc, summary=ok), cyc))
+
+
+def test_a_note_cannot_contradict_the_engines_direction(cyc):
+    sec = cycle_section(cyc)
+    changes = [dict(c) for c in sec["changes"]]
+    by_dir = {c.direction: i for i, c in enumerate(cyc.cycle.comparisons)}
+    assert "better" in by_dir, [c.direction for c in cyc.cycle.comparisons]
+    i = by_dir["better"]
+    changes[i]["note"] = "This got worse over the cycle."
+    vs = codes(check(cycle_draft(cyc, changes=changes), cyc))
+    assert ("direction_contradicts", f"cycle_review.changes[{i}].note") in vs
+    changes[i]["note"] = "This did not get worse; it improved."
+    assert ("direction_contradicts", f"cycle_review.changes[{i}].note") not in codes(
+        check(cycle_draft(cyc, changes=changes), cyc))
+
+
+def test_clear_and_confirmed_are_ordinary_words(cyc):
+    sec = cycle_section(cyc)
+    weak = next(i for i, c in enumerate(cyc.cycle.comparisons) if c.verdict != "beyond_noise")
+    changes = [dict(c) for c in sec["changes"]]
+    changes[weak]["note"] = "Not a clear picture yet; the sim confirmed the cap's cost."
+    assert ("noise_overclaim", f"cycle_review.changes[{weak}].note") not in codes(
+        check(cycle_draft(cyc, changes=changes), cyc))

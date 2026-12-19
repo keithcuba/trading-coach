@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
+
+import psycopg
 import pytest
 from coach_engine.coach.resolve import ResolvedCycleReport, load_resolved
 from coach_engine.cycle import ProgressView
@@ -208,3 +212,130 @@ def test_progress_is_encrypted(dsn, conn, first_upload):
         _env().open(progress_enc, "reports", tid)  # bound to plans:<trader_id>
 
 
+
+class _Down:
+    """A model client that always fails (deterministic: the job fails at once)."""
+
+    def __init__(self):
+        self.messages = self
+
+    def stream(self, **kwargs):
+        raise RuntimeError("model down")
+
+
+def test_a_failed_cycle_review_is_requeued_by_the_next_upload_exactly_once(dsn, conn, first_upload):
+    tid, pid, _ = first_upload
+    _, b = cycle_uploads()
+    _upload(conn, tid, b, "cycle-2.csv")
+    jobs.run_one(dsn, client=StubWriter())  # the report job; it queues the review
+    jobs.run_one(dsn, client=_Down())  # the review fails for good
+    (cid, status), = _cycle_reports(conn, tid)
+    assert status == "failed"
+    assert conn.execute("SELECT status FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == "failed"
+
+    # the next upload re-queues it: same cycle report (the dashboard link stays), one new job
+    _upload(conn, tid, b, "cycle-2-again.csv")
+    stub = StubWriter()
+    ran = _drain(dsn, stub)
+    assert [k for (k,) in conn.execute("SELECT kind FROM jobs WHERE id = ANY(%s) ORDER BY id", (ran,))] == [
+        "report", "cycle_review"]
+    assert _cycle_reports(conn, tid) == [(cid, "ready")]
+    assert str(conn.execute("SELECT cycle_report_id FROM plans WHERE id = %s", (pid,)).fetchone()[0]) == str(cid)
+    rep = load_resolved(_env().open(bytes(conn.execute("SELECT report_enc FROM reports WHERE id = %s",
+                                                        (cid,)).fetchone()[0]), "reports", tid))
+    assert isinstance(rep, ResolvedCycleReport)
+
+    # once ready, later uploads queue nothing more
+    _upload(conn, tid, b, "cycle-2-third.csv")
+    ran = _drain(dsn, StubWriter())
+    assert [k for (k,) in conn.execute("SELECT kind FROM jobs WHERE id = ANY(%s)", (ran,))] == ["report"]
+    assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 2
+
+
+class _Tracked:
+    n_so_far = 100
+
+
+@pytest.fixture
+def fake_progress(monkeypatch):
+    """_store_progress without an engine run: a complete cycle and a fixed view."""
+    monkeypatch.setattr(jobs, "progress_view", lambda t: ProgressView(
+        n_so_far="100", of="100", cycle_complete=True, rules=[], targets=[]))
+    return _Tracked()
+
+
+def _race(dsn, tid: str, pid: str, tracked) -> None:
+    """Two report jobs' finishing transactions for one trader, at the same time: the
+    second blocks on the plan row lock until the first commits."""
+    env = _env()
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    try:
+        now = a.execute("SELECT clock_timestamp()").fetchone()[0]
+        done = threading.Event()
+
+        def second():
+            with b.transaction():
+                jobs._store_progress(b, tid, pid, tracked, now, env)
+            done.set()
+
+        with a.transaction():
+            jobs._store_progress(a, tid, pid, tracked, now, env)
+            t = threading.Thread(target=second)
+            t.start()
+            time.sleep(0.3)
+            assert not done.is_set()  # waiting on the plan row
+        t.join(10)
+        assert done.is_set()
+    finally:
+        a.close()
+        b.close()
+
+
+def test_two_concurrent_report_jobs_claim_the_cycle_review_once(dsn, conn, first_upload, fake_progress):
+    tid, pid, _ = first_upload
+    _race(dsn, tid, pid, fake_progress)
+    assert len(_cycle_reports(conn, tid)) == 1
+    assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 1
+
+
+def test_two_concurrent_report_jobs_requeue_a_failed_review_once(dsn, conn, first_upload, fake_progress):
+    tid, pid, _ = first_upload
+    _race(dsn, tid, pid, fake_progress)
+    (cid, _), = _cycle_reports(conn, tid)
+    conn.execute("UPDATE reports SET status = 'failed' WHERE id = %s", (cid,))
+    conn.execute("UPDATE jobs SET status = 'failed' WHERE kind = 'cycle_review'")
+    _race(dsn, tid, pid, fake_progress)
+    assert _cycle_reports(conn, tid) == [(cid, "pending")]
+    assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review' AND status = 'queued'"
+                        ).fetchone()[0] == 1
+
+
+def test_a_superseded_plan_gets_no_progress_and_no_review(dsn, conn, first_upload, fake_progress):
+    tid, pid, rid = first_upload
+    _adopt(conn, tid, rid, STARTER_RULES[:1], [], cycle_no=2)  # confirmed re-adopt mid-job
+    with conn.transaction():
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        jobs._store_progress(conn, tid, pid, fake_progress, now, _env())
+    assert _progress(conn, pid, tid) is None
+    assert _cycle_reports(conn, tid) == []
+
+
+def test_older_progress_never_overwrites_newer(dsn, conn, first_upload, monkeypatch):
+    tid, pid, _ = first_upload
+
+    class Partial:
+        n_so_far = 40
+
+    def view(n):
+        return ProgressView(n_so_far=n, of="100", cycle_complete=False, rules=[], targets=[])
+
+    early = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    late = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    monkeypatch.setattr(jobs, "progress_view", lambda t: view("60"))
+    with conn.transaction():
+        jobs._store_progress(conn, tid, pid, Partial(), late, _env())  # the newer snapshot commits first
+    monkeypatch.setattr(jobs, "progress_view", lambda t: view("40"))
+    with conn.transaction():
+        jobs._store_progress(conn, tid, pid, Partial(), early, _env())  # then the older one
+    assert _progress(conn, pid, tid).n_so_far == "60"

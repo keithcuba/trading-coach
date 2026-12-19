@@ -18,12 +18,19 @@ Before vs after (compare):
   decisions that kept it, judged as tracking judges it; unmeasured decisions are
   left out), keyed rule_<i> like track.rule.<i>.
 - Each compares the mean of the after sample with the before sample by the
-  bootstrap CI of (after mean - before mean) (stats.bootstrap_diff_ci, each side
-  resampled at its own size). The alpha rule is Task 9's, split across the
+  bootstrap CI of (after mean - before mean). Decisions cluster by trading day
+  (adherence is judged per day: every trade past a cap, or after a daily stop,
+  breaks it together; a day's mood moves its trades together), so the bootstrap
+  resamples whole trading days (stats.block_bootstrap_diff_ci, each side at its
+  own number of days); trades per day has one value per day already. The alpha rule is Task 9's, split across the
   comparisons made (Bonferroni over n_tested): "beyond_noise" when the CI at
   FAMILY_ALPHA / n_tested excludes 0, "suggestive" when only the CI at
   WORTH_ALPHA / n_tested does, else "within_noise". "too_early" when either sample
-  has fewer than MIN_N values (stats.MIN_N, the same floor as a segment).
+  has fewer than MIN_N values (stats.MIN_N, the same floor as a segment) or spans
+  fewer than MIN_DAYS trading days (too few days to resample).
+- Trades per day leaves out a window's partial edge days when the whole record is
+  given (compare(full=...)): the before window starts mid-day and the cycle can stop
+  at its 100th decision mid-day, and such a day would bias the count low.
   Share metrics are resampled in percentage points, so their CI keeps four
   decimals rather than stats' cents.
 - direction: "better" / "worse" / "same" by the sign of the change, lower being
@@ -57,7 +64,7 @@ from coach_engine.result import (
     analyze,
 )
 from coach_engine.simulate import RuleSpec
-from coach_engine.stats import FAMILY_ALPHA, MIN_N, WORTH_ALPHA, bootstrap_diff_ci
+from coach_engine.stats import FAMILY_ALPHA, MIN_N, WORTH_ALPHA, block_bootstrap_diff_ci
 from coach_engine.tracking import (
     CYCLE_LEN,
     Plan,
@@ -77,6 +84,7 @@ _KIND: dict[str, Kind] = {"expectancy": "usd", "win_rate": "pct", "trades_per_da
 _SCALE = {"expectancy": Decimal(1), "win_rate": Decimal(100), "trades_per_day": Decimal(1),
           "rule_kept": Decimal(100)}
 _LOWER_IS_BETTER = frozenset({"trades_per_day"})
+MIN_DAYS = 10  # fewest trading days on a side for the day-block bootstrap
 
 
 # --- decisions --------------------------------------------------------------
@@ -119,6 +127,8 @@ class Comparison(BaseModel):
     ci_high: Decimal | None
     n_before: int  # sample sizes: decisions, or trading days for trades_per_day
     n_after: int
+    days_before: int  # trading days the sample spans (the bootstrap's blocks)
+    days_after: int
     n_tested: int
     verdict: Verdict
     direction: Direction
@@ -131,20 +141,24 @@ def _days(ds: Sequence[Decision]) -> dict[Any, list[Decision]]:
     return days
 
 
-def _kept(rule: Any, ds: Sequence[Decision], r_by_root: dict[str, Decimal] | None) -> list[Decimal]:
-    out: list[Decimal] = []
-    for day in _days(ds).values():
-        out += [Decimal(f == "kept") for f in _flags(rule, day, r_by_root) if f != "unmeasured"]
-    return out
+Blocks = list[list[Decimal]]  # one list of values per trading day
 
 
-def _samples(metric: str, ds: Sequence[Decision]) -> list[Decimal]:
+def _kept(rule: Any, ds: Sequence[Decision], r_by_root: dict[str, Decimal] | None) -> Blocks:
+    return [[Decimal(f == "kept") for f in _flags(rule, day, r_by_root) if f != "unmeasured"]
+            for day in _days(ds).values()]
+
+
+def _samples(metric: str, ds: Sequence[Decision], full_counts: dict[Any, int] | None = None) -> Blocks:
+    days = _days(ds)
     if metric == "expectancy":
-        return [d.net_usd for d in ds]
+        return [[d.net_usd for d in day] for day in days.values()]
     if metric == "win_rate":
-        return [Decimal(d.outcome == "win") for d in ds if d.outcome != "scratch"]
+        return [[Decimal(d.outcome == "win") for d in day if d.outcome != "scratch"] for day in days.values()]
     if metric == "trades_per_day":
-        return [Decimal(len(day)) for day in _days(ds).values()]
+        # a day the window holds only part of (its edges) says nothing about a day's count
+        return [[Decimal(len(day))] for k, day in days.items()
+                if full_counts is None or full_counts.get(k, 0) <= len(day)]
     raise ValueError(metric)
 
 
@@ -152,17 +166,22 @@ def _mean(xs: Sequence[Decimal]) -> Decimal | None:
     return sum(xs, Decimal(0)) / len(xs) if xs else None
 
 
-def _compare_one(key: str, metric: Metric, before: list[Decimal], after: list[Decimal],
+def _compare_one(key: str, metric: Metric, before_days: Blocks, after_days: Blocks,
                  n_tested: int) -> Comparison:
+    before_days, after_days = [g for g in before_days if g], [g for g in after_days if g]
+    before = [x for g in before_days for x in g]
+    after = [x for g in after_days for x in g]
     b, a = _mean(before), _mean(after)
     delta = None if a is None or b is None else a - b
     lo = hi = None
     verdict: Verdict = "too_early"
-    if len(before) >= MIN_N and len(after) >= MIN_N:
+    enough = lambda xs, days: len(xs) >= MIN_N and len(days) >= MIN_DAYS
+    if enough(before, before_days) and enough(after, after_days):
         s = _SCALE[metric]
-        scaled = lambda xs: [x * s for x in xs]
-        lo, hi = (x / s for x in bootstrap_diff_ci(scaled(after), scaled(before), FAMILY_ALPHA / n_tested))
-        w_lo, w_hi = bootstrap_diff_ci(scaled(after), scaled(before), WORTH_ALPHA / n_tested)
+        scaled = lambda days: [[x * s for x in g] for g in days]
+        sa, sb = scaled(after_days), scaled(before_days)
+        lo, hi = (x / s for x in block_bootstrap_diff_ci(sa, sb, FAMILY_ALPHA / n_tested))
+        w_lo, w_hi = block_bootstrap_diff_ci(sa, sb, WORTH_ALPHA / n_tested)
         verdict = ("beyond_noise" if lo > 0 or hi < 0
                    else "suggestive" if w_lo > 0 or w_hi < 0 else "within_noise")
     sign = 0 if delta is None else (delta > 0) - (delta < 0)
@@ -170,15 +189,19 @@ def _compare_one(key: str, metric: Metric, before: list[Decimal], after: list[De
         sign = -sign
     direction: Direction = "better" if sign > 0 else "worse" if sign < 0 else "same"
     return Comparison(key=key, metric=metric, before=b, after=a, delta=delta, ci_low=lo, ci_high=hi,
-                      n_before=len(before), n_after=len(after), n_tested=n_tested,
+                      n_before=len(before), n_after=len(after),
+                      days_before=len(before_days), days_after=len(after_days), n_tested=n_tested,
                       verdict=verdict, direction=direction)
 
 
 def compare(before: Sequence[Decision], cycle: Sequence[Decision], plan: Plan,
-            r_by_root: dict[str, Decimal] | None = None) -> list[Comparison]:
-    """Before vs after for each metric and each plan rule's adherence (module doc)."""
-    specs: list[tuple[str, Metric, list[Decimal], list[Decimal]]] = [
-        (m, m, _samples(m, before), _samples(m, cycle))  # type: ignore[misc]
+            r_by_root: dict[str, Decimal] | None = None,
+            full: Sequence[Decision] | None = None) -> list[Comparison]:
+    """Before vs after for each metric and each plan rule's adherence (module doc).
+    `full`, the whole record, lets trades per day leave out partial edge days."""
+    counts = {k: len(v) for k, v in _days(full).items()} if full is not None else None
+    specs: list[tuple[str, Metric, Blocks, Blocks]] = [
+        (m, m, _samples(m, before, counts), _samples(m, cycle, counts))  # type: ignore[misc]
         for m in ("expectancy", "win_rate", "trades_per_day")]
     for i, rule in enumerate(plan.rules, start=1):
         specs.append((f"rule_{i}", "rule_kept", _kept(rule, before, r_by_root), _kept(rule, cycle, r_by_root)))
@@ -224,7 +247,7 @@ def register_comparisons(result: EngineResult, cycle_no: int, comparisons: Seque
         p = f"cycle.cmp.{c.key}"
         for name in ("before", "after", "delta", "ci_low", "ci_high"):
             reg.add(f"{p}.{name}", getattr(c, name), kind)
-        for name in ("n_before", "n_after", "n_tested"):
+        for name in ("n_before", "n_after", "days_before", "days_after", "n_tested"):
             reg.add(f"{p}.{name}", getattr(c, name), "count")
         for name in ("metric", "verdict", "direction"):
             reg.add(f"{p}.{name}", getattr(c, name), "text")
@@ -249,7 +272,7 @@ def cycle_review_result(fills: list[Fill], accounts: dict[str, AccountInfo], pla
     if tracking.n_so_far < CYCLE_LEN:
         raise ValueError(f"the cycle has {tracking.n_so_far} decisions; a review needs {CYCLE_LEN}")
     before, cycle = split_at_adoption(ds, plan)
-    comparisons = compare(before, cycle, plan, r)
+    comparisons = compare(before, cycle, plan, r, full=ds)
     out = CycleResult(
         **{k: getattr(base, k) for k in EngineResult.model_fields},
         cycle=CycleOut(

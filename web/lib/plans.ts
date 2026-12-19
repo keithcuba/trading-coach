@@ -14,7 +14,7 @@
  * The rules and targets are trader-derived, so they are sealed in plan_enc
  * (envelope v1, context "plans:<trader_id>"), like fills and reports.
  */
-import { and, desc, eq, max } from "drizzle-orm";
+import { and, desc, eq, isNotNull, lt, max } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db";
 import * as s from "@/db/schema";
@@ -183,4 +183,18 @@ export async function adoptPlan(db: Db, wrapper: KeyWrapper, traderId: string, r
       plan: await openPlan(row, wrapper),
     } as const;
   });
+}
+
+/** Cycle reviews of the trader's earlier plans (cycles before `beforeCycle`), newest first. */
+export async function pastCycleReviews(
+  db: Db,
+  traderId: string,
+  beforeCycle: number,
+): Promise<{ cycleNo: number; reportId: string }[]> {
+  const rows = await db
+    .select({ cycleNo: s.plans.cycleNo, reportId: s.plans.cycleReportId })
+    .from(s.plans)
+    .where(and(eq(s.plans.traderId, traderId), lt(s.plans.cycleNo, beforeCycle), isNotNull(s.plans.cycleReportId)))
+    .orderBy(desc(s.plans.cycleNo));
+  return rows.flatMap((r) => (r.reportId ? [{ cycleNo: r.cycleNo, reportId: r.reportId }] : []));
 }

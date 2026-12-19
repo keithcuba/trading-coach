@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
 import { LocalKeyWrapper, decryptJson, encryptJson } from "@/lib/crypto";
-import { activePlan, adoptPlan, adoptableRuleIds } from "@/lib/plans";
+import { activePlan, adoptPlan, adoptableRuleIds, pastCycleReviews } from "@/lib/plans";
 import { PROGRESS_VIEW } from "@/test/fixtures/cycle-report";
 import { PLAN_ENGINE_RESULT, PLAN_REPORT } from "@/test/fixtures/plan-report";
 import { seedReport } from "@/test/seed";
@@ -167,5 +167,21 @@ describe("plan progress", () => {
       .set({ progressEnc: await encryptJson(PROGRESS_VIEW, wrapper, { table: "reports", traderId }) })
       .where(eq(s.plans.traderId, traderId));
     await expect(activePlan(db, wrapper, traderId)).rejects.toThrow();
+  });
+
+  it("earlier cycles' reviews stay listed after a re-adopt", async () => {
+    const { traderId, report } = await seedPlanReport();
+    await adoptPlan(db, wrapper, traderId, { reportId: report.id, ruleIds: ["cap_per_day.2"] });
+    const [cycle] = await db.insert(s.reports).values({ traderId, kind: "cycle" }).returning();
+    await db.update(s.plans).set({ cycleReportId: cycle.id }).where(eq(s.plans.traderId, traderId));
+    expect(await pastCycleReviews(db, traderId, 1)).toEqual([]);
+    await adoptPlan(db, wrapper, traderId, { reportId: report.id, ruleIds: ["cooldown.15"], confirmReplaces: 1 });
+    const current = await activePlan(db, wrapper, traderId);
+    expect(current?.cycleNo).toBe(2);
+    expect(current?.cycleReportId).toBeNull();
+    expect(await pastCycleReviews(db, traderId, 2)).toEqual([{ cycleNo: 1, reportId: cycle.id }]);
+    // another trader sees none of them
+    const other = await seedPlanReport();
+    expect(await pastCycleReviews(db, other.traderId, 9)).toEqual([]);
   });
 });

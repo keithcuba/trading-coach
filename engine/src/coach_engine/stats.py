@@ -199,6 +199,44 @@ def bootstrap_diff_ci(seg_nets: Sequence[Decimal], rest_nets: Sequence[Decimal],
     return _ci(_boot_diffs(seg_nets, rest_nets, draws, seed), alpha)
 
 
+def _block_means(groups: Sequence[Sequence[Decimal]], rng: np.random.Generator, draws: int) -> np.ndarray:
+    """Pooled means of `draws` resamples of whole groups (with replacement, as many
+    groups as there are): sum of the drawn groups' values / their count."""
+    sums = np.array([float(sum(g, Decimal(0))) for g in groups])
+    counts = np.array([len(g) for g in groups], dtype=float)
+    k = len(groups)
+    rows = max(1, _CHUNK_CELLS // k)
+    out: list[np.ndarray] = []
+    done = 0
+    while done < draws:
+        m = min(rows, draws - done)
+        idx = rng.integers(0, k, size=(m, k))
+        out.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
+        done += m
+    return np.concatenate(out)
+
+
+def block_bootstrap_diff_ci(after: Sequence[Sequence[Decimal]], before: Sequence[Sequence[Decimal]],
+                            alpha: float, draws: int = BOOT_DRAWS,
+                            seed: int = BOOT_SEED) -> tuple[Decimal, Decimal]:
+    """Two-sided percentile CI at level 1 - alpha for pooled mean(after) - pooled
+    mean(before), where each side is a list of blocks (a trading day's values).
+
+    A block bootstrap: whole blocks are resampled, each side independently at its own
+    number of blocks, so values that move together within a day (a cap broken for
+    every trade past it, a day's tilt) don't pass for independent evidence.
+    """
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be in (0, 1)")
+    a, b = [g for g in after if g], [g for g in before if g]
+    if not a or not b:
+        raise ValueError("both groups need at least one value")
+    if draws < 1:
+        raise ValueError("draws must be positive")
+    rng = np.random.default_rng(seed)
+    return _ci(_block_means(a, rng, draws) - _block_means(b, rng, draws), alpha)
+
+
 def confidence(seg: Segment, ds: Sequence[Decision], n_cuts_tested: int) -> Confidence:
     """Label a segment finding. Order: too_early/none on thin samples, then strong,
     then worth_testing if it clears the p90/p10 baseline and its CI at
