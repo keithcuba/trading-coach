@@ -6,7 +6,7 @@ Next.js (App Router) + Postgres (Drizzle) + Clerk. See `.env.example` for config
 pnpm install
 pnpm lint && pnpm typecheck
 pnpm test                       # vitest; starts a throwaway Postgres 16 cluster under /tmp
-PW_CHROMIUM_PATH=/opt/pw-browsers/chromium pnpm test:e2e   # Playwright, test auth provider
+PW_CHROMIUM_PATH=/opt/pw-browsers/chromium pnpm test:e2e   # Playwright, test auth provider, real worker (needs uv)
 pnpm db:generate                # after editing db/schema.ts; commit drizzle/
 DATABASE_URL=... pnpm db:migrate
 ```
@@ -20,3 +20,12 @@ DATABASE_URL=... pnpm db:migrate
 - **Test database**: `scripts/test-db.sh start <db>` / `stop` (Postgres binaries from
   `/usr/lib/postgresql/16/bin`, override with `PG_BIN`). Set `TEST_DATABASE_URL` to use an existing
   disposable database instead.
+- **Migrations**: until the first deployment there is a single `drizzle/0000_init.sql`. After editing
+  `db/schema.ts`, regenerate it (`rm -rf drizzle && pnpm db:generate --name init`) instead of adding a
+  migration; the worker's tests build their database from these files. Once deployed, add migrations.
+- **Uploads** (`app/(app)/upload`): the CSVs stay in the browser and go to the worker through server
+  actions (`lib/worker.ts`, server only: `WORKER_URL`, `WORKER_TOKEN`) for `/preview` and `/analyze`.
+  Size caps match the worker's (`lib/upload-limits.ts`, also the server-action body limit). Errors shown to
+  the trader never repeat the worker's text or a file name.
+- **e2e**: `e2e/serve.ts` starts the real Python worker (`uv run uvicorn` in `../worker`, no job poller) on
+  the throwaway database before `next dev`. Set `E2E_WORKER_URL` to use one you started yourself.

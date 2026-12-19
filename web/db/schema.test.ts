@@ -141,6 +141,7 @@ describe("schema", () => {
     plans: ["id", "trader_id", "cycle_no", "rules", "targets", "adopted_at"],
     jobs: ["id", "trader_id", "kind", "payload", "status", "attempts", "locked_at", "error", "created_at"],
     share_links: ["id", "report_id", "token_hash", "created_at", "revoked_at"],
+    column_maps: ["id", "trader_id", "name", "map", "created_at"],
   };
 
   async function columns() {
@@ -174,7 +175,7 @@ describe("schema", () => {
     for (const c of ["fills.payload_enc", "reports.engine_result_enc", "reports.report_enc", "share_links.token_hash"]) {
       expect(type.get(c), c).toBe("bytea");
     }
-    for (const c of ["uploads.warnings", "plans.rules", "plans.targets", "jobs.payload"]) {
+    for (const c of ["uploads.warnings", "plans.rules", "plans.targets", "jobs.payload", "column_maps.map"]) {
       expect(type.get(c), c).toBe("jsonb");
     }
     expect(type.get("jobs.id")).toBe("int8");
@@ -320,6 +321,7 @@ describe("schema", () => {
     await db.insert(s.shareLinks).values({ reportId: report.id, tokenHash: createHash("sha256").update(trader.id).digest() });
     await db.insert(s.plans).values({ traderId: trader.id, cycleNo: 1, rules: [], targets: [] });
     await db.insert(s.jobs).values({ traderId: trader.id, kind: "report", payload: { report_id: report.id } });
+    await db.insert(s.columnMaps).values({ traderId: trader.id, name: "My broker", map: { account: "Account" } });
 
     await db.delete(s.traders).where(eq(s.traders.id, trader.id));
 
@@ -331,6 +333,7 @@ describe("schema", () => {
       ["share_links", `report_id = '${report.id}'`],
       ["plans", `trader_id = '${trader.id}'`],
       ["jobs", `trader_id = '${trader.id}'`],
+      ["column_maps", `trader_id = '${trader.id}'`],
     ]) {
       const { rows } = await db.$client.query(`SELECT 1 FROM ${table} WHERE ${where}`);
       expect(rows, table).toHaveLength(0);

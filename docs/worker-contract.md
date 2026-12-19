@@ -73,6 +73,12 @@ The web creates the row (status `pending`) before calling `/analyze`.
 | `status`    | W   | `pending` → `parsed` (worker, in the transaction that stores the fills). `failed` is set by the web when `/analyze` rejects the files (HTTP 422). `needs_mapping` and `needs_accounts` answers leave it `pending`. |
 | `warnings`  | W   | jsonb list of `{message, file}` written with `parsed`. Messages must not name accounts. |
 
+An upload abandoned at `needs_mapping` or `needs_accounts` stays `pending` with no fills. When the
+trader starts a new upload, the web deletes their own uploads that are still `pending`, at least a
+day old and without fills. Since `parsed` is set in the transaction that stores the fills, none of
+these holds data. A `/analyze` retry that finds its upload gone gets 404, and a retry of one no longer
+`pending` gets 409; for both the web tells the trader to start a new upload and offers no retry.
+
 ### `fills` (W, R)
 
 | Column        | Value                                                                        |
@@ -122,9 +128,10 @@ Indexes: `jobs_queued_idx` (partial, `id WHERE status = 'queued'`) serves the
 claim; `jobs_running_locked_idx` (`locked_at WHERE status = 'running'`) serves
 the stale-lease sweep.
 
-### `plans`, `share_links` (—)
+### `plans`, `share_links`, `column_maps` (—)
 
-Web-only. `share_links.token_hash` is the SHA-256 of the share token; the token
+Web-only. `column_maps.map` is a saved `ColumnMap` JSON (header names only); the web sends it to
+`/preview` and `/analyze` as `column_map`. `share_links.token_hash` is the SHA-256 of the share token; the token
 is shown once and never stored.
 
 ## Accounts: the needs_accounts flow
@@ -149,6 +156,10 @@ is shown once and never stored.
    inserts the `accounts` rows.
 4. The web calls `/analyze` again with the same `upload_id` and files. The
    upload is still `pending`, so this is not a 409.
+
+   The parsers emit any non-empty, trimmed account cell with no length cap,
+   so the web accepts these names up to 1,000 characters (more than a name
+   typed in settings) and keys the form's errors by row, not by name.
 
 The `needs_accounts` body contains account names; the web shows it only to
 the trader who owns the upload and never logs it.

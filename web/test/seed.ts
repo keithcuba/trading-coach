@@ -55,6 +55,20 @@ export async function seedTraderEverywhere(db: Db, wrapper: KeyWrapper, clerkUse
     payload: { upload_id: upload.id, report_id: ready.id, report_kind: "initial" },
     status: "done",
   });
+  await db.insert(s.columnMaps).values({
+    traderId: trader.id,
+    name: "Synthetic broker",
+    map: {
+      account: "Acct",
+      symbol: "Sym",
+      side: "Side",
+      qty: "Qty",
+      price: "Px",
+      timestamp: "Time",
+      timestamp_format: "%Y-%m-%dT%H:%M:%S",
+      side_values: { BUY: "B", SELL: "S" },
+    },
+  });
   const token = newShareToken();
   await db.insert(s.shareLinks).values({ reportId: ready.id, tokenHash: hashShareToken(token) });
   return { trader, account, upload, ready, held, token };

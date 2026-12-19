@@ -16,6 +16,9 @@ legend { font-weight: 600; padding: 0 0.25rem; }
 button { font: inherit; padding: 0.35rem 0.9rem; cursor: pointer; }
 :focus-visible { outline: 3px solid #36f; outline-offset: 2px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.preview { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+.preview dt { font-weight: 600; }
+.preview dd { margin: 0; }
 
 /* Report (spec §8.4) */
 .report section { margin: 1.5rem 0; }

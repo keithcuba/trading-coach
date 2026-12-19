@@ -1,5 +1,5 @@
 {
-  "id": "3635bd62-9f06-404b-8e8d-f08300534a11",
+  "id": "c8303e4e-0fd2-4733-8931-2ec642fe393f",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -104,6 +104,74 @@
           "value": "(\"accounts\".\"drawdown_limit\" IS NULL) = (\"accounts\".\"drawdown_type\" IS NULL)"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.column_maps": {
+      "name": "column_maps",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "trader_id": {
+          "name": "trader_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "map": {
+          "name": "map",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "column_maps_trader_id_traders_id_fk": {
+          "name": "column_maps_trader_id_traders_id_fk",
+          "tableFrom": "column_maps",
+          "tableTo": "traders",
+          "columnsFrom": [
+            "trader_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "column_maps_trader_name_key": {
+          "name": "column_maps_trader_name_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "trader_id",
+            "name"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.fills": {
