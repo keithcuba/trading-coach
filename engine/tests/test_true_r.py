@@ -5,6 +5,7 @@ import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -122,6 +123,28 @@ def test_widened_stop_overrides_the_initial_r():
     assert (m.stop_price, m.planned_risk_usd) == (D("4993"), D(35))
 
 
+def test_first_stop_after_entry_sets_r_even_if_pulled_and_replaced_later():
+    # round-2 Important 1: no stop at entry -> R is the first stop placed after entry, not a
+    # tighter one placed > SLACK after it was cancelled (a manual DOM cancel, then a new stop)
+    t = long_trade()
+    first = stop("S", "4996", T0 + timedelta(seconds=5), order_id="A", status="cancelled",
+                 cancelled=T0 + timedelta(seconds=60))
+    later = stop("S", "4999", T0 + timedelta(seconds=70), order_id="B")
+    (m,) = match_stops([t], [later, first])
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+    assert m.r_true == D("28.76") / D(20)
+
+
+def test_stop_widened_then_pulled_does_not_widen_r():
+    # round-2 Minor 5: a known choice; only a widened stop still working at the exit widens R
+    t = long_trade()
+    orders = [stop("S", "4996", T0 + timedelta(seconds=2), order_id="O1"),
+              stop("S", "4990", T0 + timedelta(minutes=1), order_id="O1", status="cancelled",
+                   cancelled=T0 + timedelta(minutes=2))]
+    (m,) = match_stops([t], orders)
+    assert (m.stop_price, m.planned_risk_usd) == (D("4996"), D(20))
+
+
 # --- timing --------------------------------------------------------------------
 
 def test_stop_gone_before_entry_or_placed_at_exit_not_matched():
@@ -168,6 +191,28 @@ def test_stale_stop_from_the_previous_position_does_not_match():
     fresh = stop("S", "4996", T0 - timedelta(minutes=1))
     _, m2 = match_stops([first, second], [stale, fresh])
     assert (m2.stop_price, m2.planned_risk_usd) == (D("4996"), D(20))
+
+
+def test_whole_second_order_time_matches_a_sub_second_re_entry():
+    # round-2 Minor 2: the order file has whole seconds, fills have ms. Out at :00.700, back in
+    # at :00.900 with a bracket stamped :00 (before the previous exit): it is this trade's stop
+    exit1 = T0 + timedelta(minutes=4, milliseconds=700)
+    first = one_trade([fill("B", 1, 5000, T0), fill("S", 1, 5006, exit1)])
+    entry2 = exit1 + timedelta(milliseconds=200)
+    second = one_trade([fill("B", 1, 5006, entry2), fill("S", 1, 5010, entry2 + timedelta(minutes=3))])
+    own = stop("S", "4996", T0 + timedelta(seconds=1), status="cancelled", cancelled=exit1)
+    bracket = stop("S", "5002", T0 + timedelta(minutes=4))  # whole second, 0.7 s before exit1
+    m1, m2 = match_stops([first, second], [own, bracket])
+    assert (m1.stop_price, m1.planned_risk_usd) == (D("4996"), D(20))
+    assert (m2.stop_price, m2.planned_risk_usd) == (D("5002"), D(20))
+    # a sub-second stamp before the previous exit is still the previous position's (I2)
+    precise = stop("S", "5002", exit1 - timedelta(milliseconds=300))
+    _, m2 = match_stops([first, second], [own, precise])
+    assert m2.r_true is None
+    # and a whole-second stop from an earlier second of the previous trade stays stale
+    stale = stop("S", "5002", T0 + timedelta(minutes=3, seconds=59))
+    _, m2 = match_stops([first, second], [own, stale])
+    assert m2.r_true is None
 
 
 def test_previous_trade_on_another_account_does_not_block_a_bracket():
@@ -334,6 +379,40 @@ def test_parse_orders_missing_column(ocmap, tmp_path):
     p.write_text("Account,Instrument\nA,MES 03-26\n")
     with pytest.raises(ValueError, match="Columns not found"):
         parse_orders(p, ocmap, "America/New_York")
+
+
+TRADOVATE_ORDERS_HEADER = "_timestamp,orderId,Account,Contract,B/S,Type,Stop Price,Status,Timestamp,Cancelled"
+
+
+@pytest.fixture
+def tradovate_ocmap() -> OrderColumnMap:
+    # the map names the local Timestamp column for placed; a Tradovate export's UTC
+    # _timestamp is used instead, like the fills parser does
+    return OrderColumnMap(
+        account="Account", symbol="Contract", side="B/S", type="Type", stop_price="Stop Price",
+        placed="Timestamp", status="Status", cancelled="Cancelled", order_id="orderId",
+        timestamp_format="%Y-%m-%d %H:%M:%S", side_values={"Buy": "B", "Sell": "S"},
+        type_values={"Stop": "stop"}, status_values={"Canceled": "cancelled"},
+    )
+
+
+def test_tradovate_orders_read_utc_timestamp(tradovate_ocmap, tmp_path):
+    # round-2 Minor 3: a Tradovate order export's _timestamp is UTC, whatever the tz given
+    p = tmp_path / "Orders.csv"
+    p.write_text(TRADOVATE_ORDERS_HEADER + "\n"
+                 "2026-03-02 14:35:12.250Z,1,ACC1,MESH6,Sell,Stop,4996.25,Canceled,"
+                 "2026-03-02 09:35:12,2026-03-02 14:41:02\n")
+    for tz in ("UTC", "America/New_York"):
+        (o,) = parse_orders(p, tradovate_ocmap, tz).orders
+        assert o.placed_ts == datetime(2026, 3, 2, 9, 35, 12, 250000, tzinfo=ET)
+    # other time columns default to UTC for a Tradovate export
+    (o,) = parse_orders(p, tradovate_ocmap, None).orders
+    assert o.cancelled_ts == datetime(2026, 3, 2, 9, 41, 2, tzinfo=ET)
+    # a mapped (non-Tradovate) export still needs a time zone
+    plain = tmp_path / "plain.csv"
+    plain.write_text("orderId,Account,Contract,B/S,Type,Stop Price,Status,Timestamp,Cancelled\n")
+    with pytest.raises(ValueError, match="time zone"):
+        parse_orders(plain, tradovate_ocmap, None)
 
 
 # --- analyze: the 80% rule ----------------------------------------------------------
@@ -541,6 +620,28 @@ def test_cli_orders_needs_a_map(tmp_path, ocmap, capsys):
     code, _, err = _cli(tmp_path, ocmap, capsys, "--orders", str(tmp_path / "missing.csv"),
                         "--orders-map", str(tmp_path / "omap.json"))
     assert code == 1 and "file not found" in err
+
+
+def test_cli_tradovate_orders_default_to_utc_not_tz(tmp_path, tradovate_ocmap, capsys):
+    # round-2 Minor 3: fills read with --tz America/New_York; the Tradovate orders file's
+    # times are UTC without --orders-tz (its local Timestamp column is on a Chicago clock)
+    _write_cli_inputs(tmp_path, 0)
+    _, entries = _history(n_days=5)
+    utc = ZoneInfo("UTC")
+    rows = [TRADOVATE_ORDERS_HEADER]
+    rows += [f"{(t + timedelta(seconds=1)).astimezone(utc):%Y-%m-%d %H:%M:%S.000Z},S{i},{ACCT},MESH6,"
+             f"Sell,Stop,4998,Canceled,{(t + timedelta(seconds=1, hours=-1)):%Y-%m-%d %H:%M:%S},"
+             for i, t in enumerate(entries)]
+    (tmp_path / "orders.csv").write_text("\n".join(rows) + "\n")
+    (tmp_path / "omap.json").write_text(tradovate_ocmap.model_dump_json())
+    code = main(["analyze", str(tmp_path / "fills.csv"), "--map", str(tmp_path / "map.json"),
+                 "--tz", "America/New_York", "--orders", str(tmp_path / "orders.csv"),
+                 "--orders-map", str(tmp_path / "omap.json")])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    data = json.loads(out)
+    assert data["meta"]["r_source"] == "order_stop"
+    assert data["meta"]["r"]["MES"]["n_matched"] == 15
 
 
 # --- docs (review Minor 1 and 2) ---------------------------------------------------

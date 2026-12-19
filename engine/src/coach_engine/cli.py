@@ -16,8 +16,9 @@ neither; --tz defaults to the parser's own time zone, and a parser whose file
 states its zone (tradovate: UTC timestamps) ignores it.
 
 --orders adds an order-history export (parsers.orders: read through the column map
-in --orders-map, times in --orders-tz, default --tz): each trade's protective stop
-is matched for true R (true_r).
+in --orders-map, times in --orders-tz, default --tz; a Tradovate export, recognised by
+its `_timestamp` column, is UTC and defaults to UTC instead): each trade's protective
+stop is matched for true R (true_r).
 
 Files are parsed in order and deduped into one history. The full EngineResult
 JSON goes to -o, or to stdout. Bad input exits with status 1 and a one-line
@@ -41,7 +42,11 @@ from coach_engine.ingest import dedupe
 from coach_engine.models import AccountInfo, Fill, Order
 from coach_engine.parsers.base import PARSERS, ColumnMap, ParseResult, detect
 from coach_engine.parsers.mapped import parse_mapped
-from coach_engine.parsers.orders import OrderColumnMap, parse_orders
+from coach_engine.parsers.orders import (
+    OrderColumnMap,
+    is_tradovate_export,
+    parse_orders,
+)
 from coach_engine.result import WarningItem, analyze
 
 ACCOUNT_KINDS: tuple[str, ...] = get_args(AccountInfo.model_fields["kind"].annotation)
@@ -156,9 +161,6 @@ def _parse_orders(args: argparse.Namespace) -> tuple[list[Order] | None, list[Wa
         return None, []
     if args.orders_map is None:
         raise InputError("--orders-map is required with --orders")
-    tz = args.orders_tz or args.tz
-    if tz is None:
-        raise InputError("--orders-tz (or --tz) is required with --orders")
     map_path, path = Path(args.orders_map), Path(args.orders)
     try:
         cmap = OrderColumnMap.model_validate_json(map_path.read_text(encoding="utf-8"))
@@ -171,6 +173,10 @@ def _parse_orders(args: argparse.Namespace) -> tuple[list[Order] | None, list[Wa
     if not path.is_file():
         raise InputError(f"file not found: {path}")
     try:
+        # a Tradovate export's times are UTC: it does not take --tz (that is the fills' zone)
+        tz = args.orders_tz or ("UTC" if is_tradovate_export(path) else args.tz)
+        if tz is None:
+            raise InputError("--orders-tz (or --tz) is required with --orders")
         res = parse_orders(path, cmap, tz)
     except (OSError, UnicodeDecodeError) as e:
         raise InputError(f"cannot read {path}: {e}") from None
@@ -255,7 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--orders", metavar="ORDERS.csv",
                    help="order-history export: matches each trade's protective stop for true R")
     a.add_argument("--orders-map", help="order column map JSON (required with --orders)")
-    a.add_argument("--orders-tz", help="IANA time zone of the order file's times (default --tz)")
+    a.add_argument("--orders-tz", help="IANA time zone of the order file's times (default --tz;"
+                                     " UTC for a Tradovate export)")
     a.add_argument("-o", "--output", help="write the JSON here instead of stdout")
     report_cli.add_parser(sub)
     compare.add_parser(sub)

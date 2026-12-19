@@ -15,12 +15,17 @@ canonical models.Order and maps the file's side, type and status words onto it.
   leave the stop price blank.
 - placed (required), cancelled and filled are read with timestamp_format in source_tz
   and stored in ET; a blank cancelled / filled time is None.
+- A Tradovate export (its header has a `_timestamp` column, as the fills export does)
+  states its zone: placed comes from `_timestamp`, read as UTC like parsers.tradovate
+  does ("2026-02-09 16:06:42.144Z"), whatever column the map names and whatever
+  source_tz is given. Its other mapped time columns default to UTC (source_tz None);
+  any other export needs source_tz.
 """
 
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
@@ -57,6 +62,26 @@ class OrderParseResult(BaseModel):
     unreadable_rows: list[int] = Field(default_factory=list)  # 1-based data rows, header excluded
 
 
+TRADOVATE_UTC_COLUMN = "_timestamp"
+
+
+def _header(path: Path) -> list[str]:
+    with Path(path).open(newline="", encoding="utf-8-sig") as fh:
+        return [h.strip() for h in next(csv.reader(fh), [])]
+
+
+def is_tradovate_export(path: Path) -> bool:
+    """Whether an order file is a Tradovate export (its times are UTC)."""
+    return TRADOVATE_UTC_COLUMN in _header(path)
+
+
+def _utc_time(raw: str) -> datetime:
+    utc = datetime.fromisoformat(raw.strip())
+    if utc.tzinfo is None:
+        utc = utc.replace(tzinfo=timezone.utc)  # the column is UTC even if the "Z" is lost
+    return to_eastern(utc, "UTC")
+
+
 def _columns(cmap: OrderColumnMap) -> list[str]:
     cols = [cmap.account, cmap.symbol, cmap.side, cmap.type, cmap.stop_price, cmap.placed]
     return cols + [c for c in (cmap.status, cmap.cancelled, cmap.filled, cmap.order_id) if c]
@@ -73,7 +98,8 @@ def _optional_time(row: dict[str, str], col: str | None, cmap: OrderColumnMap,
     return _time(row[col], cmap, source_tz)
 
 
-def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str) -> Order:
+def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str,
+                  tradovate: bool = False) -> Order:
     account = row[cmap.account].strip()
     if not account:
         raise ValueError("empty account")
@@ -91,19 +117,27 @@ def _row_to_order(row: dict[str, str], cmap: OrderColumnMap, source_tz: str) -> 
     if cmap.status:
         status = cmap.status_values.get(row[cmap.status].strip(), "other")
     order_id = (row[cmap.order_id].strip() or None) if cmap.order_id else None
+    placed = (_utc_time(row[TRADOVATE_UTC_COLUMN]) if tradovate
+              else _time(row[cmap.placed], cmap, source_tz))
     return Order(
         account=account, symbol=symbol, root=root, expiry=expiry, side=side, type=otype,
-        stop_price=stop_price, status=status, placed_ts=_time(row[cmap.placed], cmap, source_tz),
+        stop_price=stop_price, status=status, placed_ts=placed,
         cancelled_ts=_optional_time(row, cmap.cancelled, cmap, source_tz),
         filled_ts=_optional_time(row, cmap.filled, cmap, source_tz), order_id=order_id,
     )
 
 
-def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str) -> OrderParseResult:
+def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str | None) -> OrderParseResult:
+    """Parse an order export. source_tz None: UTC for a Tradovate export, else an error."""
     result = OrderParseResult()
     with Path(path).open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
         header = [h.strip() for h in next(reader, [])]
+        tradovate = TRADOVATE_UTC_COLUMN in header
+        if source_tz is None:
+            if not tradovate:
+                raise ValueError("the order file's time zone is needed (--orders-tz)")
+            source_tz = "UTC"
         missing = [c for c in _columns(cmap) if c not in header]
         if missing:
             raise ValueError(f"Columns not found in file: {', '.join(missing)}")
@@ -113,7 +147,7 @@ def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str) -> OrderParse
                 continue  # blank line
             row = {name: (cells[i] if i < len(cells) else "") for name, i in index.items()}
             try:
-                result.orders.append(_row_to_order(row, cmap, source_tz))
+                result.orders.append(_row_to_order(row, cmap, source_tz, tradovate))
             except (ValueError, KeyError, InvalidOperation, UnknownSymbol):
                 result.unreadable_rows.append(n)
     if result.unreadable_rows:

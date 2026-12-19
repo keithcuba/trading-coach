@@ -13,17 +13,33 @@ order placed when the old one was cancelled.
   that account and root exited (so not an earlier position's stop), and not cancelled
   or filled by the entry. This is how a bracket/OSO stop shows up: it is placed with
   the entry order, ms (market) or minutes (resting limit) before the fill (ruling I2).
-- else the first stop placed while the position was open (at or after the entry,
-  before the exit).
-Of several such stops, one still working at the exit wins over one pulled before it
-(M3): a stop counts as still working if it lasted until the exit (within SLACK: an OCO
-cancels just after the exit fill) or was replaced, within SLACK of its end, by a stop
-that did. Then the one placed nearest the entry.
+  Of several stops working at entry, one still working at the exit wins over one
+  pulled before it (M3): a stop counts as still working if it lasted until the exit
+  (within SLACK: an OCO cancels just after the exit fill) or was replaced, within SLACK
+  of its end, by a stop that did. Then the one placed nearest the entry.
+- else the first stop placed after the entry (before the exit), even if it was later
+  pulled or replaced: a tighter stop placed later is a tightening, whatever the gap.
+Order files often stamp whole seconds while fills carry ms: a whole-second stop stamped
+in the same second as both the previous exit and this entry counts as placed after
+that exit (a sub-second re-entry). A stop stamped in an earlier second, or with a
+sub-second stamp before the previous exit, is still the previous position's.
 A stop later widened beyond that initial distance overrides it: R is the widest
 distance of the stops placed while the position was open that were still working at
 the exit (the protective chain). Tightening or trailing never changes R, so a trade
-trailed to break-even or into profit keeps its original R. One stop covers the whole
-position, scale-ins included.
+trailed to break-even or into profit keeps its original R. A stop widened and then
+pulled with no replacement still working at the exit does not widen R (a known choice:
+it filters a fat-fingered stop cancelled at once; a trader who widened and then went
+naked carried more risk than R shows). A stop pulled outright still sets R when it was
+the initial stop.
+
+Known limitations:
+- A flip (long to short in one fill) never matches a bracket placed with the flip
+  order: the previous trade's exit equals the new entry, so the bracket reads as placed
+  before it. The trade is left unmatched (coverage loss, not a wrong R).
+- Scale-ins and multi-bracket ATMs are approximate: one stop covers the whole position,
+  measured from the average entry x max_qty. Averaging down with a per-leg bracket
+  further out reads as a widening, and an ATM with differing stops takes the surviving
+  one. Both err toward a larger R (a smaller |r_true|).
 
 Planned risk = |average entry price - stop| x point value x max_qty, the same per
 contract basis as 1R everywhere else (segments.r_multiple); r_true = net / planned
@@ -107,6 +123,16 @@ def _distance(t: Trade, r: _Row) -> Decimal:
     return (_avg_entry(t) - r.order.stop_price) * sign
 
 
+def _after_prev_exit(placed: datetime, prev_exit: datetime | None, entry: datetime) -> bool:
+    """Whether a stop placed at `placed` is after the previous trade's exit (ruling I2).
+    A whole-second order stamp in the same clock second as both the previous exit and
+    this entry counts as after: the order file truncated a sub-second re-entry's time."""
+    if prev_exit is None or placed > prev_exit:
+        return True
+    second = prev_exit.replace(microsecond=0)
+    return placed.microsecond == 0 and placed == second == entry.replace(microsecond=0)
+
+
 def _protective(t: Trade, rows: Sequence[_Row], prev_exit: datetime | None) -> _Row | None:
     """The stop that sets t's R (see the module docstring), or None."""
     side = "S" if t.direction == "long" else "B"
@@ -124,13 +150,15 @@ def _protective(t: Trade, rows: Sequence[_Row], prev_exit: datetime | None) -> _
         return carried[id(r)]
 
     at_entry = [r for r in mine if r.placed <= t.entry_ts
-                and (prev_exit is None or r.placed > prev_exit)
+                and _after_prev_exit(r.placed, prev_exit, t.entry_ts)
                 and (r.end is None or r.end > t.entry_ts)]
     opened = [r for r in mine if t.entry_ts < r.placed]
-    pool = at_entry or opened
-    if not pool:
+    if at_entry:  # in force together: prefer one still working at the exit (M3)
+        initial = min(at_entry, key=lambda r: (not to_exit(r), abs(r.placed - t.entry_ts)))
+    elif opened:  # the first stop placed after entry, even if later pulled or replaced
+        initial = min(opened, key=lambda r: (r.placed, not to_exit(r)))
+    else:
         return None
-    initial = min(pool, key=lambda r: (not to_exit(r), abs(r.placed - t.entry_ts)))
     widened = [r for r in opened if to_exit(r) and _distance(t, r) > _distance(t, initial)]
     return max(widened, key=lambda r: (_distance(t, r), r.placed)) if widened else initial
 
