@@ -239,7 +239,7 @@ class _Language:
     skip: re.Pattern[str]  # skipping trades ("skipping them", "without those")
     skip_gain: re.Pattern[str]  # ... priced as a gain ("would have saved you")
     process_names: re.Pattern[str]  # names exits at the plan / the exit_at_plan rule
-    process_priced: re.Pattern[str]  # money words on exits beyond skip_gain ("cost you {}")
+    process_priced: re.Pattern[str]  # money words on exits beyond skip_gain ("cost you {X}")
 
 
 def _bounded(alternatives: list[str]) -> re.Pattern[str]:
@@ -463,12 +463,17 @@ def check(draft: DraftReport, result: EngineResult) -> list[Violation]:
                         "process rule, measured by how often it is kept; it was never simulated, so "
                         "don't price it with a sim")
             gain = (lang.skip_gain.search(plain)
-                    or lang.process_priced.search(REF_TOKEN.sub("{}", sentence)))
+                    or lang.process_priced.search(REF_TOKEN.sub(_exit_blank, sentence)))
             if gain:
                 add("process_rule_priced", path, f"{gain.group(0)!r}: nobody knows what an exit made "
                     "by hand would have made at the stop or the target, so say what the exit plan "
                     "asks and how often it was kept, with observed nets only, not what it would "
                     "have saved, added or made")
+
+    def _exit_blank(m: re.Match[str]) -> str:
+        """An `exits.`/`process.` ref becomes `{X}`, the token the ref-anchored money
+        patterns ("cost you {X}") key on; any other ref (a finding's own impact) `{}`."""
+        return "{X}" if m.group(1).startswith(("exits.", "process.")) else "{}"
 
     def money_words(path: str, before: str, after: str, ref: str, shown: str, fld: Field) -> None:
         """A usd ref and the direction its words give it, before and after: every one

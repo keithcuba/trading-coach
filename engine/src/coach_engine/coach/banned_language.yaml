@@ -346,14 +346,16 @@ hold_time_skip:
 # names the rule, may say what exiting at the plan would have saved, added or made.
 # names: phrases that name the rule or exits at the plan without a ref.
 # priced: money words beyond hold_time_skip.gain ("would have saved you", "you'd keep")
-# that price exits in such a sentence; `{ref}`s are blanked to "{}" first, so
-# "cost you {}" is a cost pinned on a cited amount.
+# that price exits in such a sentence. Before matching, an `exits.`/`process.` ref is
+# blanked to "{X}" and any other ref to "{}", so "cost you {X}" is a cost pinned on an
+# exits amount, while "cost you {find.1.impact|abs}" (a finding's own cost, which the
+# hold-time paragraph is told to cite) is not.
 process_rule:
   names: ['exit_at_plan',
           'stop\s+or\s+(?:your\s+|the\s+)?(?:profit\s+)?target',
           'exit(?:s|ed|ing)?\s+(?:\w+\s+){0,3}(?:plan|bracket)',
           '(?:plan|bracket)\s+exits?']
   priced: ['(?<!\w)(?:would|could|might|you''d)(?:\s+\w+){0,2}?\s+(?:have\s+)?(?:sav|add|keep|kept|mak|made|gain|earn|net|spar)\w*',
-           'cost(?:s|ing)?\s+you\s+\{\}', 'lost\s+you\s+\{\}',
+           'cost(?:s|ing)?\s+you\s+\{X\}', 'lost\s+you\s+\{X\}',
            'saves?\s+you', 'adds?\s+(?:back|to\s+your)', 'pays?\s+(?:you|off)',
-           '(?:more|less)\s+money', 'worth\s+\{\}', 'left\s+(?:\w+\s+){0,3}on\s+the\s+table']
+           '(?:more|less)\s+money', 'worth\s+\{X\}', 'left\s+(?:\w+\s+){0,3}on\s+the\s+table']

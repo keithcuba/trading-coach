@@ -84,6 +84,17 @@ def test_hold_time_skip_passes(big, text):  # noqa: F811
     assert "hold_time_skip" not in {v.code for v in vs}, (text, vs)
 
 
+@pytest.mark.parametrize("text", [
+    # The hold-time sentence system.md asks for: the finding's own cost, then exits at
+    # the stop or target. A finding's impact is not an exits price (review I1 of the rereview).
+    "{find.1.label} cost you {find.1.impact|abs}: exits made by hand before your stop or your target.",
+    "Trades under a minute cost you {find.1.impact|abs}, mostly exits made by hand before your stop or target.",
+])
+def test_hold_time_cost_with_exit_plan_passes_every_check(big, text):  # noqa: F811
+    vs = check(_with("findings", 0, evidence=text), _hold(big))
+    assert vs == [], (text, vs)
+
+
 def test_same_skip_line_on_other_finding_is_fine(big):  # noqa: F811
     text = "Skipping them would have saved you {find.1.impact|abs}."
     assert "hold_time_skip" not in {v.code for v in check(_with("findings", 0, evidence=text), big)}

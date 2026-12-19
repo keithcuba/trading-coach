@@ -487,6 +487,8 @@ PRICED = [
     "Exiting only at your stop or your target would have made you more money.",
     "If you had kept every exit at the plan you would have saved money.",
     "Closing by hand cost you {exits.manual.net}.",
+    "Exits made by hand before your stop or target cost you {exits.manual.net}.",
+    "Leaving exits to your stop or target would have saved you {exits.manual.net}",
     "Your hand exits netted {exits.manual.net}, and {sim.cap_per_day.2.delta} is what changes.",
 ]
 
