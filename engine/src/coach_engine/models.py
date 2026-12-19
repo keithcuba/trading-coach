@@ -98,12 +98,15 @@ STOP_TYPES: frozenset[str] = frozenset({"stop", "stop_limit", "trailing_stop"})
 class Order(BaseModel):
     """One row of an order-history export (parsers.orders), the canonical form.
 
-    A row is one stop price in force from `placed_ts`: a stop the trader moved shows
-    up as another row (a cancel/replace order, or a modify row with the same
-    order_id) placed when the new price took effect. `stop_price` is set for every
-    stop type. Times are tz-aware ET. cancelled_ts None on a cancelled order means its
-    cancel time is unknown (a Tradovate Orders export has no cancel-time column): true_r
-    then never counts it as working at the exit.
+    A row is one stop price in force from `placed_ts`. In a history with modify rows a
+    stop the trader moved shows up as another row (a cancel/replace order, or a modify
+    row with the same order_id) placed when the new price took effect; a Tradovate
+    Orders export lists each order once, in its final state, so there only a
+    cancel/replace shows (a modify is at most flagged by `modified`). `stop_price` is
+    set for every stop type. Times are tz-aware ET. cancelled_ts None on a cancelled
+    order means its cancel time is unknown (a Tradovate Orders export has no
+    cancel-time column): true_r then never counts it as working at the exit, and
+    counts it as working at entry only if placed within the bracket window of it.
     """
 
     account: str

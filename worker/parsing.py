@@ -152,7 +152,9 @@ def parse_uploads(files: list[tuple[str, Path]], platform: str, source_tz: str |
 # A Tradovate Orders export (the platform's own layout, engine parsers/orders.py
 # parse_tradovate_orders), the one order format the upload takes, recognised by its
 # header (TRADOVATE_ORDERS_SIGNATURE). Its local times are placed in a zone found from
-# the fills uploaded with it (joined by order id), else fixed UTC-5.
+# the fills uploaded with it (joined by order id), else fixed UTC-5 when no fill joins.
+# When the joined fills fit no zone its orders are left out (none kept, source_tz None,
+# a warning) rather than read in a zone the data contradicts.
 
 
 @dataclass
@@ -174,7 +176,8 @@ class ParsedOrders:
 def parse_orders_upload(name: str, path: Path, fills: list[Fill] | None = None) -> ParsedOrders:
     """Parse an orders export (display name, path), with the fills uploaded beside it
     (to find its time zone). Raises BadInput for a file that isn't a Tradovate Orders
-    export or holds no readable order."""
+    export or holds no readable order. Orders whose zone the fills contradict come
+    back as no orders with the engine's warning (source_tz None)."""
     header = _header(name, path)
     if any(c not in header for c in TRADOVATE_ORDERS_SIGNATURE):
         raise BadInput(f"{name}: not a Tradovate orders export")
@@ -189,8 +192,10 @@ def parse_orders_upload(name: str, path: Path, fills: list[Fill] | None = None) 
     except Exception as e:  # noqa: BLE001 - as for fills: the file's problem, not a 500
         log.warning("orders parser failed on an upload: %s", type(e).__name__)
         raise BadInput(f"{name}: could not be read") from None
-    if not res.orders:
+    if not res.orders and res.source_tz is not None:
         raise BadInput(f"{name}: no readable orders")
+    # no orders and no zone: the fills joined but contradict every zone, so the engine
+    # left the orders out with a warning (never guessing UTC-5); the upload goes on
     return ParsedOrders(file=name, orders=res.orders, unreadable_rows=res.unreadable_rows,
                         warnings=[{"message": w, "file": name} for w in res.warnings],
                         source_tz=res.source_tz)

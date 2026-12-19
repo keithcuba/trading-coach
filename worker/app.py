@@ -20,7 +20,9 @@ POST /preview  multipart: files (1+ CSVs), platform ('auto' | 'mapped' | parser 
     An orders file that isn't a Tradovate Orders export (header signature: engine
     parsers/orders.py TRADOVATE_ORDERS_SIGNATURE) or holds no readable order -> 422.
     Its times are placed in the zone that matches its filled orders to the uploaded
-    fills (by order id), else fixed UTC-5; orders.source_tz says which.
+    fills (by order id), else fixed UTC-5 when none join; orders.source_tz says which.
+    Filled orders that join but fit no zone: the orders are left out (n_orders 0,
+    source_tz null) with a warning, not read in a wrong zone.
     -> {"status": "needs_mapping", file, header, map_fields}: no parser recognises the
        file; show the column mapper, then preview again with column_map.
     Nothing is stored; no database needed.

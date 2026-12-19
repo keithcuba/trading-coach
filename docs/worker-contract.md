@@ -112,10 +112,13 @@ layout, recognised by its header: `orderId`, `Order ID`, `Account`, `B/S`, `Cont
 `parse_tradovate_orders`). One row per order in its final state: placed = `Timestamp`, filled =
 `Fill Time`, stop / limit price from `decimalStop` / `decimalLimit` (else `Stop Price` / `Limit
 Price`); the export has **no cancel time** (a cancelled order's end is unknown: see engine
-`true_r`). Its times are on Tradovate's local display clock, not UTC: the zone is the one that
-puts its filled orders' `Fill Time` on their fills' UTC `_timestamp` (joined by order id, at least
-90% within 2 s; fixed UTC-5 in the real export checked, all year), else fixed UTC-5 with an upload
-warning; `source_tz` in the preview says which zone was used. A file that isn't such an export, or
+`true_r`). Its times are on Tradovate's local display clock, not UTC. Each filled order joined to
+its fills by order id gives an offset (`Fill Time` minus the fill's UTC `_timestamp`, to the minute;
+any fill of the order); if at least 90% agree, that fixed offset is the zone (`Etc/GMT+N`, any whole
+hour; fixed UTC-5 in the real export checked, all year), else a named zone whose DST pattern fits 90%
+of them. If the fills join but fit no zone, the orders are left out of the upload (`n_orders` 0,
+`source_tz` null) with a warning, never read in a zone the data contradicts. If no fill joins (or
+no fills), fixed UTC-5 with an upload warning. `source_tz` in the preview says which zone was used. A file that isn't such an export, or
 holds no readable order, is a 422 (`[orders] <file>: not a Tradovate orders export` / `[orders] <file>:
 no readable orders`) and nothing is stored. Every 422 detail about the orders file (these, `not UTF-8
 text`, `larger than N MB`, ...) starts with `[orders] `, so a fills file of the same name is never

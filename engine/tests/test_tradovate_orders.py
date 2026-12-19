@@ -207,6 +207,73 @@ def test_infer_needs_most_fills_to_agree():
     assert infer_orders_tz(naive, []) is None
 
 
+def test_zone_is_any_fixed_offset_the_fills_agree_on(tmp_path):
+    # Phoenix (fixed UTC-7, not a candidate zone): the offset comes from the data
+    p = tmp_path / "Orders.csv"
+    write(p, _trade_rows(tz=ZoneInfo("America/Phoenix")))
+    res = parse_tradovate_orders(p, None, _trade_fills())
+    assert res.source_tz == "Etc/GMT+7" and res.warnings == []
+    assert res.orders[0].placed_ts == datetime(2026, 9, 1, 9, 35, tzinfo=ET)
+
+
+def test_zone_with_a_part_hour_offset_uses_a_named_zone(tmp_path):
+    p = tmp_path / "Orders.csv"
+    write(p, _trade_rows(tz=ZoneInfo("Asia/Kolkata")))
+    res = parse_tradovate_orders(p, None, _trade_fills())
+    assert res.source_tz == "Asia/Kolkata"
+    assert res.orders[0].placed_ts == datetime(2026, 9, 1, 9, 35, tzinfo=ET)
+
+
+def test_orders_are_dropped_when_joined_fills_contradict_every_zone(tmp_path):
+    # review I2: the fills join but their offsets scatter (no zone fits 90%): the
+    # file's orders are left out with a warning, never read as UTC-5
+    rows = [row(str(300 + i), "Buy", "Market", "Filled", T0 + timedelta(minutes=i),
+                filled=T0 + timedelta(minutes=i), price="7800.0", tz=ZoneInfo(tz))
+            for i, tz in enumerate(["Etc/GMT+5", "Etc/GMT+7", "Asia/Tokyo", "Europe/Berlin"])]
+    fills = [fill("B", 1, 7800, T0 + timedelta(minutes=i), str(300 + i)) for i in range(4)]
+    p = tmp_path / "Orders.csv"
+    write(p, rows)
+    res = parse_tradovate_orders(p, None, fills)
+    assert res.orders == [] and res.source_tz is None
+    assert len(res.warnings) == 1 and "--orders-tz" in res.warnings[0] and "left out" in res.warnings[0]
+    # the override still reads them
+    assert len(parse_tradovate_orders(p, "Etc/GMT+5", fills).orders) == 4
+
+
+def test_zone_defaults_to_utc5_when_no_order_filled(tmp_path):
+    # review minor 1: fills given but no filled order rows to join: the default, warned
+    p = tmp_path / "Orders.csv"
+    write(p, [row("401", "Sell", "Stop", "Canceled", T0, stop="7790.00")])
+    res = parse_tradovate_orders(p, None, _trade_fills())
+    assert res.source_tz == TRADOVATE_ORDERS_TZ and "UTC-5" in res.warnings[0]
+
+
+def test_zone_matches_any_fill_of_a_multi_fill_order(tmp_path):
+    # review minor 3: Fill Time may show an order's last fill, not its first
+    last = T0 + timedelta(seconds=40)
+    p = tmp_path / "Orders.csv"
+    write(p, [row("501", "Buy", "Market", "Filled", T0, filled=last, price="7800.0", qty=2)])
+    fills = [fill("B", 1, 7800, T0, "501"), fill("B", 1, 7800, last + timedelta(milliseconds=300), "501")]
+    res = parse_tradovate_orders(p, None, fills)
+    assert res.source_tz == "Etc/GMT+5"
+
+
+def test_fixed_zone_from_part_year_fills_warns_about_dst(tmp_path):
+    # review minor 2: winter-only fills on an Eastern clock fit fixed UTC-5 exactly as
+    # well as America/New_York; a summer order in the file would differ by an hour
+    winter = T0.replace(month=2, day=3, hour=14)
+    rows = [row("601", "Buy", "Market", "Filled", winter, filled=winter, price="7000.0", tz=ET),
+            row("602", "Sell", "Stop", "Canceled", T0, stop="7790.00", tz=ET)]
+    p = tmp_path / "Orders.csv"
+    write(p, rows)
+    res = parse_tradovate_orders(p, None, [fill("B", 1, 7000, winter, "601")])
+    assert res.source_tz == "Etc/GMT+5"
+    assert len(res.warnings) == 1 and "America/New_York" in res.warnings[0]
+    # all orders inside the fills' regime: no caveat
+    write(p, rows[:1])
+    assert parse_tradovate_orders(p, None, [fill("B", 1, 7000, winter, "601")]).warnings == []
+
+
 # --- true R and exits with the export's gaps ----------------------------------------
 
 def _order(side, type_, placed, *, stop=None, status="filled", filled=None, oid=None, modified=False):
@@ -245,6 +312,35 @@ def test_cancelled_stop_without_cancel_time_can_be_the_initial_stop():
     assert m.stop_price == D("7797") and m.planned_risk_usd == D(15)
 
 
+def test_cancelled_stop_long_before_entry_does_not_protect_the_trade():
+    # review I1 probe: a long exits 10:00; a sell-stop ENTRY order at 7790 is placed at
+    # 10:05 and cancelled (no cancel time); a market long at 7800 at 10:30 has no stop.
+    # The cancelled order was pulled at some unknown time, very likely long before the
+    # entry, so it can't be the trade's stop: the trade stays unmatched.
+    t0 = datetime(2026, 9, 1, 9, 50, tzinfo=ET)
+    e2 = datetime(2026, 9, 1, 10, 30, tzinfo=ET)
+    fills = [fill("B", 1, 7800, t0, "a"), fill("S", 1, 7802, t0 + timedelta(minutes=10), "b"),
+             fill("B", 1, 7800, e2, "c"), fill("S", 1, 7810, e2 + timedelta(minutes=10), "d")]
+    trades, _ = build_trades(fills, {})
+    orders = [_order("S", "stop", datetime(2026, 9, 1, 10, 5, tzinfo=ET), stop=7790,
+                     status="cancelled")]
+    first, second = match_stops(trades, orders)
+    assert second.stop_price is None and second.r_true is None
+    assert first.r_true is None
+
+
+def test_cancelled_stop_placed_with_the_entry_bracket_still_protects():
+    # an unknown-end stop stamped within the bracket window (true_r.SLACK) before the
+    # entry is the bracket's stop: whole-second stamps can read up to a second early
+    t, _ = _long(exit_price=7810)
+    (m,) = match_stops([t], [_order("S", "stop", E - timedelta(seconds=1), stop=7797,
+                                    status="cancelled")])
+    assert m.stop_price == D("7797")
+    (m,) = match_stops([t], [_order("S", "stop", E - timedelta(seconds=30), stop=7797,
+                                    status="cancelled")])
+    assert m.stop_price is None
+
+
 def test_working_stop_beats_an_unknown_end_stop_at_entry():
     # two stops in force at entry (a bracket and a stale cancelled one placed later):
     # the one seen to last to the exit sets R (M3), not the one with an unknown end
@@ -269,6 +365,17 @@ def test_exits_link_real_layout_rows_by_order_id():
                      filled=E + timedelta(minutes=3), oid="x")]
     (m,) = classify_exits([t], fills, orders)
     assert m.exit_kind == "plan"
+
+
+def test_a_filled_modified_stop_leaves_the_exit_unclassified():
+    # review minor 4: a final-state row flagged modified may have been dragged to the
+    # market; with no modify rows to tell, the exit isn't called plan
+    t, fills = _long(exit_price=7796, minutes=3)
+    orders = [_order("B", "market", E, filled=E, oid="e"),
+              _order("S", "stop", E + timedelta(seconds=20), stop=7796,
+                     filled=E + timedelta(minutes=3), oid="x", modified=True)]
+    (m,) = classify_exits([t], fills, orders)
+    assert m.exit_kind is None
 
 
 # --- CLI ------------------------------------------------------------------------------
@@ -317,4 +424,8 @@ def test_cli_orders_tz_overrides(tmp_path, capsys):
                  "--orders", str(tmp_path / "Orders.csv"), "--orders-tz", "America/New_York"])
     out, err = capsys.readouterr()
     assert code == 0, err
-    assert json.loads(out)["meta"]["r_source"] != "order_stop"
+    data = json.loads(out)
+    assert data["meta"]["r_source"] != "order_stop"
+    # 5 of 15 still match, by the fixture's 30-min grid: each day's first trade picks up
+    # the third trade's stop, which reads as placed 10 s into it (an hour early)
+    assert data["meta"]["r"]["MES"]["n_matched"] == 5

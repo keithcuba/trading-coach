@@ -18,8 +18,9 @@ states its zone (tradovate: UTC timestamps) ignores it.
 --orders adds an order-history export: each trade's protective stop is matched for
 true R (true_r) and its exits classified (exits). A Tradovate Orders export,
 recognised by its header, needs no map (parsers.orders.parse_tradovate_orders): its
-times are read in --orders-tz when given, else in the zone that matches its filled
-orders to the fills (by order id), else fixed UTC-5. Any other export needs
+times are read in --orders-tz when given, else in the zone its filled orders'
+offsets from their fills give (by order id); if the fills join but fit no zone, the
+orders are left out with a warning; with no fill to join, fixed UTC-5. Any other export needs
 --orders-map (a column map) and --orders-tz (default --tz).
 
 Files are parsed in order and deduped into one history. The full EngineResult

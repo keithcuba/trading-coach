@@ -26,11 +26,13 @@ that function for its columns and its time zone.
 from __future__ import annotations
 
 import csv
+from collections import Counter
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -158,8 +160,11 @@ def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str | None) -> Ord
 # Feb-Dec 2026) Fill Time is exactly the fills export's local Timestamp, which is
 # `_timestamp` (UTC) minus 5 hours all year, DST or not: a fixed UTC-5 zone. That is
 # Tradovate's display zone for the account, which a user can change, so the zone is
-# found from the fills when they are given (infer_orders_tz: the filled orders are
-# joined to their fills by order id), else TRADOVATE_ORDERS_TZ, with a warning.
+# found from the fills when they are given: each filled order joined to its fills by
+# order id gives its own offset (Fill Time - fill UTC time, to the minute); one offset
+# shared by >= 90% -> that fixed zone, else a named zone whose DST pattern fits, else
+# the orders are dropped with a warning (parse_tradovate_orders). With no fill to join:
+# TRADOVATE_ORDERS_TZ, with a warning.
 
 TRADOVATE_ORDERS_SIGNATURE = ("orderId", "Order ID", "Account", "B/S", "Contract", "Type",
                               "Status", "Timestamp", "Fill Time", "Stop Price")
@@ -176,12 +181,13 @@ TRADOVATE_STATUSES: dict[str, OrderStatus] = {
     "Filled": "filled", "Canceled": "cancelled", "Cancelled": "cancelled", "Expired": "cancelled",
     "Working": "working", "PendingNew": "working", "PendingReplace": "working",
     "PendingCancel": "working", "Suspended": "working", "Rejected": "rejected"}
-# zones tried by infer_orders_tz, the default first (a tie goes to the earlier one)
+# named zones tried by zone_from_offsets when no one fixed offset fits (a clock that
+# follows DST, or a part-hour offset), the default first (a tie goes to the earlier one)
 TZ_CANDIDATES = (TRADOVATE_ORDERS_TZ, "America/New_York", "America/Chicago", "America/Denver",
                  "America/Los_Angeles", "UTC", "Etc/GMT+6", "Etc/GMT+4", "Europe/London",
-                 "Europe/Berlin", "Asia/Tokyo", "Australia/Sydney")
+                 "Europe/Berlin", "Asia/Tokyo", "Australia/Sydney", "Asia/Kolkata")
 TZ_MATCH = timedelta(seconds=2)  # Fill Time is whole seconds; a fill's _timestamp carries ms
-TZ_MIN_SHARE = 0.9  # of the joined fills a zone must place within TZ_MATCH
+TZ_MIN_SHARE = 0.9  # of the joined orders an offset or zone must fit
 
 
 def is_tradovate_orders(path: Path) -> bool:
@@ -241,26 +247,93 @@ def _read_tradovate_row(row: dict[str, str]) -> _RawOrder:
                      placed=_naive_time(row["Timestamp"]), filled=filled)
 
 
-def infer_orders_tz(fill_times: dict[tuple[str, str], datetime], fills: Sequence[Fill]) -> str | None:
-    """The zone (of TZ_CANDIDATES) the orders' naive Fill Times are in: the one that puts
-    the most of them within TZ_MATCH of their fills (joined by account and order id;
-    an order's first fill), if it places at least TZ_MIN_SHARE of the joined ones.
-    None when no fill joins or no zone qualifies."""
-    first: dict[tuple[str, str], datetime] = {}
-    for f in fills:
-        if f.order_id is None:
-            continue
-        k = (f.account, f.order_id)
-        if k in fill_times and (k not in first or f.ts < first[k]):
-            first[k] = f.ts
-    if not first:
+def _fixed_zone(minutes: int) -> str | None:
+    """The fixed zone name for a whole-hour UTC offset (local - UTC, in minutes):
+    Etc/GMT+N is N hours BEHIND UTC (POSIX sign). None for a part-hour offset."""
+    if minutes == 0:
+        return "UTC"
+    if minutes % 60 or not -12 * 60 <= minutes <= 14 * 60:
         return None
-    best, best_n = None, 0
+    return f"Etc/GMT{-minutes // 60:+d}"
+
+
+def _zone_offset(naive: datetime, tz: str) -> int:
+    """tz's UTC offset, in minutes, at local time `naive`."""
+    off = naive.replace(tzinfo=ZoneInfo(tz)).utcoffset()
+    assert off is not None
+    return round(off.total_seconds() / 60)
+
+
+def joined_offsets(fill_times: dict[tuple[str, str], datetime],
+                   fills: Sequence[Fill]) -> dict[tuple[str, str], int | None]:
+    """Per filled order joined to its fills (by account and order id): the offset, in
+    minutes, of its naive Fill Time from UTC (Fill Time - the fill's UTC time, rounded
+    to the minute). Any fill of the order may be the one Fill Time shows (first or
+    last of a multi-fill order): the one nearest a whole minute is used. None for an
+    order whose fills are all more than TZ_MATCH off a whole minute (no clean match)."""
+    best: dict[tuple[str, str], timedelta] = {}
+    for f in fills:
+        k = (f.account, f.order_id or "")
+        if f.order_id is None or k not in fill_times:
+            continue
+        delta = fill_times[k] - f.ts.astimezone(timezone.utc).replace(tzinfo=None)
+        resid = abs(delta - timedelta(minutes=round(delta.total_seconds() / 60)))
+        if k not in best or resid < abs(best[k] - timedelta(minutes=round(best[k].total_seconds() / 60))):
+            best[k] = delta
+    out: dict[tuple[str, str], int | None] = {}
+    for k, delta in best.items():
+        minutes = round(delta.total_seconds() / 60)
+        out[k] = minutes if abs(delta - timedelta(minutes=minutes)) <= TZ_MATCH else None
+    return out
+
+
+def zone_from_offsets(fill_times: dict[tuple[str, str], datetime],
+                      offsets: dict[tuple[str, str], int | None]) -> str | None:
+    """The zone of the orders' clock, from joined_offsets (non-empty):
+    1. at least TZ_MIN_SHARE of the joined orders agree on one offset: that fixed
+       offset (Etc/GMT+N, any whole hour: Phoenix's UTC-7 included), or for a part-hour
+       offset the first TZ_CANDIDATES zone matching TZ_MIN_SHARE of them;
+    2. else a TZ_CANDIDATES zone whose offset, DST included, matches each order's own
+       offset for at least TZ_MIN_SHARE of them (a clock that follows DST);
+    3. else None: the joined data contradicts every zone tried."""
+    n = len(offsets)
+    counts = Counter(v for v in offsets.values() if v is not None)
+    if counts:
+        modal, k = counts.most_common(1)[0]
+        if k >= TZ_MIN_SHARE * n and (fixed := _fixed_zone(modal)) is not None:
+            return fixed
     for tz in TZ_CANDIDATES:
-        n = sum(abs(to_eastern(fill_times[k], tz) - ts) <= TZ_MATCH for k, ts in first.items())
-        if n > best_n:
-            best, best_n = tz, n
-    return best if best_n >= TZ_MIN_SHARE * len(first) else None
+        hits = sum(v is not None and _zone_offset(fill_times[key], tz) == v for key, v in offsets.items())
+        if hits >= TZ_MIN_SHARE * n:
+            return tz
+    return None
+
+
+def infer_orders_tz(fill_times: dict[tuple[str, str], datetime], fills: Sequence[Fill]) -> str | None:
+    """The zone the orders' naive Fill Times are in, found from the fills they join
+    (joined_offsets, then zone_from_offsets). None when no fill joins or no zone fits."""
+    offsets = joined_offsets(fill_times, fills)
+    return zone_from_offsets(fill_times, offsets) if offsets else None
+
+
+def _dst_caveat(tz: str, fill_times: dict[tuple[str, str], datetime],
+                offsets: dict[tuple[str, str], int | None], placed: Sequence[datetime]) -> str | None:
+    """A warning when a fixed zone was chosen but a DST zone fits the joined orders just
+    as well and would read other orders (outside the joined dates) an hour apart: the
+    fills cover too little of the year to tell the two clocks apart (review minor 2)."""
+    if not tz.startswith("Etc/") and tz != "UTC":
+        return None
+    fixed = _zone_offset(datetime(2026, 1, 1), tz)
+    for cand in TZ_CANDIDATES:
+        if cand.startswith("Etc/") or cand == "UTC":
+            continue
+        if all(v is None or _zone_offset(fill_times[k], cand) == v for k, v in offsets.items()) and any(
+                _zone_offset(p, cand) != fixed for p in placed):
+            return (f"The order file's times were read as {tz} (fixed), from fills that cover only part "
+                    f"of the year; if its clock follows daylight saving ({cand}), the orders outside "
+                    "the fills' dates are an hour off. Pass the order file's time zone (--orders-tz) "
+                    "to be sure.")
+    return None
 
 
 def parse_tradovate_orders(path: Path, source_tz: str | None = None,
@@ -268,7 +341,10 @@ def parse_tradovate_orders(path: Path, source_tz: str | None = None,
     """Parse a Tradovate Orders export (see the block comment above).
 
     source_tz given: its times are read in that zone (an override). Else the zone is
-    inferred from `fills` (infer_orders_tz); else TRADOVATE_ORDERS_TZ, with a warning.
+    found from the filled orders joined to `fills` (joined_offsets, zone_from_offsets).
+    No fill joins (or no fills): TRADOVATE_ORDERS_TZ, with a warning. Fills join but
+    contradict every zone: no orders at all (orders=[], source_tz None), with a warning
+    asking for the zone: a wrong zone would attach stops to the wrong trades.
     The zone used is in the result's source_tz."""
     result = OrderParseResult()
     raws: list[_RawOrder] = []
@@ -287,20 +363,31 @@ def parse_tradovate_orders(path: Path, source_tz: str | None = None,
             except (ValueError, KeyError, InvalidOperation, UnknownSymbol):
                 result.unreadable_rows.append(n)
     tz = source_tz
-    if tz is None and fills:
+    if tz is None:
         times = {(r.fields["account"], r.fields["order_id"]): r.filled for r in raws
                  if r.filled is not None and r.fields["order_id"]}
-        tz = infer_orders_tz(times, fills)
-        if tz is None and times:
+        offsets = joined_offsets(times, fills or [])
+        if not offsets:  # nothing to check against: Tradovate's usual zone, with a warning
+            tz = TRADOVATE_ORDERS_TZ
+            why = ("no fills to check them against" if not fills
+                   else "none of its filled orders matched the fills by order id")
             result.warnings.append(
-                "The order file's times could not be matched to the fills; they were read as "
-                "UTC-5 (Tradovate's usual export zone). Pass the order file's time zone if that is wrong.")
-    if tz is None:
-        tz = TRADOVATE_ORDERS_TZ
-        if not fills:
-            result.warnings.append(
-                "The order file's times were read as UTC-5 (Tradovate's usual export zone): "
-                "no fills to check them against.")
+                f"The order file's times were read as UTC-5 (Tradovate's usual export zone): {why}. "
+                "Pass the order file's time zone (--orders-tz) if that is wrong.")
+        else:
+            tz = zone_from_offsets(times, offsets)
+            if tz is None:  # the joined fills contradict every zone: never guess
+                result.warnings.append(
+                    f"The order file's times don't match the fills in any one time zone "
+                    f"({len(offsets)} filled orders checked), so its {len(raws)} orders were left "
+                    "out of this analysis. Pass the order file's time zone (--orders-tz) to use them.")
+                if result.unreadable_rows:
+                    result.warnings.append(f"{len(result.unreadable_rows)} order row(s) could not be "
+                                           "read and were skipped.")
+                return result
+            caveat = _dst_caveat(tz, times, offsets, [r.placed for r in raws])
+            if caveat:
+                result.warnings.append(caveat)
     result.source_tz = tz
     for r in raws:
         result.orders.append(Order(**r.fields, placed_ts=to_eastern(r.placed, tz),

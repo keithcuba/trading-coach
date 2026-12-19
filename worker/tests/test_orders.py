@@ -84,6 +84,40 @@ def test_preview_reads_the_orders_export(synth):
                               "warnings": []}
 
 
+def _scatter_fill_times(orders: str) -> str:
+    """The orders export with its filled rows' Fill Time shifted by 0..3 hours in turn:
+    joined to the fills, no one zone fits them."""
+    import csv
+    import io
+    from datetime import datetime, timedelta
+    rows = list(csv.reader(io.StringIO(orders)))
+    col = [h.strip() for h in rows[0]].index("Fill Time")
+    n = 0
+    for r in rows[1:]:
+        if r[col].strip():
+            t = datetime.strptime(r[col].strip(), "%m/%d/%Y %H:%M:%S") + timedelta(hours=n % 4)
+            r[col] = t.strftime("%m/%d/%Y %H:%M:%S")
+            n += 1
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    return buf.getvalue()
+
+
+def test_orders_whose_zone_the_fills_contradict_are_left_out(dsn, conn, synth):
+    (fills, orders), _ = synth
+    bad = _scatter_fill_times(orders)
+    r = TestClient(app).post("/preview", files=_files(fills, bad), headers=AUTH)
+    assert r.status_code == 200, r.text
+    o = r.json()["orders"]
+    assert o["n_orders"] == 0 and o["source_tz"] is None
+    assert len(o["warnings"]) == 1 and "left out" in o["warnings"][0]
+    tid = _trader(conn, "user_badzone")
+    out = _upload(conn, tid, fills, bad)
+    assert out["n_orders"] == 0
+    assert any("left out" in w for w in out["warnings"])
+    assert conn.execute("SELECT count(*) FROM orders WHERE trader_id = %s", (tid,)).fetchone()[0] == 0
+
+
 def test_preview_without_orders_says_null(synth):
     (fills, _), _ = synth
     r = TestClient(app).post("/preview", files=_files(fills, None), headers=AUTH)

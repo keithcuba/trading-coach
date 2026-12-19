@@ -36,7 +36,11 @@ Unknown end (a cancelled order with no cancel time, as every cancelled row of a
 Tradovate Orders export is; or a filled one with no fill time): it may have been
 pulled at any moment, so it is taken as in force from its placement (it can be the
 stop working at entry, or the first stop placed after it), but never as still working
-at the exit, so it can't win the M3 preference or widen R. That errs toward the
+at the exit, so it can't win the M3 preference or widen R. Placed before the entry, it
+counts as working at entry only within the bracket window, SLACK before it (a bracket
+stop sent with the entry order; whole-second stamps can read up to a second early):
+one placed and pulled earlier (a cancelled stop entry order, a stale stop from before
+the fills begin) may have been gone long before the entry, so it is ignored. That errs toward the
 smaller, earlier R only where the history says nothing more; it never makes R larger
 than a stop seen to be in force. A row marked modified (the export shows only the
 order's final state after modifies it doesn't list) never sets R: its stop price is
@@ -79,7 +83,8 @@ from coach_engine.contracts import CONTRACT_SPECS
 from coach_engine.models import STOP_TYPES, Decision, Order, Trade
 
 MATCH_SHARE = Decimal("0.8")
-SLACK = timedelta(seconds=2)  # an OCO cancel just after the exit; a cancel/replace gap
+SLACK = timedelta(seconds=2)  # an OCO cancel just after the exit; a cancel/replace gap;
+# the bracket window for an unknown-end stop placed before the entry
 
 
 def _usable(o: Order) -> bool:
@@ -170,7 +175,8 @@ def _protective(t: Trade, rows: Sequence[_Row], prev_exit: datetime | None) -> _
 
     at_entry = [r for r in mine if r.placed <= t.entry_ts
                 and _after_prev_exit(r.placed, prev_exit, t.entry_ts)
-                and (r.end is None or r.end > t.entry_ts)]
+                and (r.end > t.entry_ts if r.end is not None
+                     else not r.ended_unseen or t.entry_ts - r.placed <= SLACK)]
     opened = [r for r in mine if t.entry_ts < r.placed]
     if at_entry:  # in force together: prefer one still working at the exit (M3)
         initial = min(at_entry, key=lambda r: (not to_exit(r), abs(r.placed - t.entry_ts)))
