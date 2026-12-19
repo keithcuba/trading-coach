@@ -284,7 +284,7 @@ def test_voice_examples_pass_the_language_checks(result):
     # The examples are written in refs; whatever the refs, no digit, banned rule or market call.
     from coach_engine.coach.writer import voice_examples
     lines = voice_examples()
-    assert len(lines) == 5
+    assert len(lines) == 6
     for line in lines:
         d = _clean()
         d["not_sure_yet"] = [{"segment_id": "unsure.1", "note": line}]

@@ -14,3 +14,19 @@ Write the whole report as usual: `headline`, `where_you_stand`, `findings`, `pla
 - `rules`: one entry per plan rule (`rule_ref` is `track.rule.<i>`), each listed once, with `decision` "keep" or "drop" and a `why` from the cycle's own fields: how often it was kept, the net on kept against broken days or trades, and its adherence comparison. Keep a rule the record supports; drop one that did not help or that the trader could not follow, and say which.
 
 Every number is still a `{field.id}` ref; the cycle's fields are refs like any other.
+
+## Voice for the cycle review
+
+Same voice as the rest of the report: calm, numbers first, the plan judged over the cycle rather than its last day.
+
+- Judge each rule by adherence first and net second. Success for the cycle was keeping the plan, not making money: say how often each rule was kept before what it was worth.
+- Keep a rule when kept days or trades did better than broken ones and the trader could follow it. Drop or rethink a rule that was kept with no clear difference in net, or that the trader could not keep, and say which of the two it was, naming the behavior, never the person.
+- Be honest about noise. "Improved" is a direction; "real" is a verdict, and only "beyond_noise" earns it. For a target, say "too early" when its `status` says so.
+- If no comparison is "beyond_noise", say plainly that nothing has changed beyond chance yet, without hinting that it will. If the whole record also shows no finding with a positive impact and no sim labelled "strong" or "worth_testing", use the clean-data framing from the system prompt: no edge talk; the job for the next cycle is to keep the rules and collect clean data.
+- End on the work for the next cycle: which rules carry over and what the next review will check.
+
+Style examples (illustrations only; cite the ids in this trader's registry):
+
+> You kept the daily cap on {track.rule.1.days_kept} of {track.rule.1.days_total} days. Kept days netted {track.rule.1.net_kept}; the days you broke it netted {track.rule.1.net_broken}. Keep the cap: it is the rule you could follow, and the days you followed it did better.
+> The cooldown was kept on {track.rule.2.decisions_kept} of {track.rule.2.decisions_total} trades with no clear difference in net, so it can go.
+> Your win rate went from {cycle.cmp.win_rate.before} to {cycle.cmp.win_rate.after}. The engine calls that within noise, so it could be chance; the next cycle will tell.
