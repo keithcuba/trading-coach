@@ -233,17 +233,19 @@ def _names_account(texts: list[str], matcher: _NameMatcher) -> bool:
 
 
 def _report_prose(report: ResolvedReport) -> list[str]:
-    """The previous report's own words and figures, plus its ids (a caller-built report
-    may hold anything there), without JSON keys, rule specs or the fixed footer: each
+    """The previous report's own words and figures, plus its ids and display fields (a
+    caller-built report may hold anything there), without JSON keys, rule specs or the fixed footer: each
     text that could name an account, on its own."""
     texts = [report.headline]
     for s in report.where_you_stand:
         texts += [s.field_id, s.display]
     for f in report.findings:
-        texts += [f.finding_id, f.title, f.evidence, f.cost.field_id, f.cost.display, f.confidence_from]
+        texts += [f.finding_id, f.title, f.evidence, f.cost.field_id, f.cost.display, f.confidence_from,
+                  f.confidence or "", f.confidence_label or ""]
     for r in report.playbook:
-        texts += [r.why, *r.based_on]
-    texts += [x for t in report.next_100 for x in (t.target_id, t.why)]
+        texts += [r.why, *r.based_on, r.rule_text or ""]
+    texts += [x for t in report.next_100
+              for x in (t.target_id, t.why, t.baseline_display or "", t.target_display or "")]
     texts += [x for u in report.not_sure_yet for x in (u.segment_id, u.note)]
     return texts
 

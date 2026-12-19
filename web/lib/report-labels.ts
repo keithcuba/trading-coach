@@ -1,10 +1,11 @@
 /**
- * Fixed words for the report page: names for field ids, rule sentences and
- * confidence chips. No number is formatted here; a rule's own parameter (a
- * count of trades, minutes, an R multiple, a clock time) is printed exactly as
- * the engine wrote it in the rule spec.
+ * Fixed words for the report page: names for field ids and fixed sentences.
+ * No number is formatted here. Confidence names and rule sentences come from
+ * the engine (ResolvedReport confidence_label, rule_text); legacyRuleText is
+ * only the fallback for a report stored before the engine wrote rule_text, and
+ * prints a rule's own parameter exactly as the stored rule spec holds it.
  */
-import type { ConfidenceLabel, RuleSpec } from "@/lib/report-types";
+import type { RuleSpec } from "@/lib/report-types";
 
 const LEAF_LABELS: Record<string, string> = {
   net: "Net P&L",
@@ -64,8 +65,11 @@ export function targetLabel(targetId: string): string {
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
 const hhmm = (t: string | undefined) => (t ?? "").slice(0, 5);
 
-/** The rule as a sentence. Parameters are printed as written in the spec. */
-export function ruleText(rule: RuleSpec): string {
+/**
+ * The rule as a sentence, for a report stored without the engine's rule_text.
+ * Parameters are printed as written in the spec.
+ */
+export function legacyRuleText(rule: RuleSpec): string {
   switch (rule.kind) {
     case "cap_per_day":
       if (rule.n !== undefined) return `At most ${rule.n} ${plural(rule.n, "trade", "trades")} a day`;
@@ -89,16 +93,10 @@ export function ruleText(rule: RuleSpec): string {
   return humanize(rule.kind);
 }
 
-export const CONFIDENCE_TEXT: Record<ConfidenceLabel, string> = {
-  strong: "Strong",
-  worth_testing: "Worth testing",
-  too_early: "Too early to tell",
-  none: "Not clear",
-};
-
-export function confidenceText(label: ConfidenceLabel | undefined): string {
-  return label ? CONFIDENCE_TEXT[label] : "Confidence not available";
-}
+/** The chip of a finding stored without the engine's confidence_label. */
+export const NO_CONFIDENCE = "Confidence not available";
+/** A next-100 target with no baseline (the new-trader starter goal). */
+export const NO_BASELINE = "No baseline yet";
 
 export const HELD_MESSAGE = "Your report needs a manual check; we'll email you.";
 export const FAILED_MESSAGE = "We couldn't finish this report. Please try uploading again, or contact support.";

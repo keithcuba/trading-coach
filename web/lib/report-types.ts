@@ -2,7 +2,12 @@
  * The report the worker stores in reports.report_enc (docs/worker-contract.md):
  * coach_engine.coach.resolve.ResolvedReport for a ready report, outcome codes
  * only for a held one. Every number the trader sees is already a display
- * string here; the web never formats a number (spec §9.3, §9.4).
+ * string here; the web never formats a number (spec §9.3, §9.4), and never
+ * opens the EngineResult for display.
+ *
+ * The display fields (confidence, confidence_label, rule_text,
+ * baseline_display, target_display) are optional: reports stored before the
+ * engine wrote them lack them, and the page falls back.
  */
 import { z } from "zod";
 
@@ -21,6 +26,8 @@ const rule = z
   })
   .loose();
 
+export const CONFIDENCE_LABELS = ["strong", "worth_testing", "too_early", "none"] as const;
+
 export const resolvedReportSchema = z.object({
   headline: z.string(),
   where_you_stand: z.array(stat),
@@ -31,10 +38,22 @@ export const resolvedReportSchema = z.object({
       evidence: z.string(),
       cost: stat,
       confidence_from: z.string(),
+      /** The label code, for styling the chip only; an unknown code is styled as unknown. */
+      confidence: z.string().nullish(),
+      confidence_label: z.string().nullish(),
     }),
   ),
-  playbook: z.array(z.object({ rule, why: z.string(), based_on: z.array(z.string()) })),
-  next_100: z.array(z.object({ target_id: z.string(), why: z.string() })),
+  playbook: z.array(z.object({ rule, why: z.string(), based_on: z.array(z.string()), rule_text: z.string().nullish() })),
+  next_100: z.array(
+    z.object({
+      target_id: z.string(),
+      why: z.string(),
+      /** null: the target has no baseline (the new-trader starter goal). */
+      baseline_display: z.string().nullish(),
+      /** The target for the next 100 trades. */
+      target_display: z.string().nullish(),
+    }),
+  ),
   not_sure_yet: z.array(z.object({ segment_id: z.string(), note: z.string() })),
   footer: z.string(),
 });
@@ -42,16 +61,7 @@ export const resolvedReportSchema = z.object({
 export type ResolvedReport = z.infer<typeof resolvedReportSchema>;
 export type RuleSpec = ResolvedReport["playbook"][number]["rule"];
 
-export type ConfidenceLabel = "strong" | "worth_testing" | "too_early" | "none";
+export type ConfidenceLabel = (typeof CONFIDENCE_LABELS)[number];
 
 /** What the report page renders. Only display strings and fixed labels. */
-export type ReportView =
-  | { status: "pending" }
-  | { status: "held" }
-  | { status: "failed" }
-  | {
-      status: "ready";
-      report: ResolvedReport;
-      /** finding_id -> confidence label, read from the EngineResult (a text field). */
-      confidence: Record<string, ConfidenceLabel | undefined>;
-    };
+export type ReportView = { status: "pending" } | { status: "held" } | { status: "failed" } | { status: "ready"; report: ResolvedReport };

@@ -7,10 +7,10 @@ import { ReportBody } from "@/components/report/report-body";
 import { createDb, type Db } from "@/db";
 import * as s from "@/db/schema";
 import { LocalKeyWrapper, encryptJson } from "@/lib/crypto";
-import { FAILED_MESSAGE, HELD_MESSAGE, ruleText, statLabel, targetLabel } from "@/lib/report-labels";
+import { FAILED_MESSAGE, HELD_MESSAGE, legacyRuleText, statLabel, targetLabel } from "@/lib/report-labels";
 import type { ReportView } from "@/lib/report-types";
 import { findOwnReport, reportView } from "@/lib/reports";
-import { READY_REPORT } from "@/test/fixtures/report";
+import { LEGACY_REPORT, READY_REPORT } from "@/test/fixtures/report";
 import { seedReport, seedTraderEverywhere } from "@/test/seed";
 
 let db: Db;
@@ -50,18 +50,47 @@ describe("authorization", () => {
 });
 
 describe("reportView", () => {
-  it("opens a ready report with the row's context and reads confidence labels from the engine result", async () => {
+  it("opens a ready report with the row's context, display fields included", async () => {
     const { trader, ready } = await seedTraderEverywhere(db, wrapper);
     const view = await reportView(ready, wrapper);
     expect(view.status).toBe("ready");
     if (view.status !== "ready") return;
-    expect(view.report.headline).toBe(READY_REPORT.headline);
-    expect(view.confidence).toEqual({ "find.1": "strong", "find.2": "worth_testing" });
+    expect(view.report).toEqual(READY_REPORT);
+    expect(Object.keys(view)).toEqual(["status", "report"]);
     // An envelope sealed for another trader does not open: it becomes "failed", never another's data.
     const other = await seedTraderEverywhere(db, wrapper);
     const moved = { ...ready, traderId: other.trader.id };
     expect(await reportView(moved, wrapper)).toEqual({ status: "failed" });
     expect(trader.id).not.toBe(other.trader.id);
+  });
+
+  it("never opens engine_result_enc: a report renders even when it can't be opened", async () => {
+    const { trader, ready } = await seedTraderEverywhere(db, wrapper);
+    // Sealed for another trader's context: decrypting it would throw.
+    const foreign = await encryptJson({ registry: {} }, wrapper, { table: "reports", traderId: crypto.randomUUID() });
+    const [row] = await db
+      .update(s.reports)
+      .set({ engineResultEnc: foreign })
+      .where(eq(s.reports.id, ready.id))
+      .returning();
+    const view = await reportView(row, wrapper);
+    expect(view.status).toBe("ready");
+    expect(trader.id).toBe(row.traderId);
+  });
+
+  it("opens a report stored before the display fields existed", async () => {
+    const { trader } = await seedTraderEverywhere(db, wrapper);
+    const [row] = await db
+      .insert(s.reports)
+      .values({
+        traderId: trader.id,
+        kind: "initial",
+        status: "ready",
+        reportEnc: await encryptJson(LEGACY_REPORT, wrapper, { table: "reports", traderId: trader.id }),
+      })
+      .returning();
+    const view = await reportView(row, wrapper);
+    expect(view).toEqual({ status: "ready", report: LEGACY_REPORT });
   });
 
   it("never decrypts a held report", async () => {
@@ -108,7 +137,7 @@ describe("ReportBody", () => {
   });
 
   it("renders a ready report in the spec §8.4 order, ending with the footer", () => {
-    const out = html({ status: "ready", report: READY_REPORT, confidence: { "find.1": "strong", "find.2": "worth_testing" } });
+    const out = html({ status: "ready", report: READY_REPORT });
     const order = ["headline", "where-you-stand", "findings", "playbook", "next-100", "not-sure-yet", "footer"].map((id) =>
       out.indexOf(`data-section="${id}"`),
     );
@@ -122,9 +151,56 @@ describe("ReportBody", () => {
   });
 
   it("the shared mode has no adopt checkboxes", () => {
-    const out = html({ status: "ready", report: READY_REPORT, confidence: {} }, "shared");
+    const out = html({ status: "ready", report: READY_REPORT }, "shared");
     expect(out).not.toContain('type="checkbox"');
     expect(out).toContain("At most 2 trades a day");
+  });
+
+  it("shows the engine's display strings as they are", () => {
+    const report = {
+      ...READY_REPORT,
+      findings: [{ ...READY_REPORT.findings[0], confidence: "too_early", confidence_label: "ENGINE CHIP" }],
+      playbook: [{ ...READY_REPORT.playbook[0], rule_text: "ENGINE RULE SENTENCE" }],
+    };
+    const out = html({ status: "ready", report });
+    expect(text(out)).toContain("ENGINE CHIP");
+    expect(out).toContain("chip-too_early");
+    expect(text(out)).toContain("ENGINE RULE SENTENCE");
+    expect(text(out)).not.toContain("At most 2 trades a day");
+  });
+
+  it("the next-100 table has baseline and target columns for the next 100 trades", () => {
+    const report = {
+      ...READY_REPORT,
+      next_100: [
+        ...READY_REPORT.next_100,
+        { target_id: "target.starter_trades", why: "Build the record.", baseline_display: null, target_display: "50" },
+      ],
+    };
+    const out = html({ status: "ready", report });
+    const table = out.slice(out.indexOf('<table class="targets"'), out.indexOf("</table>"));
+    const headers = [...table.matchAll(/<th scope="col"[^>]*>(.*?)<\/th>/g)].map((m) => text(m[1]).trim());
+    expect(headers).toEqual(["Metric", "Now", "Target, next 100 trades", "Why"]);
+    const rows = [...table.matchAll(/<tr>(.*?)<\/tr>/g)].slice(1).map((m) => text(m[1]).replace(/\s+/g, " ").trim());
+    expect(rows).toEqual([
+      "Win rate 41.7% 45.0% Aim for 45.0% against 41.7% now.",
+      "Trades per day 3.40 2.00 Aim for 2.00 against 3.40 now.",
+      "Starter trades No baseline yet 50 Build the record.",
+    ]);
+  });
+
+  it("a report stored before the display fields renders with fallbacks", () => {
+    const out = html({ status: "ready", report: LEGACY_REPORT });
+    expect(text(out)).toContain("Confidence not available");
+    expect(out).toContain("chip-unknown");
+    // the rule sentence is built from the stored rule spec
+    expect(text(out)).toContain("At most 2 trades a day");
+    expect(text(out)).toContain("No new trades from 09:30 to 09:40 ET");
+    // no target columns without the engine's strings: never computed here
+    const table = out.slice(out.indexOf('<table class="targets"'), out.indexOf("</table>"));
+    expect(table).not.toContain("Now");
+    expect(text(table)).toContain("Win rate");
+    expect(text(table)).toContain("Aim for 45.0% against 41.7% now.");
   });
 });
 
@@ -134,11 +210,11 @@ describe("labels", () => {
     expect(statLabel("acct.ACC1.max_dd_eod")).toBe("Max drawdown (end of day) · ACC1");
     expect(statLabel("core.some_new_thing")).toBe("Some new thing");
     expect(targetLabel("target.trades_per_day")).toBe("Trades per day");
-    expect(ruleText({ kind: "cap_per_day", n: 1 })).toBe("At most 1 trade a day");
-    expect(ruleText({ kind: "daily_stop", r_multiple: "1.5" })).toBe("Stop for the day once you are down 1.5R");
-    expect(ruleText({ kind: "skip_window", start: "09:30:00", end: "09:40:00" })).toBe("No new trades from 09:30 to 09:40 ET");
-    expect(ruleText({ kind: "cooldown", minutes: 10 })).toContain("10 minutes");
-    expect(ruleText({ kind: "max_size", n: 2 })).toBe("Trade at most 2 contracts");
-    expect(ruleText({ kind: "no_size_up_after_loss" })).toBe("Don't size up after a loss");
+    expect(legacyRuleText({ kind: "cap_per_day", n: 1 })).toBe("At most 1 trade a day");
+    expect(legacyRuleText({ kind: "daily_stop", r_multiple: "1.5" })).toBe("Stop for the day once you are down 1.5R");
+    expect(legacyRuleText({ kind: "skip_window", start: "09:30:00", end: "09:40:00" })).toBe("No new trades from 09:30 to 09:40 ET");
+    expect(legacyRuleText({ kind: "cooldown", minutes: 10 })).toContain("10 minutes");
+    expect(legacyRuleText({ kind: "max_size", n: 2 })).toBe("Trade at most 2 contracts");
+    expect(legacyRuleText({ kind: "no_size_up_after_loss" })).toBe("Don't size up after a loss");
   });
 });
