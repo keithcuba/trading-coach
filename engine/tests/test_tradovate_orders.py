@@ -235,7 +235,8 @@ def test_orders_are_dropped_when_joined_fills_contradict_every_zone(tmp_path):
     write(p, rows)
     res = parse_tradovate_orders(p, None, fills)
     assert res.orders == [] and res.source_tz is None
-    assert len(res.warnings) == 1 and "--orders-tz" in res.warnings[0] and "left out" in res.warnings[0]
+    assert len(res.warnings) == 1 and "left out" in res.warnings[0]
+    assert "--orders-tz" not in res.warnings[0] and res.warning_codes == ["orders_dropped"]
     # the override still reads them
     assert len(parse_tradovate_orders(p, "Etc/GMT+5", fills).orders) == 4
 
@@ -246,6 +247,18 @@ def test_zone_defaults_to_utc5_when_no_order_filled(tmp_path):
     write(p, [row("401", "Sell", "Stop", "Canceled", T0, stop="7790.00")])
     res = parse_tradovate_orders(p, None, _trade_fills())
     assert res.source_tz == TRADOVATE_ORDERS_TZ and "UTC-5" in res.warnings[0]
+
+
+def test_zone_defaults_to_utc5_when_every_joined_offset_misses_the_match(tmp_path):
+    # review minor 1: every joined order's fill is 30 s off a whole minute (outside the
+    # 2 s match): no usable offset, so it behaves as no joined fills: UTC-5, warned
+    p = tmp_path / "Orders.csv"
+    write(p, _trade_rows())
+    skewed = [f.model_copy(update={"ts": f.ts + timedelta(seconds=30)}) for f in _trade_fills()]
+    res = parse_tradovate_orders(p, None, skewed)
+    assert res.source_tz == TRADOVATE_ORDERS_TZ and res.orders
+    assert res.warning_codes == ["tz_defaulted"] and "UTC-5" in res.warnings[0]
+    assert "--orders-tz" not in res.warnings[0]
 
 
 def test_zone_matches_any_fill_of_a_multi_fill_order(tmp_path):
@@ -415,6 +428,21 @@ def test_cli_reads_the_real_layout_without_a_map(tmp_path, capsys):
     assert data["meta"]["r_source"] == "order_stop"
     assert data["meta"]["r"]["MES"]["n_matched"] == 15
     assert data["exits"]["n_classified"] == 15 and data["exits"]["n_plan"] == 10
+
+
+def test_cli_appends_the_orders_tz_hint(tmp_path, capsys):
+    _cli_inputs(tmp_path)
+    # fills whose order ids join nothing: the UTC-5 default warning, with the CLI's hint
+    f = tmp_path / "fills.csv"
+    lines = f.read_text().splitlines()
+    f.write_text("\n".join(lines[:1] + [",".join(c[:4] + ["x" + c[4]] + c[5:])
+                                        for c in (ln.split(",") for ln in lines[1:])]) + "\n")
+    code = main(["analyze", str(tmp_path / "fills.csv"), "--platform", "tradovate",
+                 "--orders", str(tmp_path / "Orders.csv")])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    msgs = [w["message"] for w in json.loads(out)["warnings"]]
+    assert any("UTC-5" in m and "--orders-tz" in m for m in msgs), msgs
 
 
 def test_cli_orders_tz_overrides(tmp_path, capsys):

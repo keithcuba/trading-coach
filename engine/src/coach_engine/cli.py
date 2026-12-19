@@ -157,6 +157,14 @@ def _check_tz(tz: str | None) -> None:
         raise InputError(f"unknown time zone {tz!r} (use an IANA name such as America/New_York)") from None
 
 
+# CLI advice appended to the engine's neutral order warnings, by warning code
+_ORDERS_TZ_HINTS = {
+    "orders_dropped": " Pass the order file's time zone (--orders-tz) to use them.",
+    "tz_defaulted": " Pass the order file's time zone (--orders-tz) if that is wrong.",
+    "dst_caveat": " Pass the order file's time zone (--orders-tz) to be sure.",
+}
+
+
 def _parse_orders(args: argparse.Namespace, fills: list) -> tuple[list[Order] | None, list[WarningItem]]:
     """The order history named by --orders, or None without one."""
     if args.orders is None:
@@ -177,7 +185,8 @@ def _parse_orders(args: argparse.Namespace, fills: list) -> tuple[list[Order] | 
             raise InputError(f"cannot read {path}: {e}") from None
         except ValueError as e:
             raise InputError(f"{path}: {e}") from None
-        return res.orders, [WarningItem(message=w, file=path.name) for w in res.warnings]
+        return res.orders, [WarningItem(message=w + _ORDERS_TZ_HINTS.get(c, ""), file=path.name)
+                            for w, c in zip(res.warnings, res.warning_codes, strict=True)]
     if args.orders_map is None:
         raise InputError("--orders-map is required with --orders (not a Tradovate Orders export)")
     map_path = Path(args.orders_map)

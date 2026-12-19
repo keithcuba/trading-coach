@@ -111,10 +111,14 @@ def test_orders_whose_zone_the_fills_contradict_are_left_out(dsn, conn, synth):
     o = r.json()["orders"]
     assert o["n_orders"] == 0 and o["source_tz"] is None
     assert len(o["warnings"]) == 1 and "left out" in o["warnings"][0]
+    assert "--orders-tz" not in o["warnings"][0]
+    assert "Set Tradovate's display time zone to your usual zone, export the Orders again, " \
+           "and upload it with the fills from the same export." in o["warnings"][0]
     tid = _trader(conn, "user_badzone")
     out = _upload(conn, tid, fills, bad)
     assert out["n_orders"] == 0
     assert any("left out" in w for w in out["warnings"])
+    assert not any("--orders-tz" in w for w in out["warnings"])
     assert conn.execute("SELECT count(*) FROM orders WHERE trader_id = %s", (tid,)).fetchone()[0] == 0
 
 

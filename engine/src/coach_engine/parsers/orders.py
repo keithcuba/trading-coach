@@ -65,6 +65,9 @@ class OrderColumnMap(BaseModel):
 class OrderParseResult(BaseModel):
     orders: list[Order] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # a stable code per warning, parallel to `warnings` (the text is neutral: callers
+    # add surface-specific advice by code, e.g. the CLI's --orders-tz hint)
+    warning_codes: list[str] = Field(default_factory=list)
     unreadable_rows: list[int] = Field(default_factory=list)  # 1-based data rows, header excluded
     source_tz: str | None = None  # the zone the times were read in
 
@@ -165,6 +168,11 @@ def parse_orders(path: Path, cmap: OrderColumnMap, source_tz: str | None) -> Ord
 # shared by >= 90% -> that fixed zone, else a named zone whose DST pattern fits, else
 # the orders are dropped with a warning (parse_tradovate_orders). With no fill to join:
 # TRADOVATE_ORDERS_TZ, with a warning.
+
+WARN_ORDERS_DROPPED = "orders_dropped"  # fills contradict every zone: orders left out
+WARN_TZ_DEFAULTED = "tz_defaulted"  # nothing to check against: read as UTC-5
+WARN_DST_CAVEAT = "dst_caveat"  # a fixed zone fits, a DST zone might too
+WARN_ROWS_SKIPPED = "rows_skipped"
 
 TRADOVATE_ORDERS_SIGNATURE = ("orderId", "Order ID", "Account", "B/S", "Contract", "Type",
                               "Status", "Timestamp", "Fill Time", "Stop Price")
@@ -323,7 +331,9 @@ def _dst_caveat(tz: str, fill_times: dict[tuple[str, str], datetime],
     fills cover too little of the year to tell the two clocks apart (review minor 2)."""
     if not tz.startswith("Etc/") and tz != "UTC":
         return None
-    fixed = _zone_offset(datetime(2026, 1, 1), tz)
+    if not fill_times:
+        return None
+    fixed = _zone_offset(next(iter(fill_times.values())), tz)  # fixed zones have no year
     for cand in TZ_CANDIDATES:
         if cand.startswith("Etc/") or cand == "UTC":
             continue
@@ -331,8 +341,7 @@ def _dst_caveat(tz: str, fill_times: dict[tuple[str, str], datetime],
                 _zone_offset(p, cand) != fixed for p in placed):
             return (f"The order file's times were read as {tz} (fixed), from fills that cover only part "
                     f"of the year; if its clock follows daylight saving ({cand}), the orders outside "
-                    "the fills' dates are an hour off. Pass the order file's time zone (--orders-tz) "
-                    "to be sure.")
+                    "the fills' dates are an hour off.")
     return None
 
 
@@ -367,27 +376,32 @@ def parse_tradovate_orders(path: Path, source_tz: str | None = None,
         times = {(r.fields["account"], r.fields["order_id"]): r.filled for r in raws
                  if r.filled is not None and r.fields["order_id"]}
         offsets = joined_offsets(times, fills or [])
-        if not offsets:  # nothing to check against: Tradovate's usual zone, with a warning
+        # no joined order, or none with a fill within TZ_MATCH of a whole minute: nothing usable
+        if not any(v is not None for v in offsets.values()):  # nothing to check against: Tradovate's usual zone, with a warning
             tz = TRADOVATE_ORDERS_TZ
             why = ("no fills to check them against" if not fills
-                   else "none of its filled orders matched the fills by order id")
+                   else "none of its filled orders matched the fills by order id and time")
             result.warnings.append(
                 f"The order file's times were read as UTC-5 (Tradovate's usual export zone): {why}. "
-                "Pass the order file's time zone (--orders-tz) if that is wrong.")
+                "That may be wrong if the account's display zone was changed.")
+            result.warning_codes.append(WARN_TZ_DEFAULTED)
         else:
             tz = zone_from_offsets(times, offsets)
             if tz is None:  # the joined fills contradict every zone: never guess
                 result.warnings.append(
                     f"The order file's times don't match the fills in any one time zone "
                     f"({len(offsets)} filled orders checked), so its {len(raws)} orders were left "
-                    "out of this analysis. Pass the order file's time zone (--orders-tz) to use them.")
+                    "out of this analysis. The order file's time zone is needed to use them.")
+                result.warning_codes.append(WARN_ORDERS_DROPPED)
                 if result.unreadable_rows:
                     result.warnings.append(f"{len(result.unreadable_rows)} order row(s) could not be "
                                            "read and were skipped.")
+                    result.warning_codes.append(WARN_ROWS_SKIPPED)
                 return result
             caveat = _dst_caveat(tz, times, offsets, [r.placed for r in raws])
             if caveat:
                 result.warnings.append(caveat)
+                result.warning_codes.append(WARN_DST_CAVEAT)
     result.source_tz = tz
     for r in raws:
         result.orders.append(Order(**r.fields, placed_ts=to_eastern(r.placed, tz),
@@ -395,4 +409,5 @@ def parse_tradovate_orders(path: Path, source_tz: str | None = None,
     if result.unreadable_rows:
         result.warnings.append(
             f"{len(result.unreadable_rows)} order row(s) could not be read and were skipped.")
+        result.warning_codes.append(WARN_ROWS_SKIPPED)
     return result

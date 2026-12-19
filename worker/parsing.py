@@ -173,6 +173,12 @@ class ParsedOrders:
                 "warnings": [w["message"] for w in self.warnings]}
 
 
+# web advice appended to the engine's neutral order warnings, by warning code
+WEB_ORDERS_TZ_ADVICE = (" Set Tradovate's display time zone to your usual zone, export the Orders "
+                        "again, and upload it with the fills from the same export.")
+_ORDERS_TZ_CODES = {"orders_dropped", "tz_defaulted", "dst_caveat"}
+
+
 def parse_orders_upload(name: str, path: Path, fills: list[Fill] | None = None) -> ParsedOrders:
     """Parse an orders export (display name, path), with the fills uploaded beside it
     (to find its time zone). Raises BadInput for a file that isn't a Tradovate Orders
@@ -197,7 +203,8 @@ def parse_orders_upload(name: str, path: Path, fills: list[Fill] | None = None) 
     # no orders and no zone: the fills joined but contradict every zone, so the engine
     # left the orders out with a warning (never guessing UTC-5); the upload goes on
     return ParsedOrders(file=name, orders=res.orders, unreadable_rows=res.unreadable_rows,
-                        warnings=[{"message": w, "file": name} for w in res.warnings],
+                        warnings=[{"message": w + (WEB_ORDERS_TZ_ADVICE if c in _ORDERS_TZ_CODES else ""), "file": name}
+                                  for w, c in zip(res.warnings, res.warning_codes, strict=True)],
                         source_tz=res.source_tz)
 
 
