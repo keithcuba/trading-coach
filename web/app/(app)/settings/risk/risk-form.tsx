@@ -9,7 +9,7 @@ type Values = { basis: RiskBasis; riskPerTradeUsd: string; statedStopPts: string
 
 const BASES: { value: RiskBasis; label: string; hint: string }[] = [
   { value: "usd", label: "Dollars per trade", hint: "The same dollars at any size: more contracts, tighter stop." },
-  { value: "points", label: "Points", hint: "The same stop at any size: more contracts, more dollars." },
+  { value: "points", label: "Points", hint: "The same stop at any size: more contracts, more dollars. Best if you trade one market." },
 ];
 const REWARDS = ["1", "2", "3", "4", "5"];
 
@@ -47,6 +47,10 @@ export function RiskForm({ saved }: { saved: Values }) {
         startTransition(() => formAction(data));
       }}
     >
+      <p className="hint">
+        A change applies to your next report. A plan you already adopted keeps the risk it started with until you adopt a new
+        one.
+      </p>
       <fieldset>
         <legend>How do you set your risk?</legend>
         {BASES.map((b) => (
@@ -73,7 +77,7 @@ export function RiskForm({ saved }: { saved: Values }) {
           <span id={`${field}-hint`} className="hint">
             {values.basis === "usd"
               ? "The most you plan to lose on a trade, all contracts together, e.g. 200."
-              : "How far your stop is from your entry, e.g. 4. It applies to every contract you trade."}
+              : "How far your stop is from your entry, e.g. 4. The same number is used on every market: 4 points is $200 on ES but $4,000 on CL. If you trade more than one, set dollars instead."}
           </span>
           <input
             key={field}
@@ -117,7 +121,13 @@ export function RiskForm({ saved }: { saved: Values }) {
           <button type="submit" disabled={pending}>
             Save risk plan
           </button>
-          <span role="status">{state.savedAt && !touched && !pending ? "Saved. Your next report will use it." : ""}</span>
+          <span role="status">
+            {state.savedAt && !touched && !pending
+              ? state.cleared
+                ? "Saved with no risk set. Your next report will estimate 1R from your record."
+                : "Saved. Your next report will use it."
+              : ""}
+          </span>
         </div>
       </fieldset>
 

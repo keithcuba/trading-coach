@@ -99,6 +99,27 @@ def test_order_stops_wider_than_the_plan_are_counted():
     assert (r.risk.n_stops, r.risk.n_stops_over_risk) == (15, 4)  # $30 on four, $20 on the rest
 
 
+def test_a_trade_copied_across_accounts_is_one_decision():
+    fills, entries = _history(n_days=5)
+    accts = ["COPY-A", "COPY-B", "COPY-C"]
+    copies = [f.model_copy(update={"account": a}) for a in accts for f in fills]
+    wide = [stop("S", D(4994), t + timedelta(seconds=1)).model_copy(update={"account": a})
+            for a in accts for t in entries]
+    k = analyze(copies, {}, risk_per_trade_usd=D(20), orders=wide).risk
+    assert (k.n, k.n_stops, k.n_stops_over_risk, k.sizes[0].n) == (15, 15, 15, 15)
+
+
+def test_sizes_leave_out_copies_of_different_sizes():
+    one, three = trades([(8, 1), (-4, 1)]), trades([(8, 3), (-4, 3)])
+    fills = one + [f.model_copy(update={"account": "RISK-0002"}) for f in three]
+    assert analyze(fills, {}, risk_per_trade_usd=D(200)).risk.sizes == []  # not "2 ES", which nobody traded
+
+
+@pytest.mark.parametrize("value,text", [("200", "$200"), ("187.5", "$187.50"), ("25.00", "$25"), ("1200", "$1,200")])
+def test_amounts_show_the_traders_own_number(value, text):
+    assert format_value(Field(value=D(value), kind="amount")) == text
+
+
 def test_reward_alone_is_measured_in_the_records_1r():
     r = run([(-4, 1), (8, 1), (4, 1)], reward_r=D(2))
     assert (r.risk.basis, r.meta.r_source) == ("record", "median_loss")

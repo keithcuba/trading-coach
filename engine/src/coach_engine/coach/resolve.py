@@ -7,8 +7,8 @@ the same shape, ids and rule specs kept as they are, plus the report footer.
 Display rules (rounding is ROUND_HALF_UP on Decimal; negatives use U+2212 "−"):
 - usd: always signed, "$", thousands commas; whole dollars at $100 or more
   ("−$1,510", "+$290"), cents below ("−$45.20", "+$7.05"); zero is "$0".
-- amount: dollars that are neither gained nor lost (a planned risk or target): as usd
-  without the sign ("$200").
+- amount: dollars that are neither gained nor lost (a planned risk or target): no sign,
+  cents only when there are any ("$200", "$187.50").
 - pct: the value is a fraction, shown x100 to one decimal ("29.9%").
 - pts: two decimals and " pt" ("3.50 pt"). ratio: two decimals and ":1" ("2.31:1").
 - num: two decimals, no unit ("3.20"). r: two decimals and "R" ("−1.00R").
@@ -171,6 +171,12 @@ def _usd_mag(v: Decimal) -> str:
     return f"${_round(abs(v), _ONE):,.0f}" if cents >= 100 else f"${cents:,.2f}"
 
 
+def _amount(v: Decimal) -> str:
+    """A planned amount as the trader would type it: "$200", "$187.50"."""
+    cents = _round(abs(v), _CENT)
+    return f"${cents:,.0f}" if cents == cents.to_integral_value() else f"${cents:,.2f}"
+
+
 def _usd(v: Decimal) -> str:
     r = _round(v, _CENT)
     if r == 0:
@@ -206,7 +212,7 @@ def format_value(field: Field, unsigned: bool = False) -> str:
     if kind == "usd":
         return _usd_mag(d) if unsigned else _usd(d)
     if kind == "amount":
-        return _usd_mag(d)
+        return _amount(d)
     if kind == "pct":
         r = _round(d * 100, _TENTH)
         return _signed(r, f"{abs(r)}%")

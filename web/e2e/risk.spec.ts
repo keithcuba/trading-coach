@@ -25,11 +25,16 @@ test("risk plan: $200 is 4 points on 1 ES and 2 on 2, points keep the stop, and 
   await expect(form.getByLabel("Risk per trade ($)")).toHaveValue("200");
   await expect(form.getByLabel("Target (R)", { exact: true })).toHaveValue("2");
 
+  // Looking at points and saving a target only is refused, not a silent wipe of the $200.
+  await form.getByLabel("Points", { exact: true }).check();
+  await form.getByRole("button", { name: "Save risk plan" }).click();
+  await expect(form.getByRole("alert")).toContainText("clear the target too");
+
   // Points: a mistake is explained and keeps what was typed; saving clears the dollars.
   await form.getByLabel("Points", { exact: true }).check();
   await form.getByLabel("Stop (points)").fill("four");
   await form.getByRole("button", { name: "Save risk plan" }).click();
-  await expect(form.getByRole("alert")).toContainText("stop in points");
+  await expect(form.getByRole("alert")).toContainText("more than 0");
   await expect(form.getByLabel("Stop (points)")).toHaveValue("four");
   await form.getByLabel("Stop (points)").fill("4");
   await form.getByLabel("Target (R)", { exact: true }).fill("1.5");

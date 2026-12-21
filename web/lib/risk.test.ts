@@ -22,6 +22,10 @@ describe("parseRiskForm", () => {
     });
   });
 
+  it("reads .5 points", () => {
+    expect(parseRiskForm(form({ basis: "points", statedStopPts: ".5" }))).toMatchObject({ ok: true, data: { statedStopPts: ".5" } });
+  });
+
   it("takes blanks as not set", () => {
     expect(parseRiskForm(form({ basis: "usd", riskPerTradeUsd: " ", rewardR: "" }))).toEqual({
       ok: true,
@@ -36,6 +40,9 @@ describe("parseRiskForm", () => {
     [{ basis: "points", statedStopPts: "1e2" }, "statedStopPts"],
     [{ basis: "usd", rewardR: "0" }, "rewardR"],
     [{ basis: "usd", rewardR: "two" }, "rewardR"],
+    [{ basis: "usd", riskPerTradeUsd: "200", rewardR: "0.1" }, "rewardR"],
+    [{ basis: "points", riskPerTradeUsd: "200", rewardR: "3" }, "statedStopPts"],
+    [{ basis: "usd", riskPerTradeUsd: "." }, "riskPerTradeUsd"],
     [{ basis: "euros" }, "basis"],
   ] as const) {
     it(`rejects ${JSON.stringify(fields)}`, () => {

@@ -46,9 +46,12 @@ def _upload(conn, tid: str, csv_text: str, name: str) -> dict:
     return r.json()
 
 
-def _adopt(conn, tid: str, report_id: str | None, rules: list[dict], targets: list[dict], cycle_no: int = 1) -> str:
+def _adopt(conn, tid: str, report_id: str | None, rules: list[dict], targets: list[dict], cycle_no: int = 1,
+           risk: dict | None = None) -> str:
     """A plans row exactly as web/lib/plans.ts writes it (envelope context plans:<trader_id>)."""
     body = {"rules": rules, "targets": targets, "rule_texts": [f"sentence {i}" for i, _ in enumerate(rules)]}
+    if risk is not None:
+        body["risk"] = risk
     blob = _env().seal(json.dumps(body).encode(), "plans", tid)
     return str(conn.execute(
         "INSERT INTO plans (trader_id, cycle_no, plan_enc, source_report_id, adopted_at)"
@@ -145,6 +148,23 @@ def test_the_cycle_review_runs_once(dsn, conn, first_upload):
     assert [k for (k,) in conn.execute("SELECT kind FROM jobs WHERE id = ANY(%s)", (ran,))] == ["report"]
     assert len(_cycle_reports(conn, tid)) == 1
     assert conn.execute("SELECT count(*) FROM jobs WHERE kind = 'cycle_review'").fetchone()[0] == 1
+
+
+def test_changing_the_risk_plan_mid_cycle_does_not_rejudge_it(dsn, conn, first_upload):
+    # a daily stop adopted at $10 a trade; the trader then sets $100,000, which no day reaches
+    tid, _, _ = first_upload
+    stop_rule = [{"kind": "daily_stop", "r_multiple": "1", "id": "daily_stop.1"}]
+    kept = {"risk_per_trade_usd": "10.00", "stated_stop_pts": None, "reward_r": None}
+    pid = _adopt(conn, tid, None, stop_rule, [], cycle_no=2, risk=kept)
+    _, b = cycle_uploads()
+    views = []
+    for risk in (10, 100_000):
+        conn.execute("UPDATE traders SET risk_per_trade_usd = %s WHERE id = %s", (risk, tid))
+        _upload(conn, tid, "\n".join(b.splitlines()[:81]) + "\n", f"part-{risk}.csv")
+        _drain(dsn, StubWriter())
+        views.append(_progress(conn, pid, tid))
+    assert views[0] == views[1]
+    assert int(views[0].rules[0].decisions_kept) < int(views[0].rules[0].decisions_total)  # it was broken
 
 
 def test_no_cycle_review_before_100_decisions(dsn, conn, first_upload):

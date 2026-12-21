@@ -12,20 +12,23 @@ import { CONTRACT_SPECS } from "./contract-specs";
 export const RISK_BASES = ["usd", "points"] as const;
 export type RiskBasis = (typeof RISK_BASES)[number];
 
-const DOLLARS_RE = /^\d{1,7}(\.\d{1,2})?$/;
-const POINTS_RE = /^\d{1,5}(\.\d{1,2})?$/;
+const DOLLARS_RE = /^(?=\.?\d)\d{0,7}(\.\d{1,2})?$/;
+const POINTS_RE = /^(?=\.?\d)\d{0,5}(\.\d{1,2})?$/;
 const REWARD_RE = /^\d{1,2}(\.\d{1,2})?$/;
 
 /** "3R" -> "3" */
 const cleanReward = (v: unknown) => (typeof v === "string" ? v.trim().replace(/\s*r$/i, "") : v);
 
-const positive = (re: RegExp, message: string) =>
+/** Below this the engine's 0.1R of slippage room would count nearly any win as a target reached. */
+const MIN_REWARD = 0.5;
+
+const positive = (re: RegExp, message: string, min = 0) =>
   z
     .string({ error: message })
     .regex(re, message)
-    .refine((s) => Number(s) > 0, message);
+    .refine((s) => Number(s) > 0 && Number(s) >= min, message);
 
-const REWARD_MESSAGE = "Enter your target as a multiple of your risk, e.g. 2 for 2R.";
+const REWARD_MESSAGE = "Enter your target as a multiple of your risk, 0.5 or more, e.g. 2 for 2R.";
 
 const riskInput = z.object({
   basis: z.enum(RISK_BASES, { error: "Choose dollars per trade or points." }),
@@ -37,7 +40,7 @@ const riskInput = z.object({
     (v) => blankToNull(cleanMoney(v)),
     positive(POINTS_RE, "Enter your stop in points, more than 0 (e.g. 4).").nullable(),
   ),
-  rewardR: z.preprocess((v) => blankToNull(cleanReward(v)), positive(REWARD_RE, REWARD_MESSAGE).nullable()),
+  rewardR: z.preprocess((v) => blankToNull(cleanReward(v)), positive(REWARD_RE, REWARD_MESSAGE, MIN_REWARD).nullable()),
 });
 
 export type RiskPlan = { riskPerTradeUsd: string | null; statedStopPts: string | null; rewardR: string | null };
@@ -50,7 +53,17 @@ export function parseRiskForm(formData: FormData): { ok: true; data: RiskPlan } 
   raw[raw.basis === "points" ? "riskPerTradeUsd" : "statedStopPts"] = "";
   const result = riskInput.safeParse(raw);
   if (result.success) {
-    const { riskPerTradeUsd, statedStopPts, rewardR } = result.data;
+    const { basis, riskPerTradeUsd, statedStopPts, rewardR } = result.data;
+    // A target needs a risk to be a multiple of. Leaving both blank clears the plan.
+    if (rewardR !== null && riskPerTradeUsd === null && statedStopPts === null) {
+      return {
+        ok: false,
+        errors:
+          basis === "usd"
+            ? { riskPerTradeUsd: "Enter your risk per trade in dollars, or clear the target too." }
+            : { statedStopPts: "Enter your stop in points, or clear the target too." },
+      };
+    }
     return { ok: true, data: { riskPerTradeUsd, statedStopPts, rewardR } };
   }
   const errors: RiskErrors = {};
@@ -69,7 +82,7 @@ export type PreviewRow = { contracts: number; stopPts: string; riskUsd: string; 
 const hundredths = (s: string) => Math.round(Number(s) * 100);
 const usd = (cents: number) =>
   `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: cents % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
-const pts = (x: number) => String(Number(x.toFixed(4)));
+const pts = (x: number) => String(Number(x.toFixed(2)));
 
 /**
  * What the plan means at each size, as the engine reads it: with a dollar risk the stop
@@ -85,7 +98,7 @@ export function previewRows(
   const amount = String(cleanMoney(form.amount));
   const reward = String(cleanReward(form.rewardR));
   if (!spec || !(form.basis === "usd" ? DOLLARS_RE : POINTS_RE).test(amount) || Number(amount) <= 0) return null;
-  const r = REWARD_RE.test(reward) && Number(reward) > 0 ? hundredths(reward) : null; // hundredths of R
+  const r = REWARD_RE.test(reward) && Number(reward) >= MIN_REWARD ? hundredths(reward) : null; // hundredths of R
   const value = hundredths(amount);
   return sizes.map((contracts) => {
     const tick = spec.tickValue * contracts; // cents a tick on the whole position

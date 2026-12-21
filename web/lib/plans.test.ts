@@ -79,6 +79,18 @@ describe("adoptPlan", () => {
     expect(active?.cycleNo).toBe(1);
   });
 
+  it("keeps the risk plan the trader had when they adopted", async () => {
+    const { traderId, report } = await seedPlanReport();
+    await db.update(s.traders).set({ riskPerTradeUsd: "200", rewardR: "2" }).where(eq(s.traders.id, traderId));
+    await adoptPlan(db, wrapper, traderId, { reportId: report.id, ruleIds: ["cap_per_day.2"] });
+    await db.update(s.traders).set({ riskPerTradeUsd: "400" }).where(eq(s.traders.id, traderId));
+    expect((await activePlan(db, wrapper, traderId))?.risk).toEqual({
+      risk_per_trade_usd: "200.00",
+      stated_stop_pts: null,
+      reward_r: "2.00",
+    });
+  });
+
   it("a re-adopt starts a new cycle only after confirmation", async () => {
     const { traderId, report } = await seedPlanReport();
     await adoptPlan(db, wrapper, traderId, { reportId: report.id, ruleIds: ["cap_per_day.2"] });

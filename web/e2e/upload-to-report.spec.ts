@@ -124,7 +124,7 @@ test("upload to report within the §11 budget, showing the engine's display stri
   // Measured against the plan set above, in the engine's strings.
   const risk = report.locator('[data-section="risk"]');
   await expect(risk.getByRole("heading", { name: "Your risk plan" })).toBeVisible();
-  await expect(risk.getByText("$50.00", { exact: true }).first()).toBeVisible();
+  await expect(risk.getByText("$50", { exact: true }).first()).toBeVisible();
   await expect(risk.getByText("2.00R", { exact: true })).toBeVisible();
   await expect(risk.getByRole("table", { name: "Your plan at the sizes you trade" })).toBeVisible();
 });

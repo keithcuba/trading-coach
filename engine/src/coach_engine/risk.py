@@ -19,10 +19,15 @@ or lost more than its risk is judged on the gross result, since the stop and the
 target are prices, and with TOLERANCE_R of room for slippage: at 2R a trade counts as
 having reached its target from 1.9R, and as a loss beyond risk below -1.1R.
 
-sizes says what the plan means at each size the trader traded most: the stop in points
-(rounded down to a tick, so it never risks more than the plan), the dollars that stop
-risks, and the target in points (rounded up to a tick, so reaching it pays at least the
-target). Fractional sizes (the mean of unequal copies) are left out.
+sizes says what the plan means at each size the trader traded most: the stop in points,
+the dollars that stop risks, and the target in points. On basis "usd" the stop is
+rounded down to a tick (it never risks more than the plan) and the target up to one
+(reaching it pays at least the target); on basis "points" both are the trader's own
+points, as given. Decisions whose copies differ in size are left out.
+
+Everything is counted in decisions: a trade copied across accounts is one, and its
+stop counts as wider than the plan when any copy's was. "Reached the target" is about
+the whole position: a trade scaled out on the way counts by what it made in all.
 
 It describes the record against the trader's own numbers. It never proposes a stop, a
 target or a size.
@@ -78,13 +83,13 @@ class RiskOut(BaseModel):
     avg_loss_r: Decimal | None  # negative
     worst_r: Decimal | None  # the worst decision
     n_wins: int
-    n_at_target: int | None
+    n_at_target: int | None  # wins whose whole position made the target
     at_target_share: Decimal | None  # of wins
     n_losses: int
     n_over_risk: int | None  # losses beyond 1R; None on basis record
     over_risk_share: Decimal | None  # of losses
-    n_stops: int | None  # trades with a matched stop order; None without an order history
-    n_stops_over_risk: int | None  # of those, stops placed further away than the plan
+    n_stops: int | None  # decisions with a matched stop order; None without an order history
+    n_stops_over_risk: int | None  # of those, any copy's stop placed further away than the plan
     sizes: list[RiskSizeOut] = PydField(default_factory=list)
 
 
@@ -112,9 +117,9 @@ def ticks(usd: Decimal, root: str, contracts: int, *, up: bool = False) -> Decim
     return (whole + (1 if up and rest else 0)) * spec.tick_size
 
 
-def _sizes(ds: Sequence[Decision], risk_usd: Decimal | None, stops: dict[str, Decimal],
+def _sizes(ds: Sequence[Decision], qty: dict[str, int], risk_usd: Decimal | None, stops: dict[str, Decimal],
            reward_r: Decimal | None) -> list[RiskSizeOut]:
-    counts = Counter((d.root, int(d.size)) for d in ds if d.size == int(d.size))
+    counts = Counter((d.root, int(d.size)) for d in ds if all(qty[i] == d.size for i in d.trade_ids))
     top = sorted(counts, key=lambda k: (-counts[k], k))[:MAX_SIZES]
     out = []
     for root, contracts in sorted(top):
@@ -133,10 +138,10 @@ def _sizes(ds: Sequence[Decision], risk_usd: Decimal | None, stops: dict[str, De
 
 def risk_report(ds: Sequence[Decision], r: RByRoot, primary: str, *, risk_usd: Decimal | None,
                 stated_stop_pts: dict[str, Decimal] | None, reward_r: Decimal | None,
-                trades: Sequence[Trade] | None = None) -> RiskOut | None:
+                trades: Sequence[Trade], with_orders: bool) -> RiskOut | None:
     """The trader's plan against their record; None when they defined none of it.
-    r is the 1R in use (analyze's RBasis); trades, with matched stops, only when an
-    order history was given."""
+    r is the 1R in use (analyze's RBasis); trades hold their matched stops when an
+    order history was given (with_orders)."""
     stops = {} if risk_usd is not None else dict(stated_stop_pts or {})
     if risk_usd is None and not stops and reward_r is None:
         return None
@@ -155,13 +160,18 @@ def risk_report(ds: Sequence[Decision], r: RByRoot, primary: str, *, risk_usd: D
     over = None if basis == "record" else sum(gross[d.id] < -1 - room for d, _ in losses)
 
     n_stops = n_stops_over = None
-    if trades is not None and basis != "record":
-        used = {i for d, _ in pairs for i in d.trade_ids}
-        matched = [t for t in trades if t.id in used and t.planned_risk_usd is not None]
-        plan = lambda t: (risk_usd if risk_usd is not None
-                          else stops[t.root] * CONTRACT_SPECS[t.root].point_value * t.max_qty)
-        n_stops = len(matched)
-        n_stops_over = sum(t.planned_risk_usd > plan(t) * (1 + TOLERANCE_R) for t in matched)
+    if with_orders and basis != "record":
+        by_id = {t.id: t for t in trades}
+
+        def over_plan(t: Trade) -> bool:
+            planned = (risk_usd if risk_usd is not None
+                       else stops[t.root] * CONTRACT_SPECS[t.root].point_value * t.max_qty)
+            assert t.planned_risk_usd is not None
+            return t.planned_risk_usd > planned * (1 + TOLERANCE_R)
+
+        copies = [[t for i in d.trade_ids if (t := by_id[i]).planned_risk_usd is not None] for d, _ in pairs]
+        n_stops = sum(bool(c) for c in copies)
+        n_stops_over = sum(any(over_plan(t) for t in c) for c in copies)
 
     stop = stops.get(primary)
     return RiskOut(
@@ -177,5 +187,5 @@ def risk_report(ds: Sequence[Decision], r: RByRoot, primary: str, *, risk_usd: D
         n_losses=len(losses), n_over_risk=over,
         over_risk_share=None if over is None else _share(over, len(losses)),
         n_stops=n_stops, n_stops_over_risk=n_stops_over,
-        sizes=[] if basis == "record" else _sizes(mine, risk_usd, stops, reward_r),
+        sizes=[] if basis == "record" else _sizes(mine, {t.id: t.max_qty for t in trades}, risk_usd, stops, reward_r),
     )

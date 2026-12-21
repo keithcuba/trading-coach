@@ -187,7 +187,7 @@ def test_prompts_never_name_the_source_traders(name):
 def test_prompt_size_budget():
     # The system prompt is sent (and cached) on every report; the cycle addition on
     # cycle reviews only. Keep both lean.
-    assert len(system_prompt().split()) <= 3400  # +the trader's own risk plan (3383 now)
+    assert len(system_prompt().split()) <= 3420  # +the trader's own risk plan
     assert len(cycle_prompt().split()) <= 900
 
 

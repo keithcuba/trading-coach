@@ -764,7 +764,7 @@ def analyze(
     risk = risk_report(
         ds, r_map, primary, risk_usd=risk_per_trade_usd, reward_r=reward_r,
         stated_stop_pts={root: pts for root, pts in (stated_stop_pts or {}).items() if root in roots},
-        trades=trades if orders is not None else None)
+        trades=trades, with_orders=orders is not None)
 
     followed, sized_up = loss_followups(ds)
     core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,

@@ -290,7 +290,7 @@ def test_risk_plan_reaches_the_engine_and_the_report(dsn, conn, e2e_csv):
     result = _decrypt_result(enc, tid)
     assert status == "ready" and result.meta.r_source == "risk_per_trade"
     assert (result.risk.risk_usd, result.risk.reward_r) == (20, 2)
-    assert [s["display"] for s in body["risk"]["plan"]] == ["$20.00", "2.00R", "$40.00", "33.3%"]
+    assert [s["display"] for s in body["risk"]["plan"]] == ["$20", "2.00R", "$40", "33.3%"]
 
 
 def test_stored_report_carries_the_engine_display_fields(dsn, conn, e2e_csv):

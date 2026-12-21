@@ -7,7 +7,7 @@ import { traders } from "@/db/schema";
 import { requireTrader } from "@/lib/auth";
 import { parseRiskForm, type RiskErrors } from "@/lib/risk";
 
-export type RiskFormState = { errors?: RiskErrors; savedAt?: number };
+export type RiskFormState = { errors?: RiskErrors; savedAt?: number; cleared?: boolean };
 
 export async function updateRisk(_prev: RiskFormState, formData: FormData): Promise<RiskFormState> {
   const trader = await requireTrader();
@@ -16,5 +16,6 @@ export async function updateRisk(_prev: RiskFormState, formData: FormData): Prom
   await getDb().update(traders).set(parsed.data).where(eq(traders.id, trader.id));
   revalidatePath("/settings", "layout");
   revalidatePath("/upload");
-  return { savedAt: Date.now() };
+  const { riskPerTradeUsd, statedStopPts } = parsed.data;
+  return { savedAt: Date.now(), cleared: riskPerTradeUsd === null && statedStopPts === null };
 }

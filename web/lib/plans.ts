@@ -28,7 +28,10 @@ export type PlanBody = {
   targets: PlanTarget[];
   /** The engine's sentence for each rule (the report's rule_text), same order; display only. */
   rule_texts?: (string | null)[];
+  /** The trader's risk plan at adoption: the cycle keeps this 1R if the settings change later. */
+  risk?: PlanRisk;
 };
+type PlanRisk = { risk_per_trade_usd: string | null; stated_stop_pts: string | null; reward_r: string | null };
 /**
  * The current cycle's progress, as the worker stores it after each upload
  * (coach_engine.cycle.ProgressView in plans.progress_enc): display strings only.
@@ -95,6 +98,13 @@ const planBodySchema = z.object({
   rules: z.array(resolvedReportSchema.shape.playbook.element.shape.rule),
   targets: z.array(z.object({ metric_id: z.string(), target: z.string() })),
   rule_texts: z.array(z.string().nullable()).optional(),
+  risk: z
+    .object({
+      risk_per_trade_usd: z.string().nullable(),
+      stated_stop_pts: z.string().nullable(),
+      reward_r: z.string().nullable(),
+    })
+    .optional(),
 });
 
 type EngineFields = { registry?: { fields?: Record<string, { value?: unknown; kind?: string }> } };
@@ -154,10 +164,19 @@ export async function adoptPlan(db: Db, wrapper: KeyWrapper, traderId: string, r
   if (!found) return { status: "error", error: "Rules can only be adopted from your own finished report." };
   const picked = found.report.playbook.filter((r) => r.rule.id !== undefined && wanted.has(r.rule.id));
   if (picked.length !== wanted.size) return { status: "error", error: "That rule isn't in this report's playbook." };
+  const [risk] = await db
+    .select({
+      risk_per_trade_usd: s.traders.riskPerTradeUsd,
+      stated_stop_pts: s.traders.statedStopPts,
+      reward_r: s.traders.rewardR,
+    })
+    .from(s.traders)
+    .where(eq(s.traders.id, traderId));
   const body: PlanBody = {
     rules: picked.map((r) => r.rule),
     targets: found.targets,
     rule_texts: picked.map((r) => r.rule_text ?? null),
+    risk,
   };
   const planEnc = await encryptJson(body, wrapper, planContext(traderId));
 

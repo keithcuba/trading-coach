@@ -30,8 +30,8 @@ export function RiskSection({ risk }: { risk: RiskReview }) {
       <h3>How your trades compare</h3>
       <Stats stats={risk.results} />
       <p className="hint">
-        R is after costs. Targets reached and losses beyond your risk are judged before costs, with {risk.tolerance} of room
-        for slippage.
+        R is after costs. Targets{risk.basis === "record" ? " are" : " and losses beyond your risk are"} judged before costs on
+        the whole position, with {risk.tolerance} of room for slippage. A trade you scaled out of counts by what it made in all.
       </p>
       {risk.sizes.length > 0 && (
         <>
@@ -54,7 +54,7 @@ export function RiskSection({ risk }: { risk: RiskReview }) {
                   </th>
                   <td>{s.stop}</td>
                   <td>{s.risk}</td>
-                  {hasTarget && <td>{s.target}</td>}
+                  {hasTarget && <td>{s.target ?? "n/a"}</td>}
                   <td>{s.n}</td>
                 </tr>
               ))}

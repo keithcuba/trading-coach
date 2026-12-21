@@ -361,6 +361,28 @@ def _uuid(payload: dict[str, Any], key: str) -> str:
         raise JobError(f"payload needs a uuid {key}", code="bad_payload") from None
 
 
+@dataclass(frozen=True)
+class RiskPlan:
+    """The trader's own risk plan (coach_engine.risk), from their settings or as a plan
+    was adopted with it."""
+    risk_per_trade_usd: Decimal | None = None
+    stated_stop_pts: Decimal | None = None
+    reward_r: Decimal | None = None
+
+    def engine_args(self, fills: list[Fill]) -> dict[str, Any]:
+        stop = self.stated_stop_pts
+        return {"stated_stop_pts": {root: stop for root in {f.root for f in fills}} if stop else None,
+                "risk_per_trade_usd": self.risk_per_trade_usd, "reward_r": self.reward_r}
+
+
+def _settings(conn: psycopg.Connection, trader_id: str) -> tuple[str | None, RiskPlan]:
+    row = conn.execute("SELECT level, risk_per_trade_usd, stated_stop_pts, reward_r FROM traders"
+                       " WHERE id = %s", (trader_id,)).fetchone()
+    if row is None:
+        raise JobError("trader not found", code="trader_not_found")
+    return row[0], RiskPlan(*row[1:])
+
+
 def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
                    envelope: Envelope | None = None, lease: Heartbeat | None = None) -> None:
     trader_id = job.trader_id  # from the jobs row, never the payload
@@ -378,11 +400,7 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
         with conn.transaction():
             _finish(conn, job)
         return
-    trader = conn.execute("SELECT stated_stop_pts, level, risk_per_trade_usd, reward_r FROM traders"
-                          " WHERE id = %s", (trader_id,)).fetchone()
-    if trader is None:
-        raise JobError("trader not found", code="trader_not_found")
-    stop_pts, level, risk_usd, reward_r = trader  # level NULL -> None: the engine decides from the record size
+    level, risk = _settings(conn, trader_id)  # level NULL -> None: the engine decides from the record size
     env = envelope or default_envelope()
 
     # The moment the fills are read: progress computed from this snapshot never
@@ -394,11 +412,17 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
         raise JobError("no fills for this trader", code="no_fills")
     orders = _load_orders(conn, trader_id, env)
     accounts = _accounts(conn, trader_id)
-    stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
-    result = analyze(fills, accounts, stated_stop_pts=stops, level_hint=level, input_warnings=warnings,
-                     orders=orders, risk_per_trade_usd=risk_usd, reward_r=reward_r)
+    result = analyze(fills, accounts, level_hint=level, input_warnings=warnings, orders=orders,
+                     **risk.engine_args(fills))
     plan = _plan(conn, trader_id, env)  # the current plan, if any
-    tracked = progress(fills, accounts, plan[1], result, orders=orders) if plan else None
+    tracked = None
+    if plan is not None:
+        # a cycle keeps the 1R it was adopted with: changing the risk plan mid-cycle must
+        # not turn a broken daily stop into a kept one
+        own = plan[0].risk
+        basis = result if own is None or own == risk else analyze(
+            fills, accounts, level_hint=level, orders=orders, **own.engine_args(fills))
+        tracked = progress(fills, accounts, plan[1], basis, orders=orders)
     previous = _previous(conn, trader_id, report_id, env) if kind == "cycle" else None
     check()  # don't spend model calls on a job another worker owns
     report = write_report(result, None, previous, client=client)
@@ -419,6 +443,7 @@ class PlanRow:
     cycle_no: int
     source_report_id: str | None
     cycle_report_id: str | None
+    risk: RiskPlan | None = None  # None: adopted before plans kept it; the current settings apply
 
 
 def _plan(conn: psycopg.Connection, trader_id: str, env: Envelope,
@@ -433,8 +458,10 @@ def _plan(conn: psycopg.Connection, trader_id: str, env: Envelope,
     pid, cycle_no, source, cycle_report, blob, adopted_at = row
     body = json.loads(env.open(bytes(blob), "plans", trader_id))
     body.pop("rule_texts", None)  # the web's display sentences; not part of the engine's Plan
+    kept = body.pop("risk", None)
+    risk = None if kept is None else RiskPlan(**{k: None if v is None else Decimal(v) for k, v in kept.items()})
     plan = Plan.model_validate({**body, "adopted_at": adopted_at})
-    return PlanRow(str(pid), cycle_no, source and str(source), cycle_report and str(cycle_report)), plan
+    return PlanRow(str(pid), cycle_no, source and str(source), cycle_report and str(cycle_report), risk), plan
 
 
 def _store_progress(conn: psycopg.Connection, trader_id: str, plan_id: str, tracked: Tracking,
@@ -531,11 +558,7 @@ def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
         with conn.transaction():
             _finish(conn, job)
         return
-    trader = conn.execute("SELECT stated_stop_pts, level, risk_per_trade_usd, reward_r FROM traders"
-                          " WHERE id = %s", (trader_id,)).fetchone()
-    if trader is None:
-        raise JobError("trader not found", code="trader_not_found")
-    stop_pts, level, risk_usd, reward_r = trader
+    level, risk = _settings(conn, trader_id)
     env = envelope or default_envelope()
     found = _plan(conn, trader_id, env, plan_id)
     if found is None:
@@ -545,11 +568,9 @@ def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
     fills, _ = _load_fills(conn, trader_id, "", env)
     if not fills:
         raise JobError("no fills for this trader", code="no_fills")
-    stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
     result = cycle_review_result(fills, _accounts(conn, trader_id), plan, plan_row.cycle_no,
-                                 stated_stop_pts=stops, level_hint=level,
-                                 orders=_load_orders(conn, trader_id, env),
-                                 risk_per_trade_usd=risk_usd, reward_r=reward_r)
+                                 level_hint=level, orders=_load_orders(conn, trader_id, env),
+                                 **(plan_row.risk or risk).engine_args(fills))
     previous = _previous(conn, trader_id, report_id, env, prefer=plan_row.source_report_id)
     check()
     report = write_report(result, None, previous, client=client)
