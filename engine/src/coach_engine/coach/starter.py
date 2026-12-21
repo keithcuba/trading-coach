@@ -15,12 +15,12 @@ A trader at level "new" (result.NEW_TRADER_N: under about 30 decisions) gets:
   checker flags a draft that cites anything else at level new.
 
 DailyStop needs the trader's own stop: the engine never sets one. DailyStop(2) is 2R,
-and 1R on each root is that root's own stop: the median order stop from the trader's
-order history (r_source "order_stop", true_r), else the stated stop, x point value
-(result._r_by_root, spec 6). DailyStop carries no root: it measures the day in R per
+and 1R is the trader's own: their dollar risk per trade (r_source "risk_per_trade",
+risk.py), else each root's stated stop x point value, else the median order stop from
+their order history (r_source "order_stop", true_r; result._r_by_root, spec 6). DailyStop carries no root: it measures the day in R per
 root, the engine's convention. analyze() gates it on the primary root (the root
-meta.r_usd describes) having the trader's own stop: its stated stop
-(meta.stated_stop_pts) or its median order stop in points. With neither, the plan is
+meta.r_usd describes) having the trader's own risk: a dollar risk per trade, its
+stated stop (meta.stated_stop_pts) or its median order stop in points. With none, the plan is
 MaxSize(1), CapPerDay(2) and the first-50 goal without the daily stop, and a warning
 asks for the stop.
 
@@ -55,22 +55,22 @@ def hidden_labels(level: str) -> frozenset[str]:
     return _ALL_SHOWN_LABELS - shown_labels(level)
 
 
-def starter_rules(stated_stop_pts: Decimal | None) -> list[Rule]:
+def starter_rules(own_risk: Decimal | None) -> list[Rule]:
     """The starter rules for a new trader: at most 1 contract, at most 2 trades a day,
     and, with the trader's own stop, no new entries once the day is down 2R, 1R being
     that stop.
 
-    stated_stop_pts is the trader's own stop in points on the primary root: the stated
-    stop, or the median order stop when 1R comes from their order history (analyze
-    passes whichever sets that root's 1R). None (neither) leaves out the daily stop
+    own_risk is the trader's own risk on the primary root: their dollars per trade, or
+    their stop in points (the stated stop, or the median order stop when 1R comes from
+    their order history); analyze passes whichever sets that root's 1R. None leaves out the daily stop
     only: the engine never sets a stop. Otherwise it must be a positive Decimal
     (ValueError otherwise). It sets 1R through meta.r, not a field of the rules.
     """
     rules: list[Rule] = [MaxSize(n=1), CapPerDay(n=2)]
-    if stated_stop_pts is None:
+    if own_risk is None:
         return rules
-    if not isinstance(stated_stop_pts, Decimal) or not stated_stop_pts.is_finite() or stated_stop_pts <= 0:
-        raise ValueError(f"stated stop must be a positive number of points, not {stated_stop_pts!r}")
+    if not isinstance(own_risk, Decimal) or not own_risk.is_finite() or own_risk <= 0:
+        raise ValueError(f"the trader's own risk must be a positive Decimal, not {own_risk!r}")
     return [*rules, DailyStop(r_multiple=Decimal(2))]
 
 

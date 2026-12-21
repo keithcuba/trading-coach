@@ -210,6 +210,18 @@ def _parse_orders(args: argparse.Namespace, fills: list) -> tuple[list[Order] | 
     return res.orders, [WarningItem(message=w, file=path.name) for w in res.warnings]
 
 
+def _positive(text: str | None, flag: str) -> Decimal | None:
+    if text is None:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise InputError(f"bad {flag}: {text!r} is not a number") from None
+    if not value.is_finite() or value <= 0:
+        raise InputError(f"bad {flag}: must be above 0")
+    return value
+
+
 def _analyze(args: argparse.Namespace) -> str:
     _check_tz(args.tz)
     _check_tz(args.orders_tz)
@@ -227,6 +239,8 @@ def _analyze(args: argparse.Namespace) -> str:
             raise InputError(f"bad stated stop for {root}: must be above 0")
     if stop_default is not None and stop_default <= 0:
         raise InputError("bad stated stop: must be above 0")
+    risk_usd = _positive(args.risk_usd, "--risk-usd")
+    reward_r = _positive(args.reward_r, "--reward-r")
 
     fills, warnings = _parse_files([Path(p) for p in args.csv], args.platform,
                                    Path(args.map) if args.map else None, args.tz)
@@ -251,7 +265,7 @@ def _analyze(args: argparse.Namespace) -> str:
     try:
         result = analyze(fills, accounts, stated_stop_pts=stops or None, level_hint=args.level_hint,
                          commission_per_side=commission or None, input_warnings=warnings,
-                         orders=orders)
+                         orders=orders, risk_per_trade_usd=risk_usd, reward_r=reward_r)
     except ValueError as e:
         raise InputError(str(e)) from None
     return result.to_json()
@@ -282,6 +296,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"account kind ({', '.join(ACCOUNT_KINDS)}); default live; repeatable")
     a.add_argument("--stated-stop-pts", action="append", default=[], metavar="PTS|ROOT=PTS",
                    help="intended stop in points, defines 1R; repeatable")
+    a.add_argument("--risk-usd", metavar="USD",
+                   help="intended risk per trade in dollars, whatever the size; defines 1R ahead of"
+                        " --stated-stop-pts")
+    a.add_argument("--reward-r", metavar="R", help="intended target as a multiple of 1R (2 = 2R)")
     a.add_argument("--level-hint", choices=["new", "experienced"])
     a.add_argument("--orders", metavar="ORDERS.csv",
                    help="order-history export: matches each trade's protective stop for true R")

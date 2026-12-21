@@ -7,6 +7,8 @@ the same shape, ids and rule specs kept as they are, plus the report footer.
 Display rules (rounding is ROUND_HALF_UP on Decimal; negatives use U+2212 "−"):
 - usd: always signed, "$", thousands commas; whole dollars at $100 or more
   ("−$1,510", "+$290"), cents below ("−$45.20", "+$7.05"); zero is "$0".
+- amount: dollars that are neither gained nor lost (a planned risk or target): no sign,
+  cents only when there are any ("$200", "$187.50").
 - pct: the value is a fraction, shown x100 to one decimal ("29.9%").
 - pts: two decimals and " pt" ("3.50 pt"). ratio: two decimals and ":1" ("2.31:1").
 - num: two decimals, no unit ("3.20"). r: two decimals and "R" ("−1.00R").
@@ -55,6 +57,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
+from pydantic import Field as PydField
 
 from coach_engine.coach.schema import REF_TOKEN, CycleDraftReport, DraftReport
 from coach_engine.result import EngineResult, Field
@@ -168,6 +171,12 @@ def _usd_mag(v: Decimal) -> str:
     return f"${_round(abs(v), _ONE):,.0f}" if cents >= 100 else f"${cents:,.2f}"
 
 
+def _amount(v: Decimal) -> str:
+    """A planned amount as the trader would type it: "$200", "$187.50"."""
+    cents = _round(abs(v), _CENT)
+    return f"${cents:,.0f}" if cents == cents.to_integral_value() else f"${cents:,.2f}"
+
+
 def _usd(v: Decimal) -> str:
     r = _round(v, _CENT)
     if r == 0:
@@ -202,6 +211,8 @@ def format_value(field: Field, unsigned: bool = False) -> str:
     d = abs(_dec(v)) if unsigned else _dec(v)
     if kind == "usd":
         return _usd_mag(d) if unsigned else _usd(d)
+    if kind == "amount":
+        return _amount(d)
     if kind == "pct":
         r = _round(d * 100, _TENTH)
         return _signed(r, f"{abs(r)}%")
@@ -303,6 +314,26 @@ class ResolvedUnsure(_Resolved):
     note: str
 
 
+class ResolvedRiskSize(_Resolved):
+    """What the plan means at one traded size."""
+    root: str
+    contracts: str
+    stop: str
+    risk: str
+    target: str | None = None
+    n: str
+
+
+class ResolvedRisk(_Resolved):
+    """The trader's own risk plan against their record (coach_engine.risk). Engine
+    strings only: the model writes none of it."""
+    basis: str  # usd | points | record
+    tolerance: str  # the slippage room in R behind the "of" counts
+    plan: list[ResolvedStat]
+    results: list[ResolvedStat]
+    sizes: list[ResolvedRiskSize]
+
+
 class ResolvedReport(_Resolved):
     """DraftReport with every prose field's refs replaced by display strings."""
     headline: str
@@ -312,6 +343,8 @@ class ResolvedReport(_Resolved):
     next_100: list[ResolvedTarget]
     not_sure_yet: list[ResolvedUnsure]
     footer: str = FOOTER
+    # None (left out of the dump): the trader set no risk or target, or an older report
+    risk: ResolvedRisk | None = PydField(default=None, exclude_if=lambda v: v is None)
 
 
 class ResolvedChange(_Resolved):
@@ -353,6 +386,43 @@ def load_resolved(text: str | bytes) -> ResolvedReport:
     if isinstance(data, dict) and "cycle_review" in data:
         return ResolvedCycleReport.model_validate(data)
     return ResolvedReport.model_validate(data)
+
+
+_RISK_PLAN = ("risk_usd", "stop_pts", "reward_r", "target_usd", "target_pts", "target_breakeven_wr")
+_RISK_RESULTS = ("avg_win_r", "avg_loss_r", "expectancy_r", "net_r", "worst_r")
+_RISK_COUNTS = (("n_at_target", "n_wins", "at_target_share"), ("n_over_risk", "n_losses", "over_risk_share"),
+                ("n_stops_over_risk", "n_stops", None))
+
+
+def risk_section(result: EngineResult) -> ResolvedRisk | None:
+    """result.risk as display strings; a count reads "12 of 57 (21.1%)"."""
+    if result.risk is None:
+        return None
+    fields = result.registry.fields
+
+    def show(name: str) -> str:
+        return format_value(lookup(fields, f"risk.{name}"))
+
+    def stats(names: tuple[str, ...]) -> list[ResolvedStat]:
+        return [ResolvedStat(field_id=f"risk.{x}", display=show(x)) for x in names if f"risk.{x}" in fields]
+
+    results = stats(_RISK_RESULTS)
+    for count, total, share in _RISK_COUNTS:
+        if f"risk.{count}" not in fields or lookup(fields, f"risk.{total}").value == 0:
+            continue
+        pct = f" ({show(share)})" if share else ""
+        results.append(ResolvedStat(field_id=f"risk.{count}", display=f"{show(count)} of {show(total)}{pct}"))
+
+    def size(ref: str) -> ResolvedRiskSize:
+        def cell(name: str) -> str:
+            return format_value(lookup(fields, f"{ref}.{name}"))
+        fits = lookup(fields, f"{ref}.stop_pts").value != 0  # 0: the dollar risk is under a tick here
+        return ResolvedRiskSize(root=cell("root"), contracts=cell("contracts"), n=cell("n"),
+                                stop=cell("stop_pts") if fits else "Under a tick", risk=cell("risk_usd"),
+                                target=cell("target_pts") if fits and f"{ref}.target_pts" in fields else None)
+
+    return ResolvedRisk(basis=result.risk.basis, tolerance=show("tolerance_r"), plan=stats(_RISK_PLAN),
+                        results=results, sizes=[size(s.ref) for s in result.risk.sizes])
 
 
 def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
@@ -411,6 +481,7 @@ def resolve(draft: DraftReport, result: EngineResult) -> ResolvedReport:
                   for x in draft.playbook],
         next_100=[target(x) for x in draft.next_100],
         not_sure_yet=[ResolvedUnsure(segment_id=x.segment_id, note=sub(x.note)) for x in draft.not_sure_yet],
+        risk=risk_section(result),
     )
     if not isinstance(draft, CycleDraftReport):
         return report

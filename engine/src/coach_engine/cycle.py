@@ -64,6 +64,7 @@ from coach_engine.result import (
     _per_side,
     analyze,
 )
+from coach_engine.segments import RBasis, RByRoot
 from coach_engine.simulate import RuleSpec
 from coach_engine.stats import FAMILY_ALPHA, MIN_N, WORTH_ALPHA, block_bootstrap_diff_ci
 from coach_engine.tracking import (
@@ -145,7 +146,7 @@ def _days(ds: Sequence[Decision]) -> dict[Any, list[Decision]]:
 Blocks = list[list[Decimal]]  # one list of values per trading day
 
 
-def _kept(rule: Any, ds: Sequence[Decision], r_by_root: dict[str, Decimal] | None) -> Blocks:
+def _kept(rule: Any, ds: Sequence[Decision], r_by_root: RByRoot | None) -> Blocks:
     return [[Decimal(f == "kept") for f in _flags(rule, day, r_by_root) if f != "unmeasured"]
             for day in _days(ds).values()]
 
@@ -196,7 +197,7 @@ def _compare_one(key: str, metric: Metric, before_days: Blocks, after_days: Bloc
 
 
 def compare(before: Sequence[Decision], cycle: Sequence[Decision], plan: Plan,
-            r_by_root: dict[str, Decimal] | None = None,
+            r_by_root: RByRoot | None = None,
             full: Sequence[Decision] | None = None) -> list[Comparison]:
     """Before vs after for each metric and each plan rule's adherence (module doc).
     `full`, the whole record, lets trades per day leave out partial edge days."""
@@ -254,19 +255,25 @@ def register_comparisons(result: EngineResult, cycle_no: int, comparisons: Seque
             reg.add(f"{p}.{name}", getattr(c, name), "text")
 
 
-def _r_by_root(result: EngineResult) -> dict[str, Decimal]:
-    return {root: x.usd for root, x in result.meta.r.items() if x.usd is not None}
+def _r_by_root(result: EngineResult) -> RByRoot:
+    """1R per root from meta.r; a dollar risk per trade is 1R for a whole position."""
+    per_trade = result.risk.risk_usd if result.risk is not None else None
+    return RBasis({root: x.usd for root, x in result.meta.r.items() if x.usd is not None},
+                  per_trade=per_trade)
 
 
 def cycle_review_result(fills: list[Fill], accounts: dict[str, AccountInfo], plan: Plan, cycle_no: int, *,
                         stated_stop_pts: dict[str, Decimal] | None = None, level_hint: str | None = None,
                         commission_per_side: dict[str, Decimal] | None = None,
                         input_warnings: list[WarningItem] | None = None,
-                        orders: list[Order] | None = None) -> CycleResult:
+                        orders: list[Order] | None = None,
+                        risk_per_trade_usd: Decimal | None = None,
+                        reward_r: Decimal | None = None) -> CycleResult:
     """analyze() plus the cycle's tracking and comparisons (module doc). ValueError
     unless the cycle has reached CYCLE_LEN decisions."""
     base = analyze(fills, accounts, stated_stop_pts=stated_stop_pts, level_hint=level_hint,
-                   commission_per_side=commission_per_side, input_warnings=input_warnings, orders=orders)
+                   commission_per_side=commission_per_side, input_warnings=input_warnings, orders=orders,
+                   risk_per_trade_usd=risk_per_trade_usd, reward_r=reward_r)
     ds = decisions(fills, accounts, commission_per_side, orders)
     r = _r_by_root(base)
     tracking = track(ds, plan, r)

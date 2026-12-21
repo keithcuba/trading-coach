@@ -59,6 +59,7 @@ from coach_engine.ids import FIELD_ID, process_ref, safe_token, sim_ref, starter
 from coach_engine.metrics import CoreMetrics, core_metrics
 from coach_engine.models import AccountInfo, Decision, Fill, Order
 from coach_engine.reconstruct import build_trades
+from coach_engine.risk import RiskOut, check_positive, risk_report
 from coach_engine.segments import OTHER, RBasis, Segment, build_segments, loss_followups
 from coach_engine.simulate import ExitAtPlan, RuleSpec, SimResult, simulate_rules
 from coach_engine.stats import Baseline, Label, confidence
@@ -68,9 +69,10 @@ from coach_engine.true_r import RootStops, has_usable_stop, match_stops, order_s
 NEW_TRADER_N = 30  # spec 9.6: "new" under about 30 decisions
 WEIGHTS = {"strong": Decimal(1), "worth_testing": Decimal("0.5")}
 
-# num: a plain number (trades_per_day, profit_factor); r: a multiple of 1R; ratio: reward to risk "x:1"
-Kind = Literal["pct", "usd", "pts", "count", "ratio", "num", "r", "time", "date", "text"]
-NUMERIC_KINDS = frozenset({"pct", "usd", "pts", "count", "ratio", "num", "r", "time"})
+# num: a plain number (trades_per_day, profit_factor); r: a multiple of 1R; ratio: reward to risk "x:1";
+# amount: dollars that are neither a gain nor a loss (a planned risk or target), never negative, shown unsigned
+Kind = Literal["pct", "usd", "amount", "pts", "count", "ratio", "num", "r", "time", "date", "text"]
+NUMERIC_KINDS = frozenset({"pct", "usd", "amount", "pts", "count", "ratio", "num", "r", "time"})
 Level = Literal["new", "experienced"]
 
 
@@ -120,25 +122,29 @@ _KINDS: dict[str, Kind] = {
         "max_dd_eod", "max_dd_realized", "est_intraday_trailing", "drawdown_limit_usd",
     ), "usd"),
     **dict.fromkeys(("avg_win_pts", "avg_loss_pts", "median_win_pts", "median_loss_pts",
-                     "stated_stop_pts"), "pts"),
+                     "stated_stop_pts", "stop_pts", "target_pts"), "pts"),
+    **dict.fromkeys(("risk_usd", "target_usd"), "amount"),
     # whole counts only; an average of counts (trades_per_day) can be fractional, so it is a num
     **dict.fromkeys((
         "n", "n_wins", "n_losses", "n_scratches", "longest_losing_streak",
         "trades_needed", "n_affected", "n_trades", "n_days", "n_open_positions", "n_cuts_tested",
         "minutes", "qty", "n_losses_followed_same_day", "n_size_up_after_loss", "n_matched",
         "n_classified", "n_unclassified", "n_plan", "n_manual", "n_mixed",
+        "n_at_target", "n_over_risk", "n_stops", "n_stops_over_risk", "contracts",
     ), "count"),
-    **dict.fromkeys(("plan_share", "manual_share"), "pct"),
+    **dict.fromkeys(("plan_share", "manual_share", "at_target_share", "over_risk_share",
+                     "target_breakeven_wr"), "pct"),
     "rr_achieved": "ratio",
     **dict.fromkeys(("profit_factor", "trades_per_day"), "num"),
-    "r_multiple": "r",
+    **dict.fromkeys(("r_multiple", "reward_r", "tolerance_r", "net_r", "expectancy_r", "avg_win_r",
+                     "avg_loss_r", "worst_r"), "r"),
     "median_hold_s": "time",
     **dict.fromkeys(("date_from", "date_to"), "date"),
     **dict.fromkeys((
         "label", "kind", "id", "r_source", "level", "primary_root", "roots", "cut", "key",
         "direction", "vs_rest", "seg", "chosen_on_first_half", "holds", "approximate", "breached",
         "is_estimate", "arithmetic", "metric_id", "start", "end", "root", "expiry", "since",
-        "drawdown_type", "source",
+        "drawdown_type", "source", "basis",
     ), "text"),
 }
 _NOT_VALUES = frozenset({"ref", "decision_ids", "reasons", "inputs", "account", "alias"})
@@ -178,15 +184,18 @@ def _register(reg: FieldRegistry, prefix: str, data: dict[str, Any],
 
 # --- result sections --------------------------------------------------------
 
-RSource = Literal["order_stop", "stated", "median_loss", "none"]
+RSource = Literal["risk_per_trade", "stated", "order_stop", "median_loss", "none"]
 
 
 class RootR(BaseModel):
-    """1R for one root, in dollars per contract (spec 6). "order_stop": at least 80%
+    """1R for one root, in dollars per contract (spec 6), except for "risk_per_trade":
+    the dollar risk per trade the trader set (risk.py), 1R for a whole position at any
+    size on every root. "order_stop": at least 80%
     of the root's trades matched a protective stop in the order history (true_r): each
     matched decision is measured against its own planned risk, and usd is their median
     (used for the rest); "stated": the trader's stop in points x the root's point
-    value; "median_loss": |median net per contract| over the root's losing decisions;
+    value. The trader's own numbers, dollars then points, come before the others.
+    "median_loss": |median net per contract| over the root's losing decisions;
     "none": none of these, so the root has no R and its decisions count 0 toward
     R-based day measures (a warning says so). n_matched / n_trades: trades with a
     matched stop, of the root's trades, set only when an order history was given;
@@ -206,8 +215,8 @@ class Meta(BaseModel):
     date_to: date
     roots: list[str]
     primary_root: str
-    r_usd: Decimal  # the primary root's 1R (dollars per contract)
-    r_source: Literal["order_stop", "stated", "median_loss"]
+    r_usd: Decimal  # the primary root's 1R (dollars per contract; per trade for risk_per_trade)
+    r_source: Literal["risk_per_trade", "stated", "order_stop", "median_loss"]
     stated_stop_pts: Decimal | None  # the primary root's
     r: dict[str, RootR]  # 1R per traded root: meta.r.<root>.usd / .source
     level: Level
@@ -450,6 +459,8 @@ class EngineResult(BaseModel):
     # is byte-identical to before exit classification)
     exits: ExitsOut | None = PydField(default=None, exclude_if=lambda v: v is None)
     process: list[ProcessRuleOut] = PydField(default_factory=list, exclude_if=lambda v: not v)
+    # only when the trader set a risk or a target; left out of every dump otherwise
+    risk: RiskOut | None = PydField(default=None, exclude_if=lambda v: v is None)
     fill_ids: list[str] = PydField(default_factory=list)  # for the app and llm_view()'s check only
 
     def to_json(self) -> str:
@@ -481,6 +492,7 @@ class EngineResult(BaseModel):
             "starter": [s.model_dump(mode="json") for s in self.starter],
             **({"exits": self.exits.model_dump(mode="json")} if self.exits is not None else {}),
             **({"process": [p.model_dump(mode="json") for p in self.process]} if self.process else {}),
+            **({"risk": self.risk.model_dump(mode="json")} if self.risk is not None else {}),
             "not_sure_yet": [u.model_dump(mode="json", exclude=conf_drop) for u in self.not_sure_yet],
             "accounts": [a.model_dump(mode="json", exclude={"account"}) for a in self.accounts],
             "open_positions": [p.model_dump(mode="json", exclude={"account"})
@@ -532,17 +544,21 @@ def _root_r(ds: list[Decision], root: str, stated: dict[str, Decimal] | None) ->
 
 def _r_by_root(ds: list[Decision], roots: list[str], primary: str,
                stated: dict[str, Decimal] | None,
-               stops: dict[str, RootStops] | None = None) -> dict[str, RootR]:
-    """1R per traded root: its order stops where they qualify (true_r), else _root_r.
-    The primary root must have one; analyze raises otherwise."""
+               stops: dict[str, RootStops] | None = None,
+               risk_usd: Decimal | None = None) -> dict[str, RootR]:
+    """1R per traded root: the trader's own (their dollar risk per trade, else their
+    stated stop), else its order stops where they qualify (true_r), else the median
+    loss. The primary root must have one; analyze raises otherwise."""
     out: dict[str, RootR] = {}
     for root in roots:
         rs = (stops or {}).get(root)
-        if rs is not None and rs.qualifies:
+        own = risk_usd is not None or root in (stated or {})
+        if rs is not None and rs.qualifies and not own:
             out[root] = RootR(usd=rs.root_r, source="order_stop", n_matched=rs.n_matched,
                               n_trades=rs.n_trades)
             continue
-        out[root] = _root_r(ds, root, stated)
+        out[root] = (RootR(usd=risk_usd, source="risk_per_trade") if risk_usd is not None
+                     else _root_r(ds, root, stated))
         if rs is not None:
             out[root] = out[root].model_copy(update={"n_matched": rs.n_matched,
                                                      "n_trades": rs.n_trades})
@@ -668,7 +684,9 @@ def _build_registry(r: EngineResult) -> FieldRegistry:
     _register(reg, "core", r.core.model_dump())
     if r.exits is not None:
         _register(reg, r.exits.ref, r.exits.model_dump())
-    items: list[Any] = [*r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.starter, *r.process,
+    if r.risk is not None:
+        _register(reg, r.risk.ref, r.risk.model_dump(exclude={"sizes"}))
+    items: list[Any] = [*(r.risk.sizes if r.risk is not None else []), *r.segments, *r.findings, *r.sims, *r.not_sure_yet, *r.starter, *r.process,
                         *r.accounts, *r.open_positions]
     for item in items:
         _register(reg, item.ref, item.model_dump())
@@ -690,6 +708,8 @@ def analyze(
     commission_per_side: dict[str, Decimal] | None = None,
     input_warnings: list[WarningItem] | None = None,
     orders: list[Order] | None = None,
+    risk_per_trade_usd: Decimal | None = None,
+    reward_r: Decimal | None = None,
 ) -> EngineResult:
     """Run the engine over fills and return the EngineResult.
 
@@ -705,9 +725,16 @@ def analyze(
 
     `orders` (an order history, parsers.orders) upgrades R to true R (true_r): each
     trade's protective stop is matched, and a root where at least 80% of its trades
-    matched uses r_source "order_stop", ahead of a stated stop. None (no order
+    matched uses r_source "order_stop", ahead of the median loss. None (no order
     history) leaves R as above.
+
+    The trader's own risk comes first (risk.py): `risk_per_trade_usd` is 1R for a whole
+    position at any size, on every root, ahead of a stated stop, which is itself ahead
+    of the order history. `reward_r` is their target in R. Any of the three adds the
+    `risk` section: the plan against the record.
     """
+    check_positive(risk_per_trade_usd, "risk per trade")
+    check_positive(reward_r, "reward in R")
     names = sorted({f.account for f in fills})
     infos = {a: accounts.get(a) or AccountInfo(account=a, kind="live") for a in names}
     warned = sorted({w.account for w in input_warnings or [] if w.account} - set(names))
@@ -727,12 +754,17 @@ def analyze(
     roots = Counter(d.root for d in ds)
     primary = min(roots, key=lambda r: (-roots[r], r))
     stops = order_stop_r(ds, trades) if orders is not None else {}
-    r_info = _r_by_root(ds, sorted(roots), primary, stated_stop_pts, stops)
+    r_info = _r_by_root(ds, sorted(roots), primary, stated_stop_pts, stops, risk_per_trade_usd)
     r_map = RBasis(
         {root: x.usd for root, x in r_info.items() if x.usd is not None},
         {did: r for root, rs in stops.items() if r_info[root].source == "order_stop"
          for did, r in rs.by_decision.items()},
+        per_trade=risk_per_trade_usd,
     )
+    risk = risk_report(
+        ds, r_map, primary, risk_usd=risk_per_trade_usd, reward_r=reward_r,
+        stated_stop_pts={root: pts for root, pts in (stated_stop_pts or {}).items() if root in roots},
+        trades=trades, with_orders=orders is not None)
 
     followed, sized_up = loss_followups(ds)
     core = CoreOut(**dict(core_metrics(ds)), n_losses_followed_same_day=followed,
@@ -756,12 +788,13 @@ def analyze(
     segments = [s for s in all_segments
                 if not strict or s.confidence.label in shown or s.confidence.label == "too_early"]
     stated_primary = (stated_stop_pts or {}).get(primary) if r_info[primary].source == "stated" else None
-    # the trader's own stop on the primary root: stated, else the median matched order stop
-    own_stop_pts = stated_primary
+    # the trader's own risk on the primary root: dollars per trade, else the stated stop,
+    # else the median matched order stop
+    own_risk = risk_per_trade_usd if risk_per_trade_usd is not None else stated_primary
     if r_info[primary].source == "order_stop":
-        own_stop_pts = r_map[primary] / CONTRACT_SPECS[primary].point_value
-    # the starter plan (level new); its daily stop needs the trader's own stop on the primary root
-    starter = starter_rules(own_stop_pts) if level == "new" else []
+        own_risk = r_map[primary] / CONTRACT_SPECS[primary].point_value
+    # the starter plan (level new); its daily stop needs the trader's own risk on the primary root
+    starter = starter_rules(own_risk) if level == "new" else []
     # level new: the first-50 goal only; targets built from so few trades are noise (spec 9.6)
     candidates = [starter_target(starter)] if level == "new" else target_candidates(core, sims_raw)
     targets = [
@@ -803,7 +836,7 @@ def analyze(
 
     warnings = list(input_warnings or [])
     fallback = [root for root, x in r_info.items() if x.source == "median_loss"]
-    if stated_stop_pts and fallback:
+    if stated_stop_pts and fallback:  # never with a dollar risk: it covers every root
         given = ", ".join(sorted(stated_stop_pts))
         warnings.append(WarningItem(message=(
             f"a stated stop was given for {given} but not for {', '.join(fallback)}, so 1R "
@@ -814,7 +847,10 @@ def analyze(
             "trades count 0 toward R-based day measures (day down 1R, daily stops)."))
         for root, x in r_info.items() if x.source == "none"
     ]
-    if orders is not None and not has_usable_stop(orders):
+    own_everywhere = all(x.source in ("risk_per_trade", "stated") for x in r_info.values())
+    if own_everywhere:
+        pass  # R is the trader's own on every root: the order stops don't decide it
+    elif orders is not None and not has_usable_stop(orders):
         warnings.append(WarningItem(message=(
             "order history: it held no usable stop orders, so R keeps its existing source on "
             "every root.")))
@@ -824,7 +860,7 @@ def analyze(
                 f"order history: a protective stop matched {x.n_matched} of {x.n_trades} trades "
                 f"on {root}, under 80%, so R on {root} keeps the {x.source.replace('_', ' ')} "
                 "source."))
-            for root, x in r_info.items() if x.n_trades is not None and x.source != "order_stop"
+            for root, x in r_info.items() if x.n_trades is not None and x.source in ("median_loss", "none")
         ]
     if exit_counts is not None and exits is None:
         warnings.append(WarningItem(message=(
@@ -834,7 +870,7 @@ def analyze(
         warnings.append(WarningItem(message=(
             f"exit classification: the exit of {exits.n_unclassified} of {len(ds)} trades could not "
             "be linked to an order, so they are left out of the exit counts.")))
-    if level == "new" and own_stop_pts is None:
+    if level == "new" and own_risk is None:
         warnings.append(WarningItem(message=(
             f"no stated stop on {primary}, so the starter plan has no daily stop: it is set in R "
             "from the trader's own stop, and the engine never sets one. State a stop to add it.")))
@@ -866,7 +902,7 @@ def analyze(
         meta=meta, core=core, segments=segments, findings=findings, sims=sims, targets=targets,
         not_sure_yet=unsure, accounts=acct_out, open_positions=open_out, warnings=warnings,
         starter=[StarterRuleOut(ref=starter_ref(rule), rule=rule) for rule in starter],
-        exits=exits, process=process,
+        exits=exits, process=process, risk=risk,
         registry=FieldRegistry(), fill_ids=sorted({f.fill_id for f in fills if f.fill_id}),
     )
     result.registry = _build_registry(result)

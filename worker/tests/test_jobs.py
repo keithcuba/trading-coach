@@ -282,6 +282,17 @@ def test_trader_settings_reach_the_engine(dsn, conn, e2e_csv):
     assert apex.drawdown_limit_usd == 2000 and apex.drawdown_type == "eod"
 
 
+def test_risk_plan_reaches_the_engine_and_the_report(dsn, conn, e2e_csv):
+    tid = _trader(conn, stated_stop_pts=4, risk_per_trade_usd=20, reward_r=2)
+    out = _upload(conn, tid, e2e_csv)
+    jobs.run_one(dsn, client=FakeClient([clean_for]))
+    status, body, enc, _ = _report(conn, out["report_id"])
+    result = _decrypt_result(enc, tid)
+    assert status == "ready" and result.meta.r_source == "risk_per_trade"
+    assert (result.risk.risk_usd, result.risk.reward_r) == (20, 2)
+    assert [s["display"] for s in body["risk"]["plan"]] == ["$20", "2.00R", "$40", "33.3%"]
+
+
 def test_stored_report_carries_the_engine_display_fields(dsn, conn, e2e_csv):
     # the web shows these strings as they are and never opens engine_result_enc
     tid = _trader(conn, stated_stop_pts=4, level="new")

@@ -59,9 +59,9 @@ The founder said the trade log, not the charts, is what showed them where their 
 - **Fills don't contain planned stops on winning trades,** so true R-multiples (profit ÷ planned risk) are not available from fills alone. Default metrics:
   - "reward to risk achieved" = average win ÷ average loss
   - points per contract
-  - **1R:** the intended stop size the trader gives in the optional questions (§8.3), converted to dollars per contract. Only when none is given, median loss is the stand-in. Every R figure says which source it used.
+  - **1R:** the risk the trader sets themselves (founder, 2026-12-21): dollars per trade, the same at any size ($200 is 4 points on 1 ES, 2 points on 2), or a stop in points, converted to dollars per contract. Their target is a multiple of it (1R, 2R, 3R, ...) and the report says how often they reach it. Only when no risk is set, order stops or the median loss are the stand-in. Every R figure says which source it used.
   
-  If an order history with stop orders is uploaded, the engine upgrades to true R for the trades where the stop can be matched.
+  If an order history with stop orders is uploaded, the engine upgrades to true R for the trades where the stop can be matched, unless the trader set their own risk: then R stays theirs and the order stops are compared with it.
 - **Costs matter.** Commissions and fees come from the file when present, otherwise from a per-account setting with a sensible default per contract. The break-even win rate is always computed after costs.
 - **Trade data is sensitive financial data.** Store it encrypted, let users delete all their data, and never use one trader's data in another trader's report. Only the engine's structured summary goes to the Anthropic API, never raw fills or account numbers. The privacy policy says so.
 

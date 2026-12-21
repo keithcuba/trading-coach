@@ -69,7 +69,14 @@ export const traders = pgTable(
     platform: platform("platform"),
     /** Prefills new accounts' commission per side. Null = no default given. */
     defaultCommissionPerSide: commission("default_commission_per_side"),
+    /**
+     * The trader's risk plan (lib/risk.ts, coach_engine.risk). 1R is either the dollars
+     * a whole position risks or a stop in points: the form stores one and clears the
+     * other; the engine lets dollars win. rewardR is their target in R.
+     */
+    riskPerTradeUsd: numeric("risk_per_trade_usd", { precision: 10, scale: 2 }),
     statedStopPts: numeric("stated_stop_pts", { precision: 10, scale: 2 }),
+    rewardR: numeric("reward_r", { precision: 5, scale: 2 }),
     /** Null = let the engine decide from the record size; "new" is sticky in the engine. */
     level: traderLevel("level"),
     /**
@@ -101,6 +108,8 @@ export const traders = pgTable(
       sql`${t.defaultCommissionPerSide} IS NULL OR ${t.defaultCommissionPerSide} >= 0`,
     ),
     check("traders_stated_stop_positive", sql`${t.statedStopPts} IS NULL OR ${t.statedStopPts} > 0`),
+    check("traders_risk_per_trade_positive", sql`${t.riskPerTradeUsd} IS NULL OR ${t.riskPerTradeUsd} > 0`),
+    check("traders_reward_r_positive", sql`${t.rewardR} IS NULL OR ${t.rewardR} > 0`),
   ],
 );
 

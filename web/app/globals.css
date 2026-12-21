@@ -12,6 +12,9 @@ legend { font-weight: 600; padding: 0 0.25rem; }
 .field input, .field select { font: inherit; padding: 0.35rem 0.5rem; max-width: 20rem; }
 .hint { font-size: 0.875rem; opacity: 0.8; }
 .error { color: #c00; font-size: 0.875rem; }
+.choice { margin-bottom: 0.5rem; }
+.choice .hint { display: block; margin-left: 1.6rem; }
+button[aria-pressed="true"] { font-weight: 700; outline: 2px solid currentColor; }
 .actions { display: flex; gap: 0.5rem; align-items: center; }
 button { font: inherit; padding: 0.35rem 0.9rem; cursor: pointer; }
 :focus-visible { outline: 3px solid #36f; outline-offset: 2px; }

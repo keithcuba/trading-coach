@@ -140,6 +140,8 @@ describe("schema", () => {
       "platform",
       "default_commission_per_side",
       "stated_stop_pts",
+      "risk_per_trade_usd",
+      "reward_r",
       "level",
       "plan_status",
       "stripe_customer_id",
@@ -184,6 +186,8 @@ describe("schema", () => {
       "accounts.commission_per_side",
       "accounts.drawdown_limit",
       "traders.stated_stop_pts",
+      "traders.risk_per_trade_usd",
+      "traders.reward_r",
       "traders.default_commission_per_side",
     ]) {
       expect(type.get(c), c).toBe("numeric");

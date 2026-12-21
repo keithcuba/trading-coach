@@ -43,7 +43,9 @@ doesn't touch it.
 |-------------------------------|-------------------------------------------------------------------------|
 | `id`                          | The trader. Part of every envelope context.                             |
 | `tz`                          | The trader's own time zone. Not the upload's source time zone.          |
+| `risk_per_trade_usd`          | 1R in dollars for a whole position at any size, when given (engine input). Wins over `stated_stop_pts`; the web form stores one and clears the other. |
 | `stated_stop_pts`             | 1R in points, when given (engine input).                                |
+| `reward_r`                    | The trader's target as a multiple of 1R, when given (engine input).     |
 | `level`                       | `new` \| `experienced` \| **NULL**. NULL means "let the engine decide from the record size": pass `level_hint=None`. Pass `"new"` only when the column says so, because the engine makes `new` sticky. |
 | `platform`, `default_commission_per_side` | — (profile settings for the web forms).                     |
 
@@ -185,10 +187,14 @@ per trading day), never simulated, and claims no money. The worker passes the
 trader's uploaded orders (see `orders`) to `analyze`, `cycle.progress` and
 `cycle.cycle_review_result`, so it appears once the trader uploads an orders export
 with manual exits in it, and the EngineResult then carries `exits.*` and R source
-`order_stop` where at least 80% of a root's trades matched a protective stop. A
+`order_stop` where at least 80% of a root's trades matched a protective stop and the
+trader set no risk of their own (`risk_per_trade` and `stated` come first). A
 decision whose exit links to no uploaded order (e.g. a trader who stopped uploading
 orders) is unmeasured (`days_unmeasured`). Its sentence comes from the engine's
 `rule_text`; the web's fallback sentence covers it too.
+
+`risk` (optional) is the trader's own risk plan against their record, engine strings
+only (`ResolvedRisk`); absent when they set no risk or target.
 
 `confidence`, `confidence_label`, `rule_text`, `baseline_display` and
 `target_display` are absent from reports stored before they existed; the web falls
@@ -224,7 +230,7 @@ writes the three columns at the end of the table below.
 | Column             | Value                                                                       |
 |--------------------|-----------------------------------------------------------------------------|
 | `cycle_no`         | 1, 2, …; unique per trader.                                                 |
-| `plan_enc`         | Envelope of `{"rules": [RuleSpec…], "targets": [{"metric_id", "target"}…], "rule_texts": [string\|null…]}`, context `plans:<trader_id>`. `rule_texts` (optional) is the engine's sentence for each rule (the report's playbook `rule_text`), same order, for the dashboard only; the worker drops it before validating. Rules are engine RuleSpec JSON exactly as the report's playbook wrote them (computed `id` included); `target` is a decimal string copied from the report's EngineResult (`target.<metric_id>.target`). Together with `adopted_at` this is `coach_engine.tracking.Plan`. |
+| `plan_enc`         | Envelope of `{"rules": [RuleSpec…], "targets": [{"metric_id", "target"}…], "rule_texts": [string\|null…], "risk": {"risk_per_trade_usd", "stated_stop_pts", "reward_r"}}`, context `plans:<trader_id>`. `rule_texts` (optional) is the engine's sentence for each rule (the report's playbook `rule_text`), same order, for the dashboard only; the worker drops it before validating. `risk` (optional) is the trader's risk plan at adoption, decimal strings or null: tracking and the cycle review use it for the whole cycle, so changing the settings never re-judges past days. Without it the current settings apply. Rules are engine RuleSpec JSON exactly as the report's playbook wrote them (computed `id` included); `target` is a decimal string copied from the report's EngineResult (`target.<metric_id>.target`). Together with `adopted_at` this is `coach_engine.tracking.Plan`. |
 | `source_report_id` | The report the rules were adopted from; NULL once it is deleted.            |
 | `adopted_at`       | The cycle starts at the first decision entered at or after it.              |
 | `progress_enc`     | W. Envelope of the current cycle's progress, `coach_engine.cycle.ProgressView` JSON (display strings only: the web formats nothing), context `plans:<trader_id>`. Rewritten by every `report` job of a trader with a plan, in the job's finishing transaction, which locks the trader's current plan row (`FOR UPDATE`) and re-reads it: a plan replaced by a confirmed re-adopt while the job ran gets nothing. NULL until then. |
