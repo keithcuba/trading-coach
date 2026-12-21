@@ -472,11 +472,14 @@ def test_order_history_without_stops_warns_once(orders):
     assert (r.meta.r["MES"].n_matched, r.meta.r["MES"].n_trades) == (0, 15)
 
 
-def test_order_stop_beats_stated_stop():
+def test_stated_stop_beats_order_stop():
+    # R is the trader's own yardstick; the order stops are compared with it (risk.py)
     fills, entries = _history(n_days=5)
     r = analyze(fills, {}, stated_stop_pts={"MES": D(3)}, orders=_stops_for(entries, 15))
-    assert r.meta.r["MES"].source == "order_stop" and r.meta.r_usd == D(10)
-    assert r.meta.stated_stop_pts is None  # the stated stop is not the R in use
+    assert r.meta.r["MES"].source == "stated" and r.meta.r_usd == D(15)
+    assert r.meta.stated_stop_pts == D(3)
+    assert (r.risk.n_stops, r.risk.n_stops_over_risk) == (15, 0)
+    assert not any("order history" in w.message for w in r.warnings)
 
 
 def test_segments_measure_each_decision_against_its_own_stop():

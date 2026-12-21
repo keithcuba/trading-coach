@@ -36,9 +36,30 @@ const LEAF_LABELS: Record<string, string> = {
   n_losses: "Losses",
   n_scratches: "Scratches",
   r_usd: "1R",
+  risk_usd: "Risk per trade (1R)",
+  stop_pts: "Stop (1R)",
+  reward_r: "Target",
+  target_usd: "Target in dollars",
+  target_pts: "Target in points",
+  target_breakeven_wr: "Break-even win rate at your target, before costs",
+  avg_win_r: "Average win",
+  avg_loss_r: "Average loss",
+  expectancy_r: "Expectancy per trade",
+  net_r: "Net result",
+  worst_r: "Worst trade",
+  n_at_target: "Wins that reached your target",
+  n_over_risk: "Losses beyond your risk",
+  n_stops_over_risk: "Stops placed wider than your risk",
   max_dd_eod: "Max drawdown (end of day)",
   max_dd_realized: "Max drawdown (realized)",
   est_intraday_trailing: "Intraday trailing drawdown (estimate, may understate)",
+};
+
+/** How 1R was set for the report's risk section (coach_engine.risk Basis). */
+export const RISK_BASIS_TEXT: Record<string, string> = {
+  usd: "1R is the dollar risk per trade you set, at any size.",
+  points: "1R is the stop in points you set, on every contract.",
+  record: "You set a target but no risk, so 1R is estimated from your record.",
 };
 
 function humanize(token: string): string {

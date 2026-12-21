@@ -43,7 +43,9 @@ doesn't touch it.
 |-------------------------------|-------------------------------------------------------------------------|
 | `id`                          | The trader. Part of every envelope context.                             |
 | `tz`                          | The trader's own time zone. Not the upload's source time zone.          |
+| `risk_per_trade_usd`          | 1R in dollars for a whole position at any size, when given (engine input). Wins over `stated_stop_pts`; the web form stores one and clears the other. |
 | `stated_stop_pts`             | 1R in points, when given (engine input).                                |
+| `reward_r`                    | The trader's target as a multiple of 1R, when given (engine input).     |
 | `level`                       | `new` \| `experienced` \| **NULL**. NULL means "let the engine decide from the record size": pass `level_hint=None`. Pass `"new"` only when the column says so, because the engine makes `new` sticky. |
 | `platform`, `default_commission_per_side` | — (profile settings for the web forms).                     |
 
@@ -185,10 +187,14 @@ per trading day), never simulated, and claims no money. The worker passes the
 trader's uploaded orders (see `orders`) to `analyze`, `cycle.progress` and
 `cycle.cycle_review_result`, so it appears once the trader uploads an orders export
 with manual exits in it, and the EngineResult then carries `exits.*` and R source
-`order_stop` where at least 80% of a root's trades matched a protective stop. A
+`order_stop` where at least 80% of a root's trades matched a protective stop and the
+trader set no risk of their own (`risk_per_trade` and `stated` come first). A
 decision whose exit links to no uploaded order (e.g. a trader who stopped uploading
 orders) is unmeasured (`days_unmeasured`). Its sentence comes from the engine's
 `rule_text`; the web's fallback sentence covers it too.
+
+`risk` (optional) is the trader's own risk plan against their record, engine strings
+only (`ResolvedRisk`); absent when they set no risk or target.
 
 `confidence`, `confidence_label`, `rule_text`, `baseline_display` and
 `target_display` are absent from reports stored before they existed; the web falls

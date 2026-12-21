@@ -56,6 +56,24 @@ export const cycleReviewSchema = z.object({
   ),
 });
 
+// The trader's own risk plan against their record (coach_engine.coach.resolve.ResolvedRisk).
+export const riskReviewSchema = z.object({
+  basis: z.string(),
+  tolerance: z.string(),
+  plan: z.array(stat),
+  results: z.array(stat),
+  sizes: z.array(
+    z.object({
+      root: z.string(),
+      contracts: z.string(),
+      stop: z.string(),
+      risk: z.string(),
+      target: z.string().nullish(),
+      n: z.string(),
+    }),
+  ),
+});
+
 export const resolvedReportSchema = z.object({
   headline: z.string(),
   where_you_stand: z.array(stat),
@@ -84,11 +102,14 @@ export const resolvedReportSchema = z.object({
   ),
   not_sure_yet: z.array(z.object({ segment_id: z.string(), note: z.string() })),
   footer: z.string(),
+  /** Absent when the trader set no risk or target, and in older reports. */
+  risk: riskReviewSchema.nullish(),
   cycle_review: cycleReviewSchema.optional(),
 });
 
 export type ResolvedReport = z.infer<typeof resolvedReportSchema>;
 export type RuleSpec = ResolvedReport["playbook"][number]["rule"];
+export type RiskReview = z.infer<typeof riskReviewSchema>;
 export type CycleReview = z.infer<typeof cycleReviewSchema>;
 
 export type ConfidenceLabel = (typeof CONFIDENCE_LABELS)[number];

@@ -27,6 +27,12 @@ export default async function UploadPage() {
       <p>
         Upload your platform&apos;s fills export as CSV. You&apos;ll see what we read before anything is saved.
       </p>
+      {trader.riskPerTradeUsd === null && trader.statedStopPts === null && (
+        <p>
+          You haven&apos;t set your risk yet, so your report would estimate 1R from your record.{" "}
+          <Link href="/settings/risk">Set your risk and target</Link> first to be measured against your own plan.
+        </p>
+      )}
       {!canAnalyze(trader) && (
         <p role="note">
           Previewing your files is free. Getting your report needs a subscription:{" "}

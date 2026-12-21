@@ -6,6 +6,8 @@ so one full stop-out is -1R at any size; a day's progress in R is the sum over
 its decisions. Roots missing from the map have no R and count 0 toward it.
 An RBasis adds per-decision 1R (a matched order stop, true_r) that wins over the
 decision's root R; it is still a per-root Mapping, so it passes anywhere one does.
+An RBasis with per_trade (the trader's own dollar risk, risk.py) makes 1R that amount
+for the whole position at any size: a decision's result in R is net / per_trade.
 """
 
 from __future__ import annotations
@@ -74,10 +76,14 @@ def _previous(d: Decision, same_day: list[Decision]) -> Decision | None:
 
 class RBasis(Mapping[str, Decimal]):
     """1R per root (the Mapping), plus 1R per decision id that wins over its root's:
-    the decision's own planned risk per contract from a matched stop order."""
+    the decision's own planned risk per contract from a matched stop order. per_trade,
+    when set, is 1R in dollars for a whole position and wins over both; the Mapping
+    then only says which roots have a 1R."""
 
     def __init__(self, by_root: Mapping[str, Decimal],
-                 by_decision: Mapping[str, Decimal] | None = None) -> None:
+                 by_decision: Mapping[str, Decimal] | None = None,
+                 per_trade: Decimal | None = None) -> None:
+        self.per_trade = per_trade
         self._by_root = dict(by_root)
         self.by_decision = dict(by_decision or {})
 
@@ -105,15 +111,27 @@ def check_r(r_by_root: RByRoot) -> None:
         for did, r in r_by_root.by_decision.items():
             if not r > 0:
                 raise ValueError(f"1R for decision {did} must be positive")
+        if r_by_root.per_trade is not None and not r_by_root.per_trade > 0:
+            raise ValueError("1R per trade must be positive")
+
+
+def risk_of(d: Decision, r_by_root: RByRoot) -> Fraction | None:
+    """1R for d's whole position in dollars, exact: the trader's dollar risk per trade
+    (RBasis.per_trade), else size x 1R per contract, the decision's own (RBasis) or its
+    root's. None if none is set."""
+    if isinstance(r_by_root, RBasis):
+        if r_by_root.per_trade is not None:
+            return Fraction(r_by_root.per_trade)
+        r = r_by_root.for_decision(d)
+    else:
+        r = r_by_root.get(d.root)
+    return None if r is None else Fraction(d.size) * Fraction(r)
 
 
 def r_multiple(d: Decision, r_by_root: RByRoot) -> Fraction | None:
-    """d's result in R: net / (size x its 1R), exact; 1R is the decision's own (RBasis)
-    else its root's. None if neither is set."""
-    r = r_by_root.for_decision(d) if isinstance(r_by_root, RBasis) else r_by_root.get(d.root)
-    if r is None:
-        return None
-    return Fraction(d.net_usd) / (Fraction(d.size) * Fraction(r))
+    """d's result in R: net / its 1R (risk_of), exact. None if it has no 1R."""
+    risk = risk_of(d, r_by_root)
+    return None if risk is None else Fraction(d.net_usd) / risk
 
 
 def day_progress_r(ds: Iterable[Decision], r_by_root: RByRoot) -> Fraction:

@@ -71,8 +71,18 @@ test("upload to report within the §11 budget, showing the engine's display stri
   test.setTimeout(REPORT_BUDGET_MS + 60_000);
   await signIn(page, `e2e-timed-${Date.now()}`);
 
+  // The trader's own risk plan: $50 a trade, a 2R target.
+  await page.goto("/upload");
+  await page.getByRole("link", { name: "Set your risk and target" }).click();
+  const plan = page.getByRole("form", { name: "Risk plan" });
+  await plan.getByLabel("Risk per trade ($)").fill("50");
+  await plan.getByRole("button", { name: "2R" }).click();
+  await plan.getByRole("button", { name: "Save risk plan" }).click();
+  await expect(plan.getByRole("status")).toContainText("Saved");
+
   const started = Date.now();
   await page.goto("/upload");
+  await expect(page.getByRole("link", { name: "Set your risk and target" })).toHaveCount(0);
   await page.getByLabel("Fills export (CSV)").setInputFiles(fixture("tradovate-synthetic.csv"));
   await page.getByRole("button", { name: "Preview" }).click();
   const preview = page.getByRole("region", { name: "Preview" });
@@ -104,10 +114,17 @@ test("upload to report within the §11 budget, showing the engine's display stri
   // What the engine resolved, shown as is: rule sentences and the next-100 target columns.
   await expect(report.getByRole("checkbox", { name: "Adopt: Trade at most 1 contract" })).toBeVisible();
   await expect(report.getByRole("checkbox", { name: "Adopt: At most 2 trades a day" })).toBeVisible();
-  const targets = report.locator("table.targets");
+  const targets = report.locator('[data-section="next-100"] table.targets');
   await expect(targets.getByRole("columnheader")).toHaveText(["Metric", "Now", "Target, next 100 trades", "Why"]);
   const starter = targets.getByRole("row", { name: /Starter trades/ });
   await expect(starter.getByRole("cell", { name: "No baseline yet", exact: true })).toBeVisible();
   await expect(starter.getByRole("cell", { name: "50", exact: true })).toBeVisible();
   await expect(report.getByText("Not investment advice.")).toBeVisible();
+
+  // Measured against the plan set above, in the engine's strings.
+  const risk = report.locator('[data-section="risk"]');
+  await expect(risk.getByRole("heading", { name: "Your risk plan" })).toBeVisible();
+  await expect(risk.getByText("$50.00", { exact: true }).first()).toBeVisible();
+  await expect(risk.getByText("2.00R", { exact: true })).toBeVisible();
+  await expect(risk.getByRole("table", { name: "Your plan at the sizes you trade" })).toBeVisible();
 });

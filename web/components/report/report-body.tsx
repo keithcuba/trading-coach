@@ -15,6 +15,7 @@ import type { ReactNode } from "react";
 import { AdoptCheckbox } from "./adopt-checkbox";
 import { Amounts } from "./amounts";
 import { CycleReviewSection } from "./cycle-review";
+import { RiskSection } from "./risk-section";
 import {
   FAILED_MESSAGE,
   FOOTER,
@@ -87,6 +88,12 @@ export function ReportBody({ view, mode, reportId }: { view: ReportView; mode: R
           ))}
         </dl>
       </Section>
+
+      {report.risk && (
+        <Section id="risk" title="Your risk plan">
+          <RiskSection risk={report.risk} />
+        </Section>
+      )}
 
       <Section id="findings" title="Findings">
         {report.findings.length === 0 ? (

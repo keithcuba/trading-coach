@@ -123,7 +123,7 @@ def test_first_50_target_present(mixed_labels):
 
 @pytest.mark.parametrize("bad", [D(0), D(-1), D("-0.25"), D("NaN"), D("Infinity"), 4, 4.0])
 def test_starter_rules_need_a_positive_stated_stop(bad):
-    with pytest.raises(ValueError, match="stated stop"):
+    with pytest.raises(ValueError, match="own risk"):
         starter_rules(bad)
 
 

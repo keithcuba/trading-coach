@@ -378,10 +378,11 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
         with conn.transaction():
             _finish(conn, job)
         return
-    trader = conn.execute("SELECT stated_stop_pts, level FROM traders WHERE id = %s", (trader_id,)).fetchone()
+    trader = conn.execute("SELECT stated_stop_pts, level, risk_per_trade_usd, reward_r FROM traders"
+                          " WHERE id = %s", (trader_id,)).fetchone()
     if trader is None:
         raise JobError("trader not found", code="trader_not_found")
-    stop_pts, level = trader  # level NULL -> None: the engine decides from the record size
+    stop_pts, level, risk_usd, reward_r = trader  # level NULL -> None: the engine decides from the record size
     env = envelope or default_envelope()
 
     # The moment the fills are read: progress computed from this snapshot never
@@ -395,7 +396,7 @@ def run_report_job(conn: psycopg.Connection, job: Job, client: Any = None,
     accounts = _accounts(conn, trader_id)
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
     result = analyze(fills, accounts, stated_stop_pts=stops, level_hint=level, input_warnings=warnings,
-                     orders=orders)
+                     orders=orders, risk_per_trade_usd=risk_usd, reward_r=reward_r)
     plan = _plan(conn, trader_id, env)  # the current plan, if any
     tracked = progress(fills, accounts, plan[1], result, orders=orders) if plan else None
     previous = _previous(conn, trader_id, report_id, env) if kind == "cycle" else None
@@ -530,10 +531,11 @@ def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
         with conn.transaction():
             _finish(conn, job)
         return
-    trader = conn.execute("SELECT stated_stop_pts, level FROM traders WHERE id = %s", (trader_id,)).fetchone()
+    trader = conn.execute("SELECT stated_stop_pts, level, risk_per_trade_usd, reward_r FROM traders"
+                          " WHERE id = %s", (trader_id,)).fetchone()
     if trader is None:
         raise JobError("trader not found", code="trader_not_found")
-    stop_pts, level = trader
+    stop_pts, level, risk_usd, reward_r = trader
     env = envelope or default_envelope()
     found = _plan(conn, trader_id, env, plan_id)
     if found is None:
@@ -546,7 +548,8 @@ def run_cycle_review_job(conn: psycopg.Connection, job: Job, client: Any = None,
     stops = {root: Decimal(stop_pts) for root in {f.root for f in fills}} if stop_pts else None
     result = cycle_review_result(fills, _accounts(conn, trader_id), plan, plan_row.cycle_no,
                                  stated_stop_pts=stops, level_hint=level,
-                                 orders=_load_orders(conn, trader_id, env))
+                                 orders=_load_orders(conn, trader_id, env),
+                                 risk_per_trade_usd=risk_usd, reward_r=reward_r)
     previous = _previous(conn, trader_id, report_id, env, prefer=plan_row.source_report_id)
     check()
     report = write_report(result, None, previous, client=client)
